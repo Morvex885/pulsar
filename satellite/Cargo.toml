@@ -27,6 +27,10 @@ cc = "=1.10.0"
 zbus = { version = "=6.5.0", default-features = false, features = ["tokio"] }
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 serde = "=1.0.229"
+# OpenWakeWord inference is pure Rust (tract), so it cross-builds for the stations
+# without an ONNX Runtime binary per target.
+tract-onnx = "=0.23.9"
+tract-core = "=0.23.9"
 
 [profile.release]
 opt-level = 3
