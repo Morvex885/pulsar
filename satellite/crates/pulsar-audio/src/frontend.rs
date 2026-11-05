@@ -195,6 +195,11 @@ impl FrontendHandle {
         id
     }
 
+    /// Whether OpenWakeWord hits become wake words (the Yandex spotter is unaffected).
+    pub fn set_oww(&self, on: bool) {
+        self.inner.shared.oww_on.store(on, Relaxed);
+    }
+
     /// Блокирует голосовой ввод; события и пре-ролл из предыдущего поколения недействительны.
     pub fn set_detection(&self, on: bool) {
         self.inner.shared.set_detection(on);
@@ -288,6 +293,8 @@ struct Shared {
     command_offset_ms: AtomicI32,
     mic_gain_db: AtomicU32,
     music: AtomicBool,
+    /// OpenWakeWord hits count as wake words only while this is set (HA select «Wake engine»).
+    oww_on: AtomicBool,
     pending_model: Mutex<Option<(ModelId, PathBuf)>>,
     next_model: AtomicU64,
     tap_on: AtomicBool,
@@ -302,6 +309,7 @@ impl Shared {
     fn new(voice_enabled: bool) -> Self {
         Shared {
             running: AtomicBool::new(false),
+            oww_on: AtomicBool::new(false),
             stop_lock: Mutex::new(()),
             stop_cv: Condvar::new(),
             voice_epoch: AtomicU32::new(u32::from(!voice_enabled)),
@@ -1079,7 +1087,9 @@ fn processing(
         // first: its Acquire pairs with `wake_handled`, after the owner's `set_streaming(true)`.
         match omni {
             Some(d) => {
-                if let Some(q) = oww_tx.as_ref() {
+                if let Some(q) = oww_tx.as_ref()
+                    && shared.oww_on.load(Relaxed)
+                {
                     // try_send, never block: a full queue means the detector is behind, and the
                     // audio path matters more than the discarded 80 ms.
                     match q.try_send(d.to_vec()) {
@@ -1104,6 +1114,7 @@ fn processing(
         // from the ring this loop owns.
         if let Some(slot) = oww_hit.as_ref()
             && shared.accepts_voice(epoch)
+            && shared.oww_on.load(Relaxed)
             && let Some(phrase) = lock(slot).take()
         {
             let level_db = wake_level_db(&level_hist.values);
