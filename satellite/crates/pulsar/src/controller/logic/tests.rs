@@ -504,7 +504,17 @@ fn manual_update_tracks_the_offered_version() {
 
 #[test]
 fn idle_and_auto_update() {
-    let idle = |phase, a, r, m, ss, z| idle_for_update(phase, a, r, m, ss, false, z);
+    let idle = |phase, a, r, m, ss, z| idle_for_update(phase, a, r, m, ss, false, z, false);
+    assert!(!idle_for_update(
+        Phase::Idle,
+        false,
+        false,
+        PlayState::Idle,
+        false,
+        false,
+        false,
+        true
+    ));
     assert!(idle(
         Phase::Idle,
         false,
@@ -584,6 +594,7 @@ fn idle_and_auto_update() {
         PlayState::Idle,
         false,
         true,
+        false,
         false
     ));
 
