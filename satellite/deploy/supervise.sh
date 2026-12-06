@@ -207,9 +207,9 @@ install_prev() {
 give_back() { # Возврат стека Яндекса, как в ctl.sh disable.
   wait_restore_bt || exit 0
   bt_test_wait || exit 1
-  rm -f "$D/enabled"
+  # Не прерываем переход из-за временной ошибки после снятия enabled.
+  [ -f "$D/enabled" ] && rm -f "$D/enabled" || exit 1
   say "$1; disabled, starting the Yandex stack"
-  bt_test_clear || exit 1
   pidof quasar_launcher2 >/dev/null 2>&1 || "$Q" start >/dev/null 2>&1
   exit 1
 }
@@ -292,14 +292,17 @@ bt_test_wait || exit 1
 if [ -z "${PULSAR_BT_OWNER:-}" ]; then
   uid=$(id -u) || exit 1
   for marker in "$bt_legacy" "$bt_legacy.pending"; do
-    our_marker "$marker" "$uid"
-    case $? in
-      0)
-        # Старый снимок не связан с новым путём и не должен пережить новый захват.
-        wait_restore_bt "$bt_legacy" || exit 0
-        break ;;
-      2) exit 1 ;;
-    esac
+    while [ -f "$D/enabled" ]; do
+      our_marker "$marker" "$uid"
+      case $? in
+        0)
+          # Старый снимок не связан с новым путём и не должен пережить новый захват.
+          wait_restore_bt "$bt_legacy" || exit 0
+          break 2 ;;
+        1) break ;;
+        2) rotate; sleep "$BACKOFF_MIN" ;;
+      esac
+    done
   done
 fi
 if [ -z "$bt_owner" ] && [ -n "$boot_id" ]; then

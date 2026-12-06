@@ -102,6 +102,31 @@ cat > "$PULSAR_DIR/pulsar-meta" <<'EOF'
 # Имитируем другой UID без root и chown на тестовом хосте.
 if [ "$2" = "${FAIL_META_PATH:-}" ]; then exit 1; fi
 if [ "$2" = "${GONE_META_PATH:-}" ]; then exit 3; fi
+if [ "$1" = uid ] && [ "$2" = "${FAIL_UID_ONCE:-}" ] && [ ! -e "$BT_FIXTURE/uid-failed" ]; then
+  touch "$BT_FIXTURE/uid-failed"
+  exit 1
+fi
+if [ "$1:$2" = "uid:$BT_FIXTURE/legacy-owner" ] && [ "${FAIL_LATE_UID:-0}" = 1 ]; then
+  if [ -e "$BT_FIXTURE/late-owner-check" ]; then
+    rm "$BT_FIXTURE/late-owner-check"
+    exit 1
+  fi
+  touch "$BT_FIXTURE/late-owner-check"
+fi
+if [ "$1:$2" = "mode:$BT_FIXTURE/test" ] && [ -n "${FAIL_MODE_STAGE:-}" ] &&
+   [ ! -e "$BT_FIXTURE/mode-$FAIL_MODE_STAGE" ]; then
+  case "$FAIL_MODE_STAGE" in
+    enable) ! "$REAL_FLOCK" -n "$PULSAR_DIR/.pulsar-launch-lock" true ;;
+    enable-after-stop) grep -qx 'quasar:stop' "$BT_FIXTURE/events" ;;
+    disable) [ ! -e "$PULSAR_DIR/enabled" ] && [ ! -e "$PULSAR_BT_OWNER" ] &&
+      ! "$REAL_FLOCK" -n "$PULSAR_DIR/.pulsar-launch-lock" true ;;
+    give-back) [ ! -e "$PULSAR_DIR/enabled" ] ;;
+  esac && {
+    touch "$BT_FIXTURE/mode-$FAIL_MODE_STAGE"
+    printf 'mode:failed:%s\n' "$FAIL_MODE_STAGE" >> "$BT_FIXTURE/events"
+    exit 1
+  }
+fi
 if [ "$1" = size ] && [ "${FAIL_SIZE_ONCE:-0}" = 1 ] && [ ! -e "$BT_FIXTURE/size-failed" ]; then
   touch "$BT_FIXTURE/size-failed"
   exit 1
@@ -229,13 +254,16 @@ case "$*" in
       "$PULSAR_BT_INIT" stop || exit 1
     fi
     rm -f "$BT_FIXTURE/pulsar-running" ;;
-  supervise.sh|'-9 supervise.sh') rm -f "$BT_FIXTURE/supervisor-running" ;;
+  supervise.sh|'-9 supervise.sh')
+    if [ "${FAIL_LATE_UID:-0}" = 1 ]; then printf '%s\n' supervisor:stop >> "$BT_FIXTURE/events"; fi
+    rm -f "$BT_FIXTURE/supervisor-running" ;;
   *) exit 2 ;;
 esac
 EOF
 cat > "$PULSAR_Q" <<'EOF'
 #!/bin/sh
 printf 'quasar:%s\n' "$1" >> "$BT_FIXTURE/events"
+if [ "$1:${ADD_RESERVATION_ON_STOP:-0}" = stop:1 ]; then touch "$BT_FIXTURE/test/bt-reserved"; fi
 EOF
 cat > "$BT_FIXTURE/bin/sleep" <<'EOF'
 #!/bin/sh
@@ -793,7 +821,11 @@ rm -f "$PULSAR_DIR/pulsar" "$PULSAR_DIR/pulsar.prev"
 marker '0 0 0'
 trace
 touch "$PULSAR_DIR/enabled"
-reject supervise
+chmod 755 "$BT_FIXTURE/test"
+touch "$BT_FIXTURE/test/bt-reserved"
+FAIL_MODE_STAGE=give-back reject supervise
+rm "$BT_FIXTURE/test/bt-reserved"
+chmod 700 "$BT_FIXTURE/test"
 expect 'Pairable:false
 Discoverable:false
 quasar:start'
@@ -874,8 +906,10 @@ rm -f "$PULSAR_LOG"
 sh "$station" lite2 log 1 | grep -q '^=== boot: .*pulsar-meta недоступен'
 mv -f "$BT_FIXTURE/meta.saved" "$PULSAR_DIR/pulsar-meta"
 rm "$PULSAR_BT_OWNER" "$PULSAR_DIR/pulsar.prev" "$BT_FIXTURE/pulsar-running" "$BT_FIXTURE/supervisor-running" "$PULSAR_DIR/api_key"
+touch "$BT_FIXTURE/test/bt-reserved"
 FAIL_META_PATH="$BT_FIXTURE/test" reject sh "$BT_FIXTURE/boot.sh"
 grep -q 'Не удалось проверить метаданные тестового каталога Bluetooth' "$PULSAR_DIR/boot-error"
+rm "$BT_FIXTURE/test/bt-reserved"
 [ ! -e "$BT_FIXTURE/boot.lock" ] || fail 'boot took lock before checking test metadata'
 legacy_marker=$BT_FIXTURE/legacy-owner
 (umask 077; printf '1 0 0\n' > "$legacy_marker")
@@ -896,12 +930,48 @@ rm "$BT_FIXTURE/supervisor-running"
 # Снимок появился между первичной проверкой и блокировкой запуска.
 trace
 touch "$PULSAR_DIR/enabled"
+printf 'stale diagnostic\n' > "$PULSAR_DIR/boot-error"
 PULSAR_BT_MANAGED=0 LATE_PENDING=1 supervise
 expect 'Pairable:true
 Discoverable:false
 unmanaged:no-flock'
 [ ! -e "$PULSAR_BT_OWNER.pending" ] || fail 'supervisor launched before late Bluetooth recovery'
 [ ! -e "$PULSAR_DIR/boot-error" ] || fail 'supervisor launch left a stale startup error'
+
+# При пустом стенде ctl не читает права каталога; при резерве повторяет
+# проверку до остановки Яндекса или после возврата владения соответственно.
+trace
+FAIL_META_PATH="$BT_FIXTURE/test" ctl enable
+expect 'quasar:stop
+supervisor:start'
+rm -f "$BT_FIXTURE/supervisor-running" "$PULSAR_DIR/enabled"
+chmod 755 "$BT_FIXTURE/test"
+touch "$BT_FIXTURE/test/bt-reserved"
+trace
+FAIL_MODE_STAGE=enable ctl enable
+expect 'mode:failed:enable
+quasar:stop
+supervisor:start'
+rm -f "$BT_FIXTURE/supervisor-running" "$PULSAR_DIR/enabled"
+trace
+FAIL_MODE_STAGE=enable-after-stop ctl enable
+expect 'quasar:stop
+mode:failed:enable-after-stop
+supervisor:start'
+marker '0 0 0'
+trace
+FAIL_MODE_STAGE=disable ctl disable
+expect 'Pairable:false
+Discoverable:false
+mode:failed:disable
+quasar:start'
+rm "$BT_FIXTURE/test/bt-reserved"
+chmod 700 "$BT_FIXTURE/test"
+trace
+ADD_RESERVATION_ON_STOP=1 reject ctl enable
+expect 'quasar:stop'
+[ ! -e "$BT_FIXTURE/supervisor-running" ] || fail 'enable ignored a reservation created during stop'
+rm -f "$BT_FIXTURE/test/bt-reserved" "$PULSAR_DIR/enabled"
 
 # Обычное переименование при обновлении из HA может установить старый бинарь без служебных флагов Bluetooth.
 cat > "$BT_FIXTURE/replacing" <<'EOF'
@@ -1156,7 +1226,9 @@ msg=$(FOREIGN_TEST_DIR=1 sh "$station" lite2 stop 2>&1) && fail 'stop accepted a
 case "$msg" in *'legacy test directory:'*) fail "$msg" ;; esac
 msg=$(FAIL_META_PATH="$t" sh "$station" lite2 stop 2>&1) && fail 'stop accepted unreadable test metadata'
 case "$msg" in *'could not read test directory metadata'*) ;; *) fail "$msg" ;; esac
+touch "$t/bt-reserved"
 FAIL_META_PATH="$t" reject ctl restart
+rm "$t/bt-reserved"
 cat > "$t/pulsar-meta" <<'EOF'
 #!/bin/sh
 touch "$BT_FIXTURE/untrusted-meta-ran"
@@ -1500,6 +1572,18 @@ cmp "$PULSAR_DIR/pulsar" "$BT_FIXTURE/before-swap"
 cmp "$PULSAR_DIR/pulsar.prev" "$BT_FIXTURE/before-prev"
 [ "$PULSAR_DIR/pulsar" -ef "$PULSAR_DIR/pulsar.bt-blocked" ]
 trace
+(umask 077; printf '1 0 1\n' > "$BT_FIXTURE/legacy-owner")
+msg=$(FAIL_LATE_UID=1 FOREIGN_OWNER=1 FOREIGN_MARKER="$BT_FIXTURE/legacy-owner" \
+  sh "$station" lite2 swap "$BT_FIXTURE/swap" 2>&1) && fail 'swap accepted unreadable legacy marker'
+case "$msg" in *'could not read installed Bluetooth marker:'*) ;; *) fail "$msg" ;; esac
+expect 'supervisor:stop
+supervisor:start'
+[ -f "$BT_FIXTURE/supervisor-running" ] || fail 'late metadata failure left service stopped'
+cmp "$PULSAR_DIR/pulsar" "$BT_FIXTURE/before-swap"
+cmp "$PULSAR_DIR/pulsar.prev" "$BT_FIXTURE/before-prev"
+[ "$(cat "$BT_FIXTURE/legacy-owner")" = '1 0 1' ] || fail 'late metadata failure changed marker'
+rm "$BT_FIXTURE/legacy-owner"
+trace
 CHECK_START_LOCK=1 sh "$station" lite2 swap "$BT_FIXTURE/swap"
 expect 'supervisor:start'
 cmp "$PULSAR_DIR/pulsar" "$BT_FIXTURE/swap"
@@ -1552,6 +1636,14 @@ sh "$station" lite2 restore
 expect 'legacy:restart
 legacy:restart'
 cmp "$PULSAR_DIR/pulsar" "$BT_FIXTURE/before-swap"
+trace
+(umask 077; printf '1 0 1\n' > "$BT_FIXTURE/legacy-owner")
+msg=$(FAIL_LATE_UID=1 sh "$station" lite2 swap "$BT_FIXTURE/swap" 2>&1) &&
+  fail 'legacy swap accepted unreadable ownership'
+case "$msg" in *'could not read installed Bluetooth marker:'*) ;; *) fail "$msg" ;; esac
+expect ''
+cmp "$PULSAR_DIR/pulsar" "$BT_FIXTURE/before-swap"
+rm "$BT_FIXTURE/legacy-owner"
 
 # Старый stop удерживает lock при killall и до конца очистки ALSA.
 rm -f "$BT_FIXTURE/stop-held" "$BT_FIXTURE/stop-release"
@@ -1624,11 +1716,8 @@ EOF
   chmod +x "$PULSAR_DIR/pulsar"
   trace
   touch "$PULSAR_DIR/enabled"
-  FAIL_META_PATH="$legacy" reject supervise
-  expect ''
-  [ "$(cat "$legacy")" = '1 0 0' ] && [ -f "$PULSAR_DIR/enabled" ] ||
-    fail 'supervisor ignored unreadable legacy ownership'
-  sh "$PULSAR_DIR/supervise.sh"
+  FAIL_UID_ONCE="$legacy" supervise
+  [ -f "$BT_FIXTURE/uid-failed" ] || fail 'legacy owner failure was not exercised'
   expect 'Pairable:true
 Discoverable:false
 managed:1'

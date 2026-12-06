@@ -39,18 +39,33 @@ bt_test_dir_trusted() {
   [ "$bt_test_mode" = "$bt_test_uid:700" ]
 }
 
+bt_test_reserved() {
+  bt_exists "$bt_test_dir/bt-reserved" || bt_exists "$bt_test_owner" ||
+    bt_exists "$bt_test_owner.pending"
+}
+
 bt_test_clear() {
   # Как в tools/station.sh: проверяем только закрытый каталог нашего UID.
+  bt_test_reserved || return 0
   bt_test_dir_trusted || {
     [ "$?" = 1 ] && return 0
     echo 'Не удалось проверить метаданные тестового каталога Bluetooth' >&2
-    return 1
+    return 2
   }
-  [ -e "$bt_test_dir/bt-reserved" ] || [ -L "$bt_test_dir/bt-reserved" ] ||
-    [ -e "$bt_test_owner" ] || [ -L "$bt_test_owner" ] ||
-    [ -e "$bt_test_owner.pending" ] || [ -L "$bt_test_owner.pending" ] || return 0
+  bt_test_reserved || return 0
   echo 'Bluetooth тестового экземпляра не восстановлен: выполните test-stop' >&2
   return 1
+}
+
+bt_test_wait() {
+  bt_attempts=3
+  while :; do
+    bt_test_clear
+    case $? in 0) return 0 ;; 1) return 1 ;; esac
+    bt_attempts=$((bt_attempts - 1))
+    [ "$bt_attempts" -gt 0 ] || return 1
+    sleep 1
+  done
 }
 
 bt_test_ctl() {
@@ -153,7 +168,7 @@ bt_no_lock() {
 }
 
 bt_for_owners_locked() {
-  bt_test_clear || return 1
+  bt_test_wait || return 1
   if [ -z "${PULSAR_BT_OWNER:-}" ]; then
     bt_owner=$bt_legacy
     "$@" || return 1
@@ -225,8 +240,7 @@ restart_daemon() { service_locked stop_daemon; }
 start_supervisor() { service_locked start_supervisor_locked; }
 
 start_supervisor_locked() {
-  [ -f "$D/enabled" ] || return 1
-  bt_test_clear || return 1
+  [ -f "$D/enabled" ] && bt_test_wait || return 1
   pidof supervise.sh >/dev/null 2>&1 && return 0
   (trap '' HUP; exec setsid "$D/supervise.sh" 7>&- </dev/null >/dev/null 2>&1) &
   i=0
@@ -235,6 +249,25 @@ start_supervisor_locked() {
     i=$((i + 1))
   done
   pidof supervise.sh >/dev/null 2>&1
+}
+
+enable_locked() {
+  # Проверка может повториться под блокировкой, пока штатный стек ещё работает.
+  bt_test_wait || return 1
+  touch "$D/enabled" || return 1
+  "$Q" stop >/dev/null 2>&1 7>&-
+  start_supervisor_locked
+}
+
+disable_locked() {
+  bt_service_clear || return 1
+  rm -f "$D/enabled" || return 1
+  stop_service_locked || return 1
+  bt_for_owners bt_restore || return 1
+  bt_test_wait && [ ! -f "$D/enabled" ] || return 1
+  pidof quasar_launcher2 >/dev/null 2>&1 || "$Q" start >/dev/null 2>&1 7>&- || return 1
+  rm -f "$D/boot-error"
+  echo "disabled, Yandex stack started"
 }
 
 # After stopping the daemon: the supervisor restarts it; start one if `enabled` but none runs.
@@ -551,20 +584,11 @@ case "$1" in
       echo "$D/pulsar or supervise.sh missing or not executable, nothing changed" >&2
       exit 1
     fi
-    touch "$D/enabled"
-    $Q stop >/dev/null 2>&1
-    start_supervisor || { echo 'supervisor did not start' >&2; exit 1; }
+    service_locked enable_locked || { echo 'supervisor did not start' >&2; exit 1; }
     echo "enabled"
     ;;
   disable)
-    bt_service_clear || exit 1
-    rm -f "$D/enabled"
-    stop_service || exit 1
-    service_locked bt_for_owners bt_restore || exit 1
-    bt_test_clear || exit 1
-    pidof quasar_launcher2 >/dev/null 2>&1 || "$Q" start >/dev/null 2>&1 || exit 1
-    rm -f "$D/boot-error"
-    echo "disabled, Yandex stack started"
+    service_locked disable_locked
     ;;
   restart)
     bt_service_clear || exit 1

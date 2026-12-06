@@ -239,8 +239,9 @@ for marker in '$BT_OWNER' '$BT_OWNER.pending'; do
         exit 1
       fi; }
 done
+installed_stopped=0
 resume_installed() {
-  if [ -f '$D/enabled' ]; then
+  if [ \"\$installed_stopped\" = 1 ] && [ -f '$D/enabled' ]; then
     test_lifecycle_child '$D/ctl.sh' restart || echo 'installed supervisor did not restart' >&2
   fi
 }
@@ -249,6 +250,7 @@ if $PROD_BT_CTL; then
     stop_status=\$?
     # ctl подтверждает остановку кодом 75, если не удалось только скрыть окно.
     if [ \"\$stop_status\" -eq 75 ]; then
+      installed_stopped=1
       echo 'installed Bluetooth window not hidden; leaving binaries untouched' >&2
       resume_installed
     else
@@ -256,6 +258,7 @@ if $PROD_BT_CTL; then
     fi
     exit \"\$stop_status\"
   }
+  installed_stopped=1
   if ! test_lifecycle_child '$D/ctl.sh' bt-restore; then
     echo 'installed Bluetooth not restored; leaving binaries untouched' >&2
     resume_installed
@@ -284,7 +287,9 @@ for marker in '$BT_OWNER' '$BT_OWNER.pending'; do
   if owner=\$(station_meta uid \"\$marker\"); then
     [ \"\$owner\" != \"\$uid\" ] || reject_bt_marker \"\$marker\"
   elif { [ \"\$?\" != 3 ] || [ -n \"\$meta_stat\" ]; } && { [ -e \"\$marker\" ] || [ -L \"\$marker\" ]; }; then
-    reject_bt_marker \"\$marker\"
+    echo \"could not read installed Bluetooth marker: \$marker; leaving binaries untouched\" >&2
+    resume_installed
+    exit 1
   fi
 done"
 # Готовим файлы до остановки сервиса. Сохраняем прежний слот отката и защиту
