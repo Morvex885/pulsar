@@ -68,13 +68,12 @@ up() {
       parent=$(cd -P "${dir%/*}" && pwd -P) || exit 1
       [ "$(pwd -P)" = "$parent/${dir##*/}" ] || exit 1'
     guard='if [ -n "$meta_stat" ] && [ "$dest" = ./ctl.sh ] &&
-        [ -f "$dest" ] && [ -x "$dest" ] && [ ! -L "$dest" ] &&
+        { [ -e "$dest" ] || [ -L "$dest" ]; } &&
         { [ -e ./bt-reserved ] || [ -L ./bt-reserved ] ||
           [ -e ./bt-owner ] || [ -L ./bt-owner ] ||
-          [ -e ./bt-owner.pending ] || [ -L ./bt-owner.pending ]; } &&
-        legacy_recovery_controller "$dir" 2>/dev/null; then
+          [ -e ./bt-owner.pending ] || [ -L ./bt-owner.pending ]; }; then
       legacy_bt_ctl_hint
-      echo "test Bluetooth recovery pending: keep the current test ctl.sh" >&2
+      echo "test Bluetooth recovery pending: keep the current test ctl.sh; to replace it, first run pulsar-install --no-enable" >&2
       exit 1
     fi'
   fi

@@ -49,7 +49,16 @@ meta_ready() {
 }
 if ! meta_ready; then
   echo '=== supervise: pulsar-meta недоступен: повторно запустите установщик Pulsar' > "$D/boot-error"
-  exit 1
+  # boot и ctl могли уже остановить штатный стек после успешной проверки.
+  while :; do
+    [ -f "$D/enabled" ] && ! pidof quasar_launcher2 maind >/dev/null 2>&1 || exit 1
+    sleep "$BACKOFF_MIN"
+    [ -f "$D/enabled" ] || exit 1
+    if meta_ready; then
+      ! pidof quasar_launcher2 maind >/dev/null 2>&1 || exit 1
+      break
+    fi
+  done
 fi
 
 # Старая ctl.sh не гарантирует возврат player при disable или откате.
@@ -322,7 +331,11 @@ while [ -f "$D/enabled" ]; do
     fi
     give_back "no usable binary"
   fi
-  inode=$("$D/pulsar-meta" identity "$BIN") || { say "could not identify $BIN"; exit 1; }
+  inode=$("$D/pulsar-meta" identity "$BIN") || {
+    say "could not identify $BIN; retrying"
+    sleep "$BACKOFF_MIN"
+    continue
+  }
   clear_dmix
   bt_managed=0 launch=$BIN installed_binary=
   if bt_blocked_now; then

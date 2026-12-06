@@ -57,16 +57,19 @@ bt_test_clear() {
   return 1
 }
 
-bt_test_wait() {
+# Повторяем только неопределённое состояние метаданных (2), не подтверждённый отказ.
+bt_retry_metadata() (
   bt_attempts=3
   while :; do
-    bt_test_clear
-    case $? in 0) return 0 ;; 1) return 1 ;; esac
+    "$@"
+    case $? in 0) return 0 ;; 2) ;; *) return 1 ;; esac
     bt_attempts=$((bt_attempts - 1))
     [ "$bt_attempts" -gt 0 ] || return 1
     sleep 1
   done
-}
+)
+
+bt_test_wait() { bt_retry_metadata bt_test_clear; }
 
 bt_test_ctl() {
   if [ "$0" != "$bt_test_dir/ctl.sh" ] || ! bt_test_dir_trusted; then
@@ -96,13 +99,13 @@ bt_check_owner_meta() {
     fi
     bt_exists "$start_marker" || continue
     echo "Не удалось проверить владельца маркера Bluetooth: $start_marker" >&2
-    return 1
+    return 2
   done
 }
 
 bt_service_clear() {
-  bt_test_clear || return 1
-  if [ -z "${PULSAR_BT_OWNER:-}" ]; then bt_check_owner_meta "$bt_legacy" || return 1; fi
+  bt_test_clear || return
+  if [ -z "${PULSAR_BT_OWNER:-}" ]; then bt_check_owner_meta "$bt_legacy" || return; fi
   service_owner=$(bt_owner_path) || return 0
   bt_check_owner_meta "$service_owner"
 }
@@ -121,8 +124,10 @@ bt_owner_lock_path() {
   [ -d "$bt_lock_dir" ] && [ ! -L "$bt_lock_dir" ] && [ -w "$bt_lock_dir" ] || return 1
   bt_lock=$bt_lock_dir/.pulsar-bt-lock
   if [ -e "$bt_lock" ] || [ -L "$bt_lock" ]; then
-    [ ! -L "$bt_lock" ] && [ -f "$bt_lock" ] &&
-      [ "$("$D/pulsar-meta" mode "$bt_lock")" = "$(id -u):600" ] || return 1
+    [ ! -L "$bt_lock" ] && [ -f "$bt_lock" ] || return 1
+    lock_uid=$(id -u) || return 2
+    lock_meta=$("$D/pulsar-meta" mode "$bt_lock") || return 2
+    [ "$lock_meta" = "$lock_uid:600" ] || return 1
   fi
   printf '%s\n' "$bt_lock"
 }
@@ -145,7 +150,7 @@ bt_locked() (
 bt_for_owners() {
   [ "${PULSAR_BT_OWNER:-}" != "$bt_test_owner" ] || return 1
   if command -v flock >/dev/null 2>&1; then
-    bt_lock=$(bt_owner_lock_path) || return 1
+    bt_lock=$(bt_owner_lock_path) || return
     bt_locked "$bt_lock" bt_for_owners_locked "$@"
   else
     bt_for_owners_locked bt_no_lock
@@ -161,7 +166,7 @@ bt_no_lock() {
       [ "$?" = 3 ] && continue
       bt_exists "$bt_marker" || continue
       bt_error 'не удалось проверить владельца маркера'
-      return 1
+      return 2
     }
     [ "$bt_marker_uid" != "$bt_lock_uid" ] || { bt_error 'для возврата владения нужен flock'; return 1; }
   done
@@ -171,7 +176,7 @@ bt_for_owners_locked() {
   bt_test_wait || return 1
   if [ -z "${PULSAR_BT_OWNER:-}" ]; then
     bt_owner=$bt_legacy
-    "$@" || return 1
+    "$@" || return
   fi
   bt_owner=$(bt_owner_path) || return 0
   "$@"
@@ -263,7 +268,8 @@ disable_locked() {
   bt_service_clear || return 1
   rm -f "$D/enabled" || return 1
   stop_service_locked || return 1
-  bt_for_owners bt_restore || return 1
+  bt_retry_metadata bt_for_owners bt_restore ||
+    { echo 'Bluetooth не восстановлен; после устранения ошибки повторите ctl.sh disable' >&2; return 1; }
   bt_test_wait && [ ! -f "$D/enabled" ] || return 1
   pidof quasar_launcher2 >/dev/null 2>&1 || "$Q" start >/dev/null 2>&1 7>&- || return 1
   rm -f "$D/boot-error"
@@ -358,7 +364,7 @@ bt_read_owner() {
     [ "$?" = 3 ] && return 0
     bt_exists "$bt_owner" || return 0
     bt_error 'не удалось проверить файл снимка'
-    return 1
+    return 2
   }
   # Чужой объект по старому пути в /tmp не мог появиться при нашем захвате.
   if [ "${bt_meta%%:*}" != "$bt_uid" ]; then
@@ -422,9 +428,11 @@ bt_hide() {
 }
 
 bt_restore_pending() {
-  [ ! -L "$bt_pending" ] && [ -f "$bt_pending" ] &&
-    [ "$("$D/pulsar-meta" snapshot "$bt_pending" 2>/dev/null)" = "$bt_uid:600:0" ] ||
-    bt_error 'некорректный файл незавершённой передачи'
+  [ ! -L "$bt_pending" ] && [ -f "$bt_pending" ] ||
+    { bt_error 'некорректный файл незавершённой передачи'; return 1; }
+  pending_meta=$("$D/pulsar-meta" snapshot "$bt_pending" 2>/dev/null) ||
+    { bt_error 'не удалось прочитать маркер незавершённой передачи'; return 2; }
+  [ "$pending_meta" = "$bt_uid:600:0" ] || bt_error 'некорректный файл незавершённой передачи'
 }
 
 # Те же ключи и проверка клиентов, что в supervise.sh перед запуском Pulsar.
@@ -445,7 +453,7 @@ clear_dmix() {
 }
 
 bt_restore() {
-  bt_read_owner || return 1
+  bt_read_owner || return
   bt_pending=$bt_owner.pending
   if [ "$bt_owner" = "$bt_legacy" ]; then
     # В общем /tmp не создаём новый маркер и не трогаем чужие файлы.
@@ -457,7 +465,7 @@ bt_restore() {
         bt_pending=
       else
         bt_error 'не удалось проверить владельца маркера'
-        return 1
+        return 2
       fi
     else
       bt_pending=
@@ -475,7 +483,7 @@ bt_restore() {
       (umask 077; set -C; : > "$bt_pending") ||
         { bt_error 'не удалось отметить незавершённый возврат'; return 1; }
     fi
-    bt_restore_pending || return 1
+    bt_restore_pending || return
   fi
 
   # Пространство пути подменяется только для изолированной проверки протокола.
@@ -591,7 +599,7 @@ case "$1" in
     service_locked disable_locked
     ;;
   restart)
-    bt_service_clear || exit 1
+    bt_retry_metadata bt_service_clear || exit 1
     if restart_daemon; then
       restarted
     else
