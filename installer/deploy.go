@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -56,6 +57,56 @@ func sha256File(p string) string {
 		return ""
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+var metaIdentity = regexp.MustCompile(`^[0-9]+:[0-9]+$`)
+var metaUpload = regexp.MustCompile(`^/data/pulsar/\.pulsar-meta\.[A-Za-z0-9]+$`)
+
+func deployMeta(s, arch string) error {
+	local := filepath.Join(root, "satellite", "build", arch, "pulsar-meta")
+	fi, err := os.Stat(local)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
+		return fmt.Errorf("%s missing or not a non-empty file", local)
+	}
+	want := sha256File(local)
+	if want == "" {
+		return fmt.Errorf("cannot hash %s", local)
+	}
+
+	dst := dataDir + "/pulsar-meta"
+	probe := func(path string) bool {
+		out, err := sh(s, path+" identity "+dataDir+" 2>/dev/null")
+		return err == nil && metaIdentity.MatchString(out)
+	}
+	if _, err := sh(s, "mkdir -p "+dataDir); err != nil {
+		return err
+	}
+	have, err := sh(s, "[ ! -L "+dst+" ] && [ -f "+dst+" ] && sha256sum "+dst)
+	if err == nil && firstField(have) == want && probe(dst) {
+		return nil
+	}
+	// Старый ADB SEND может расширить права файла; каталог остаётся закрытым до mv.
+	stage, err := sh(s, "umask 077; mktemp -d "+dataDir+"/.pulsar-meta.XXXXXX")
+	if err != nil || !metaUpload.MatchString(stage) {
+		return fmt.Errorf("cannot create temporary helper directory on station")
+	}
+	tmp := stage + "/pulsar-meta"
+	defer sh(s, "rm -f "+tmp+" && rmdir "+stage)
+	if err := push(s, local, tmp); err != nil {
+		return err
+	}
+	got, err := sh(s, "sha256sum "+tmp)
+	if err != nil || firstField(got) != want {
+		return fmt.Errorf("push corrupted (sha256 mismatch)")
+	}
+	if _, err := sh(s, "chmod 755 "+tmp); err != nil {
+		return err
+	}
+	if !probe(tmp) {
+		return fmt.Errorf("uploaded helper failed to run for %s", arch)
+	}
+	_, err = sh(s, "[ ! -d "+dst+" ] && mv -f "+tmp+" "+dst)
+	return err
 }
 
 // installOne deploys, (re)starts and checks one station; every step checks its own status. note is
@@ -107,7 +158,8 @@ func deployFiles(s, bin, arch, code string, zigbee bool) (changed, supChanged, o
 	sshOut := filepath.Join(root, "ssh", "out", arch)
 	deploy := filepath.Join(root, "satellite", "deploy")
 	fmt.Printf("== %s: daemon (%s)\n", s, arch)
-	if shTo(os.Stdout, s, "mkdir -p "+dataDir) != nil {
+	if err := deployMeta(s, arch); err != nil {
+		fmt.Fprintf(os.Stderr, "%s: cannot install pulsar-meta: %v\n", s, err)
 		return
 	}
 	want := sha256File(bin)
@@ -137,8 +189,9 @@ func deployFiles(s, bin, arch, code string, zigbee bool) (changed, supChanged, o
 			return
 		}
 	}
+	// Новый boot.sh проверяет допуск к запуску через ctl.sh, поэтому публикуется последним.
 	if shTo(os.Stdout, s, "cd "+dataDir+" && chmod 755 boot.sh.new supervise.sh.new ctl.sh.new &&\n"+
-		"     mv boot.sh.new boot.sh && mv supervise.sh.new supervise.sh && mv ctl.sh.new ctl.sh") != nil {
+		"     mv ctl.sh.new ctl.sh && mv supervise.sh.new supervise.sh && mv boot.sh.new boot.sh") != nil {
 		return
 	}
 	if code == "yandexmini" {

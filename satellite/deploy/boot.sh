@@ -8,6 +8,12 @@ D=/data/pulsar
 [ -f "$D/enabled" ] || exit 0
 # Never stop the Yandex stack when there is nothing to replace it with.
 [ -x "$D/pulsar" ] && [ -x "$D/supervise.sh" ] || exit 0
+if ! detail=$(PULSAR_DIR=$D "$D/ctl.sh" boot-check 2>&1); then
+  # В общем /tmp нельзя безопасно открыть новый лог из root-скрипта.
+  printf '=== boot: штатный стек оставлен: %s\n' "$detail" > "$D/boot-error"
+  exit 1
+fi
+rm -f "$D/boot-error"
 # Once per boot: two hooks (S99zpulsar and a leftover rootkeeper.sh line) may start this at the same
 # time, and both would pass the pidof checks below before either supervisor exists. Never removed:
 # releasing it before the exec would reopen that window; /tmp is tmpfs, so a reboot clears it.

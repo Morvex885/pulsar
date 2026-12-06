@@ -43,6 +43,24 @@ rotate() {
 
 say() { echo "=== supervise: $* $(date)" >> "$LOG"; }
 
+meta_ready() {
+  meta_id=$("$D/pulsar-meta" identity "$D" 2>/dev/null) || return 1
+  case "$meta_id" in *[!0-9:]*|:*|*:|*:*:*) return 1 ;; *:*) return 0 ;; *) return 1 ;; esac
+}
+if ! meta_ready; then
+  echo '=== supervise: pulsar-meta недоступен: повторно запустите установщик Pulsar' > "$D/boot-error"
+  # boot и ctl могли уже остановить штатный стек после успешной проверки.
+  while :; do
+    [ -f "$D/enabled" ] && ! pidof quasar_launcher2 maind >/dev/null 2>&1 || exit 1
+    sleep "$BACKOFF_MIN"
+    [ -f "$D/enabled" ] || exit 1
+    if meta_ready; then
+      ! pidof quasar_launcher2 maind >/dev/null 2>&1 || exit 1
+      break
+    fi
+  done
+fi
+
 # Старая ctl.sh не гарантирует возврат player при disable или откате.
 bt_allowed=${PULSAR_BT_MANAGED:-1}
 bt_owner=$("$D/ctl.sh" bt-restore --owner-path 2>/dev/null) || bt_owner=
@@ -63,16 +81,35 @@ bt_pinned_now() { [ ! -L "$bt_executable" ] && [ "$BIN" -ef "$bt_executable" ]; 
 bt_exists() { [ -e "$1" ] || [ -L "$1" ]; }
 bt_pending() { [ -n "$bt_owner" ] && { bt_exists "$bt_owner" || bt_exists "$bt_owner.pending"; }; }
 
+bt_test_reserved() {
+  bt_exists "$bt_test_dir/bt-reserved" || bt_exists "$bt_test_dir/bt-owner" ||
+    bt_exists "$bt_test_dir/bt-owner.pending"
+}
+
 bt_test_clear() {
   # Проверяем здесь, даже если установленная ctl.sh ещё не знает о тестовом снимке.
   bt_test_dir=/tmp/pulsar-test
-  [ -d "$bt_test_dir" ] && [ ! -L "$bt_test_dir" ] &&
-    { bt_exists "$bt_test_dir/bt-reserved" || bt_exists "$bt_test_dir/bt-owner" ||
-      bt_exists "$bt_test_dir/bt-owner.pending"; } &&
-    bt_test_uid=$(id -u) &&
-    [ "$(stat -c '%u:%a' "$bt_test_dir" 2>/dev/null)" = "$bt_test_uid:700" ] || return 0
+  [ -d "$bt_test_dir" ] && [ ! -L "$bt_test_dir" ] || return 0
+  bt_test_reserved || return 0
+  bt_test_uid=$(id -u) || return 1
+  bt_test_mode=$("$D/pulsar-meta" mode "$bt_test_dir" 2>/dev/null) || {
+    [ "$?" = 3 ] && return 0
+    bt_exists "$bt_test_dir" || return 0
+    say 'Не удалось проверить метаданные тестового каталога Bluetooth'
+    return 2
+  }
+  [ "$bt_test_mode" = "$bt_test_uid:700" ] && bt_test_reserved || return 0
   say 'Bluetooth тестового экземпляра не восстановлен: выполните test-stop'
   return 1
+}
+
+bt_test_wait() {
+  while :; do
+    bt_test_clear
+    case $? in 0) return 0 ;; 1) return 1 ;; esac
+    [ -f "$D/enabled" ] || return 1
+    sleep "$BACKOFF_MIN"
+  done
 }
 
 remember_bt_executable() {
@@ -98,7 +135,7 @@ remember_bt_executable() {
 }
 
 bt_protocol_supported() {
-  probe_inode=$(stat -Lc '%d:%i' "$bt_executable") || return 2
+  probe_inode=$("$D/pulsar-meta" identity "$bt_executable") || return 2
   if [ "$probe_inode" != "$bt_protocol_inode" ]; then
     # Первый аргумент --version безопасен и для старого демона.
     probe_output=$(mktemp "$D/.bt-probe.XXXXXX") || return 2
@@ -112,10 +149,23 @@ bt_protocol_supported() {
       fi
     fi
     rm -f "$probe_output" || return 2
-    [ "$probe_result" != 2 ] && [ "$probe_inode" = "$(stat -Lc '%d:%i' "$bt_executable")" ] || return 2
+    [ "$probe_result" != 2 ] &&
+      [ "$probe_inode" = "$("$D/pulsar-meta" identity "$bt_executable")" ] || return 2
     bt_protocol_inode=$probe_inode bt_protocol=$probe_result
   fi
   return "$bt_protocol"
+}
+
+# 1: маркер исчез или принадлежит другому UID; 2: существующий маркер не проверен.
+our_marker() {
+  bt_exists "$1" || return 1
+  marker_uid=$("$D/pulsar-meta" uid "$1" 2>/dev/null) || {
+    [ "$?" = 3 ] && return 1
+    bt_exists "$1" || return 1
+    say "could not read Bluetooth marker owner: $1"
+    return 2
+  }
+  [ "$marker_uid" = "$2" ]
 }
 
 restore_bt() {
@@ -126,12 +176,13 @@ restore_bt() {
       return 1
     fi
     # Старый ctl мог вернуть успех, не зная о снимке или маркере передачи.
+    restore_uid=$(id -u) || return 1
     for marker in "$restore_owner" "$restore_owner.pending"; do
-      if bt_exists "$marker" &&
-        [ "$(stat -c '%u' "$marker" 2>/dev/null)" = "$(id -u)" ]; then
-        say "Bluetooth restore left an ownership marker in place"
-        return 1
-      fi
+      our_marker "$marker" "$restore_uid"
+      case $? in
+        0) say "Bluetooth restore left an ownership marker in place"; return 1 ;;
+        2) return 1 ;;
+      esac
     done
   fi
   return 0
@@ -142,7 +193,7 @@ restore_bt() {
 wait_restore_bt() {
   restore_delay=$BACKOFF_MIN
   while [ -f "$D/enabled" ]; do
-    bt_test_clear || return 1
+    bt_test_wait || return 1
     if restore_bt "$@"; then
       [ -f "$D/enabled" ]
       return
@@ -164,10 +215,10 @@ install_prev() {
 
 give_back() { # Возврат стека Яндекса, как в ctl.sh disable.
   wait_restore_bt || exit 0
-  bt_test_clear || exit 1
-  rm -f "$D/enabled"
+  bt_test_wait || exit 1
+  # Не прерываем переход из-за временной ошибки после снятия enabled.
+  [ -f "$D/enabled" ] && rm -f "$D/enabled" || exit 1
   say "$1; disabled, starting the Yandex stack"
-  bt_test_clear || exit 1
   pidof quasar_launcher2 >/dev/null 2>&1 || "$Q" start >/dev/null 2>&1
   exit 1
 }
@@ -224,6 +275,8 @@ launch_daemon() {
     sleep 1
   done
   exec 7>&-
+  # После новой попытки запуска причину отказа нужно искать в логе демона.
+  [ ! -e "$D/boot-error" ] || rm -f "$D/boot-error"
   PULSAR_BT_MANAGED=$bt_managed PULSAR_BT_OWNER=$bt_owner PULSAR_INSTALLED_BINARY=$installed_binary \
     exec "$launch" "$D/state.conf"
 }
@@ -244,20 +297,29 @@ else
 fi
 
 fails=0 swapped=0 backoff=$BACKOFF_MIN last_inode= bt_protocol_inode= bt_protocol=
-bt_test_clear || exit 1
-if [ -z "${PULSAR_BT_OWNER:-}" ] &&
-  uid=$(id -u) &&
-  { [ "$(stat -c '%u' "$bt_legacy" 2>/dev/null)" = "$uid" ] ||
-    [ "$(stat -c '%u' "$bt_legacy.pending" 2>/dev/null)" = "$uid" ]; }; then
-  # Старый снимок не связан с новым путём и не должен пережить новый захват.
-  wait_restore_bt "$bt_legacy" || exit 0
+bt_test_wait || exit 1
+if [ -z "${PULSAR_BT_OWNER:-}" ]; then
+  uid=$(id -u) || exit 1
+  for marker in "$bt_legacy" "$bt_legacy.pending"; do
+    while [ -f "$D/enabled" ]; do
+      our_marker "$marker" "$uid"
+      case $? in
+        0)
+          # Старый снимок не связан с новым путём и не должен пережить новый захват.
+          wait_restore_bt "$bt_legacy" || exit 0
+          break 2 ;;
+        1) break ;;
+        2) rotate; sleep "$BACKOFF_MIN" ;;
+      esac
+    done
+  done
 fi
 if [ -z "$bt_owner" ] && [ -n "$boot_id" ]; then
   # Если ctl заменили старой версией, снимок всё равно нельзя оставлять новому плееру.
   wait_restore_bt "$D/.pulsar-bt-owner.$boot_id" || exit 0
 fi
 while [ -f "$D/enabled" ]; do
-  bt_test_clear || exit 1
+  bt_test_wait || exit 1
   if [ -n "$bt_owner" ] && bt_exists "$bt_owner.pending"; then wait_restore_bt || exit 0; fi
   rotate
   if [ ! -x "$BIN" ]; then
@@ -269,7 +331,11 @@ while [ -f "$D/enabled" ]; do
     fi
     give_back "no usable binary"
   fi
-  inode=$(stat -Lc '%d:%i' "$BIN") || { say "could not identify $BIN"; exit 1; }
+  inode=$("$D/pulsar-meta" identity "$BIN") || {
+    say "could not identify $BIN; retrying"
+    sleep "$BACKOFF_MIN"
+    continue
+  }
   clear_dmix
   bt_managed=0 launch=$BIN installed_binary=
   if bt_blocked_now; then
@@ -281,8 +347,14 @@ while [ -f "$D/enabled" ]; do
       bt_lock_protocol=$("$D/ctl.sh" bt-restore --owner-lock 2>/dev/null) &&
       [ "$bt_lock_protocol" = pulsar-bt-owner-lock/2 ]; then
       # Шестибайтный снимок умеет возвращать ctl без блокировки.
-      if [ "$(stat -c '%s' "$bt_owner" 2>/dev/null)" = 6 ]; then
-        wait_restore_bt || exit 0
+      if bt_exists "$bt_owner"; then
+        if owner_size=$("$D/pulsar-meta" size "$bt_owner" 2>/dev/null); then
+          if [ "$owner_size" = 6 ]; then wait_restore_bt || exit 0; fi
+        elif [ "$?" != 3 ] && bt_exists "$bt_owner"; then
+          say "could not read Bluetooth snapshot size: $bt_owner"
+          sleep "$BACKOFF_MIN"
+          continue
+        fi
       fi
       if ! bt_pinned_now; then
         wait_restore_bt || exit 0
@@ -325,12 +397,16 @@ while [ -f "$D/enabled" ]; do
     exec 7>&-
     continue
   fi
-  if [ "$inode" != "$(stat -Lc '%d:%i' "$BIN")" ] ||
+  if [ "$inode" != "$("$D/pulsar-meta" identity "$BIN")" ] ||
     { [ "$bt_managed" = 1 ] && ! bt_pinned_now; }; then
     exec 7>&-
     continue
   fi
-  bt_test_clear || exit 1
+  bt_test_clear
+  case $? in
+    1) exit 1 ;;
+    2) exec 7>&-; sleep "$BACKOFF_MIN"; continue ;;
+  esac
   if registered_daemon; then
     say "pulsar is still running (pid $daemon_pid); not starting another instance"
     exit 1
@@ -371,7 +447,7 @@ while [ -f "$D/enabled" ]; do
   if [ $fails -ge $CRASHES ]; then
     if [ "$swapped" = 0 ] && [ -f "$BIN.prev" ] && ! cmp -s "$BIN" "$BIN.prev"; then
       wait_restore_bt || exit 0
-      [ "$last_inode" = "$(stat -Lc '%d:%i' "$BIN")" ] || continue
+      [ "$last_inode" = "$("$D/pulsar-meta" identity "$BIN")" ] || continue
       if { [ "$BIN" -ef "$BIN.bad" ] || ln -f "$BIN" "$BIN.bad"; } && install_prev; then
         swapped=1 fails=0 backoff=$BACKOFF_MIN
         note=; [ -f "$D/api_key" ] && note="; api_key is set: the previous binary may not support API encryption, so Home Assistant (which holds the key) may be unable to connect - remove the key in HA or re-add the device"

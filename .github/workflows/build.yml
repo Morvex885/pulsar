@@ -62,6 +62,7 @@ jobs:
           path: |
             satellite/build/${{ matrix.arch }}/pulsar
             satellite/build/${{ matrix.arch }}/pulsar.debug
+            satellite/build/${{ matrix.arch }}/pulsar-meta
           if-no-files-found: error
 
   check:
@@ -195,7 +196,7 @@ jobs:
           cp artifacts/radio/zigbee-*.ybl .
           for a in aarch64 armhf; do
             mkdir -p satellite/build/$a ssh/out/$a
-            cp artifacts/pulsar-$a/pulsar satellite/build/$a/pulsar
+            cp artifacts/pulsar-$a/pulsar artifacts/pulsar-$a/pulsar-meta satellite/build/$a/
             cp artifacts/ssh/$a/dropbearmulti artifacts/ssh/$a/sftp-server ssh/out/$a/
             cp artifacts/pulsar-$a/pulsar pulsar-$a.bin
             cp artifacts/pulsar-$a/pulsar.debug pulsar-$a.debug

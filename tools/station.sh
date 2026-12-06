@@ -56,16 +56,26 @@ shell_quote() {
 }
 up() {
   src=$1 dir=$2 name=$3
-  prepare= check=
+  prepare= check= guard=
   if [ "$dir" = "$T" ]; then
     prepare="$TEST_LOCK
       test_lifecycle_lock '$D'
       $TEST_DIR_CHECK
+      meta_ready '$D' || exit 1
       if [ ! -e \"\$dir\" ] && [ ! -L \"\$dir\" ]; then (umask 077; mkdir \"\$dir\") || exit 1; fi
       test_dir_check \"\$dir\" || exit 1"
     check='test_dir_check . || exit 1
       parent=$(cd -P "${dir%/*}" && pwd -P) || exit 1
       [ "$(pwd -P)" = "$parent/${dir##*/}" ] || exit 1'
+    guard='if [ -n "$meta_stat" ] && [ "$dest" = ./ctl.sh ] &&
+        { [ -e "$dest" ] || [ -L "$dest" ]; } &&
+        { [ -e ./bt-reserved ] || [ -L ./bt-reserved ] ||
+          [ -e ./bt-owner ] || [ -L ./bt-owner ] ||
+          [ -e ./bt-owner.pending ] || [ -L ./bt-owner.pending ]; }; then
+      legacy_bt_ctl_hint
+      echo "test Bluetooth recovery pending: keep the current test ctl.sh; to replace it, first run pulsar-install --no-enable" >&2
+      exit 1
+    fi'
   fi
   size=$(wc -c < "$src") || return 1
   if command -v sha256sum >/dev/null 2>&1; then hash=$(sha256sum < "$src") || return 1
@@ -76,6 +86,7 @@ up() {
     cd -P \"\$dir\" || exit 1
     $check
     dest=$(shell_quote "./$name")
+    $guard
     [ ! -d \"\$dest\" ] || exit 1
     tmp=\$(mktemp ./.upload.XXXXXX) || exit 1
     trap 'rm -f \"\$tmp\"' EXIT
@@ -121,9 +132,53 @@ EOF
 )
 # Из /tmp запускаем код только из закрытого каталога текущего SSH-пользователя.
 TEST_DIR_CHECK=$(cat <<'EOF'
+# Не используем PATH или содержимое тестового каталога для проверки доверия.
+meta_ready() {
+  meta_helper=$1/pulsar-meta
+  if [ -e "$meta_helper" ] || [ -L "$meta_helper" ]; then
+    meta_stat=
+    if [ ! -L "$meta_helper" ] && meta_id=$("$meta_helper" identity "$1" 2>/dev/null); then
+      case "$meta_id" in *[!0-9:]*|:*|*:|*:*:*) ;; *:*) return 0 ;; esac
+    fi
+  else
+    for meta_stat in /bin/stat /usr/bin/stat; do
+      if [ -x "$meta_stat" ] && "$meta_stat" -c '%u:%a' "$1" >/dev/null 2>&1; then return 0; fi
+    done
+  fi
+  echo 'pulsar-meta unavailable: run the current Pulsar installer before changing the station' >&2
+  return 1
+}
+legacy_bt_ctl_hint() {
+  echo 'Bluetooth on a legacy install: keep a test ctl.sh that supports ownership locking without pulsar-meta, or run the current Pulsar installer' >&2
+}
+test_owner_protocol() {
+  PULSAR_BT_OWNER="$1/bt-owner" "$1/ctl.sh" bt-restore --owner-lock
+}
+legacy_recovery_protocol() {
+  proto=$(test_owner_protocol "$1") || return 1
+  case "$proto" in pulsar-bt-owner-lock/1|pulsar-bt-owner-lock/2) return 0 ;; *) return 1 ;; esac
+}
+legacy_recovery_controller() {
+  # Пустой .pending можно снять под flock даже без dbus-send.
+  if lock_path=$(PULSAR_BT_OWNER="$1/bt-owner" "$1/ctl.sh" bt-restore --owner-lock-path) &&
+     [ "$lock_path" = "$1/.pulsar-bt-lock" ]; then return 0; fi
+  legacy_recovery_protocol "$1"
+}
+station_meta() {
+  if [ -n "$meta_stat" ]; then
+    case "$1" in mode) fmt='%u:%a' ;; uid) fmt='%u' ;; *) return 2 ;; esac
+    "$meta_stat" -c "$fmt" "$2"
+  else
+    "$meta_helper" "$@"
+  fi
+}
 test_dir_check() {
   if [ -d "$1" ] && [ ! -L "$1" ] && uid=$(id -u); then
-    case $(stat -c '%u:%a' "$1") in
+    if ! mode=$(station_meta mode "$1"); then
+      echo 'could not read test directory metadata' >&2
+      return 1
+    fi
+    case "$mode" in
       "$uid:700") return 0 ;;
       "$uid:755")
         echo "legacy test directory: if no test or Bluetooth recovery is pending, move $1 to an unused name, keep it for inspection, and push fresh files" >&2 ;;
@@ -135,6 +190,7 @@ test_dir_check() {
 EOF
 )
 TEST_DIR_OPTIONAL="$TEST_DIR_CHECK
+  meta_ready '$D' || exit 1
   if [ -e '$T' ] || [ -L '$T' ]; then test_dir_check '$T' || exit 1; fi"
 # Один inode на весь жизненный цикл стенда. cleanup не удаляет его вместе с тестовыми файлами.
 # flock доступен на станциях и сам отпускает блокировку при гибели последнего владельца FD.
@@ -173,8 +229,18 @@ TEST_HANDOFF="$TEST_LOCK
 PROD_BT_CTL="'$D/ctl.sh' bt-restore --supported >/dev/null 2>&1 ||
   '$D/ctl.sh' bt-restore --check >/dev/null 2>&1"
 PROD_BT_RESTORE="
+for marker in '$BT_OWNER' '$BT_OWNER.pending'; do
+  [ -e \"\$marker\" ] || [ -L \"\$marker\" ] || continue
+  station_meta uid \"\$marker\" >/dev/null ||
+    { [ \"\$?\" = 3 ] && [ -z \"\$meta_stat\" ] && continue
+      if [ -e \"\$marker\" ] || [ -L \"\$marker\" ]; then
+        echo 'could not read installed Bluetooth marker; leaving service untouched' >&2
+        exit 1
+      fi; }
+done
+installed_stopped=0
 resume_installed() {
-  if [ -f '$D/enabled' ]; then
+  if [ \"\$installed_stopped\" = 1 ] && [ -f '$D/enabled' ]; then
     test_lifecycle_child '$D/ctl.sh' restart || echo 'installed supervisor did not restart' >&2
   fi
 }
@@ -183,6 +249,7 @@ if $PROD_BT_CTL; then
     stop_status=\$?
     # ctl подтверждает остановку кодом 75, если не удалось только скрыть окно.
     if [ \"\$stop_status\" -eq 75 ]; then
+      installed_stopped=1
       echo 'installed Bluetooth window not hidden; leaving binaries untouched' >&2
       resume_installed
     else
@@ -190,6 +257,7 @@ if $PROD_BT_CTL; then
     fi
     exit \"\$stop_status\"
   }
+  installed_stopped=1
   if ! test_lifecycle_child '$D/ctl.sh' bt-restore; then
     echo 'installed Bluetooth not restored; leaving binaries untouched' >&2
     resume_installed
@@ -215,7 +283,13 @@ done
 uid=\$(id -u) || exit 1
 for marker in '$BT_OWNER' '$BT_OWNER.pending'; do
   [ -e \"\$marker\" ] || [ -L \"\$marker\" ] || continue
-  owner=\$(stat -c '%u' \"\$marker\") && [ \"\$owner\" != \"\$uid\" ] || reject_bt_marker \"\$marker\"
+  if owner=\$(station_meta uid \"\$marker\"); then
+    [ \"\$owner\" != \"\$uid\" ] || reject_bt_marker \"\$marker\"
+  elif { [ \"\$?\" != 3 ] || [ -n \"\$meta_stat\" ]; } && { [ -e \"\$marker\" ] || [ -L \"\$marker\" ]; }; then
+    echo \"could not read installed Bluetooth marker: \$marker; leaving binaries untouched\" >&2
+    resume_installed
+    exit 1
+  fi
 done"
 # Готовим файлы до остановки сервиса. Сохраняем прежний слот отката и защиту
 # по inode, пока не обновлены метаданные и не переименован исполняемый файл.
@@ -308,6 +382,7 @@ vol=$3
 station=$4
 bt=$5
 test_lifecycle_lock "$D"
+meta_ready "$D" || exit 1
 test_dir_check "$T" || exit 1
 production_stopped() {
   ! pidof supervise.sh >/dev/null || { echo 'run stop first' >&2; return 1; }
@@ -327,8 +402,9 @@ if [ "$bt" = 1 ]; then
       { echo 'Yandex mode or stack running: Bluetooth test refused' >&2; return 1; }
   }
   stock_stopped || exit 1
-  if [ "$(PULSAR_BT_OWNER="$T/bt-owner" "$T/ctl.sh" bt-restore --owner-lock 2>/dev/null)" != pulsar-bt-owner-lock/2 ]; then
-    echo 'Bluetooth test needs a separately pushed satellite/deploy/ctl.sh with Bluetooth ownership locking' >&2
+  if ! test_protocol=$(test_owner_protocol "$T") || [ "$test_protocol" != pulsar-bt-owner-lock/2 ]; then
+    if [ -n "$meta_stat" ]; then legacy_bt_ctl_hint
+    else echo 'Bluetooth test needs a separately pushed satellite/deploy/ctl.sh with Bluetooth ownership locking' >&2; fi
     exit 1
   fi
   if ! production_lock=$("$D/ctl.sh" bt-restore --owner-lock-path 2>/dev/null) ||
@@ -424,10 +500,20 @@ EOF
       cat <<'EOF'
 T=$1
 test_lifecycle_lock "$2"
+meta_ready "$2" || exit 1
 if [ -e "$T" ] || [ -L "$T" ]; then test_dir_check "$T" || exit 1; fi
 test_bt_pending() {
-  [ -e "$T/bt-owner" ] || [ -L "$T/bt-owner" ] ||
-    [ -e "$T/bt-owner.pending" ] || [ -L "$T/bt-owner.pending" ]
+  test_bt_snapshot || [ -e "$T/bt-owner.pending" ] || [ -L "$T/bt-owner.pending" ]
+}
+test_bt_snapshot() {
+  [ -e "$T/bt-owner" ] || [ -L "$T/bt-owner" ]
+}
+legacy_can_stop() {
+  if ! test_bt_snapshot && test_bt_pending; then
+    legacy_recovery_controller "$T"
+  else
+    legacy_recovery_protocol "$T"
+  fi
 }
 reserved=0
 if [ -e "$T/bt-reserved" ] || [ -L "$T/bt-reserved" ]; then reserved=1; fi
@@ -462,6 +548,11 @@ if [ -s "$T/pid" ]; then
   if ! IFS= read -r p < "$T/pid"; then p=; fi
   case "$p" in ''|*[!0-9]*) p=0 ;; esac
   if [ "$p" -gt 1 ] 2>/dev/null && test_running; then
+    if [ -n "$meta_stat" ] && { [ "$reserved" = 1 ] || test_bt_pending; } &&
+       ! legacy_can_stop; then
+      legacy_bt_ctl_hint
+      exit 1
+    fi
     kill "$p" 2>/dev/null
     i=0
     while [ "$i" -lt 10 ] && test_running; do sleep 1; i=$((i + 1)); done
@@ -478,25 +569,27 @@ if [ -e "$T/pid" ] || [ -L "$T/test-launch" ] || [ "$reserved" = 1 ] || test_bt_
     p=${p##*/}
     ! test_running || { echo 'test pulsar still running, Bluetooth not restored' >&2; exit 1; }
   done
-  rm -f "$T/pid" "$T/.pid-launch" || exit 1
 fi
 # После выхода процесса, но до запуска штатного проигрывателя.
 clear_dmix
 if test_bt_pending; then
   if ! test_lifecycle_child "$T/ctl.sh" bt-restore --test; then
+    if [ -n "$meta_stat" ]; then legacy_bt_ctl_hint; fi
     echo 'test Bluetooth not restored: keep the test files, do not start the installed service' >&2
     exit 1
   fi
   if test_bt_pending; then
-    echo 'test Bluetooth not restored: push the current satellite/deploy/ctl.sh and retry test-stop; do not start the installed service' >&2
+    if [ -n "$meta_stat" ]; then legacy_bt_ctl_hint
+    else echo 'test Bluetooth not restored: push the current satellite/deploy/ctl.sh and retry test-stop' >&2; fi
+    echo 'do not start the installed service until test Bluetooth is restored' >&2
     exit 1
   fi
 fi
 EOF
-      printf '%s\n' 'rm -f "$T/test-launch" || exit 1' '[ "$reserved" = 0 ] || rm -f "$T/bt-reserved"'
+      printf '%s\n' 'rm -f "$T/pid" "$T/.pid-launch" "$T/test-launch" || exit 1' '[ "$reserved" = 0 ] || rm -f "$T/bt-reserved"'
     } | r sh -s -- "$T" "$D"
     echo stopped ;;
-  test-log) r "$TEST_DIR_CHECK; test_dir_check '$T' && tail -n ${1:-50} $T/log" ;;
+  test-log) r "$TEST_DIR_CHECK; meta_ready '$D' && test_dir_check '$T' && tail -n ${1:-50} $T/log" ;;
   swap)
     [ $# -eq 1 ] || usage
     own
@@ -555,6 +648,8 @@ EOF
        rm -rf $T || exit 1
        $DMIX" ;;
   status) r "$D/ctl.sh status; ls -l $D; df -Pk $D; cat $L/owner 2>/dev/null || echo 'no lock'" ;;
-  log) r "tail -n ${1:-50} /tmp/pulsar.log" ;;
+  log)
+    lines=$(shell_quote "${1:-50}")
+    r "'$D/ctl.sh' log $lines || tail -n $lines /tmp/pulsar.log" ;;
   *) usage ;;
 esac
