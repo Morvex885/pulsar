@@ -20,6 +20,7 @@ func TestDeployMeta(t *testing.T) {
 	oldRoot, oldADB, oldOpts := root, adbPath, opts
 	t.Cleanup(func() { root, adbPath, opts = oldRoot, oldADB, oldOpts })
 	const working = "#!/bin/sh\n[ \"$1\" = identity ] && [ -d \"$2\" ] && echo 12:345\n"
+	const nonzero = "#!/bin/sh\necho 12:345; exit 1\n"
 	for _, tc := range []struct {
 		name, local, existing, fault string
 		mode                         os.FileMode
@@ -29,10 +30,12 @@ func TestDeployMeta(t *testing.T) {
 		{"repair", working, working, "", 0o644, true, true},
 		{"publish", working, "old helper", "", 0o755, true, true},
 		{"corrupted", working, "old helper", "corrupt", 0o755, false, true},
-		{"nonzero", "#!/bin/sh\necho 12:345; exit 1\n", "old helper", "", 0o755, false, true},
+		{"nonzero", nonzero, "old helper", "", 0o755, false, true},
+		{"identical-nonzero", nonzero, nonzero, "", 0o755, false, true},
 		{"bad-output", "#!/bin/sh\necho not-an-inode\n", "old helper", "", 0o755, false, true},
 		{"missing", "", "old helper", "", 0o755, false, false},
-		{"interrupted", working, "old helper", "interrupt", 0o755, false, true},
+		{"interrupted-supervisor", working, "old helper", "supervise.sh.new", 0o755, false, true},
+		{"interrupted-controller", working, "old helper", "ctl.sh.new", 0o755, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tmp := filepath.Join(t.TempDir(), "fixture with spaces")
@@ -65,7 +68,7 @@ func TestDeployMeta(t *testing.T) {
 			write(trace, "", 0o600)
 			write(filepath.Join(tmp, "bin", "sync"), "#!/bin/sh\nexit 0\n", 0o755)
 			write(filepath.Join(tmp, "bin", "mv"), `#!/bin/sh
-if [ "$META_FAULT" = interrupt ] && [ "$1" = supervise.sh.new ]; then exit 1; fi
+if [ "$META_FAULT" = "$1" ]; then exit 1; fi
 exec "$META_HOST_MV" "$@"
 `, 0o755)
 			write(adbPath, `#!/bin/sh
@@ -101,7 +104,7 @@ esac
 				write(filepath.Join(device, f), "old "+f, 0o755)
 			}
 			for _, f := range []string{"boot.sh", "supervise.sh", "ctl.sh"} {
-				write(filepath.Join(root, "satellite", "deploy", f), "new "+f, 0o755)
+				write(filepath.Join(root, "satellite", "deploy", "station", f), "new "+f, 0o755)
 			}
 			remote := filepath.Join(device, "pulsar-meta")
 			write(remote, tc.existing, tc.mode)
@@ -118,12 +121,16 @@ esac
 			if staged, err := filepath.Glob(filepath.Join(device, ".pulsar-meta.*")); err != nil || len(staged) != 0 {
 				t.Fatalf("staging files left behind: %v (%v)", staged, err)
 			}
-			if tc.fault == "interrupt" {
-				if contents(remote) != working || contents(filepath.Join(device, "ctl.sh")) != "new ctl.sh" ||
+			if strings.HasSuffix(tc.fault, ".sh.new") {
+				wantSupervisor := "old supervise.sh"
+				if tc.fault == "ctl.sh.new" {
+					wantSupervisor = "new supervise.sh"
+				}
+				if contents(remote) != working || contents(filepath.Join(device, "ctl.sh")) != "old ctl.sh" ||
 					contents(filepath.Join(device, "boot.sh")) != "old boot.sh" ||
-					contents(filepath.Join(device, "supervise.sh")) != "old supervise.sh" ||
+					contents(filepath.Join(device, "supervise.sh")) != wantSupervisor ||
 					contents(filepath.Join(device, "pulsar")) != "old pulsar" {
-					t.Fatalf("interrupted publication left an incompatible boot hook: %s", commands)
+					t.Fatalf("interrupted publication left incompatible scripts: %s", commands)
 				}
 				return
 			}
@@ -152,5 +159,26 @@ esac
 				}
 			}
 		})
+	}
+}
+
+func TestFindRootRejectsOldPayload(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	deploy := filepath.Join(root, "satellite", "deploy")
+	if err := os.MkdirAll(filepath.Join(deploy, "station"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deploy, "boot.sh"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if dir, err := findRoot(); err == nil && dir == root {
+		t.Fatalf("found obsolete payload at %s", dir)
+	}
+	if err := os.WriteFile(filepath.Join(deploy, "station", "boot.sh"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if dir, err := findRoot(); err != nil || dir != root {
+		t.Fatalf("findRoot() = %q, %v; want %q", dir, err, root)
 	}
 }

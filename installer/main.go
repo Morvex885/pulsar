@@ -97,7 +97,8 @@ func parseArgs(args []string) (options, error) {
 // directory or one of its parents (repository checkout, `go -C installer run .`).
 func findRoot() (string, error) {
 	has := func(d string) bool {
-		_, err := os.Stat(filepath.Join(d, "satellite", "deploy", "boot.sh"))
+		// Старый установщик ищет boot.sh уровнем выше и не должен принимать комплект без установки pulsar-meta.
+		_, err := os.Stat(filepath.Join(d, "satellite", "deploy", "station", "boot.sh"))
 		return err == nil
 	}
 	if exe, err := os.Executable(); err == nil {

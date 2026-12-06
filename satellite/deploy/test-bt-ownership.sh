@@ -2,6 +2,7 @@
 # Запуск из любого каталога: sh satellite/deploy/test-bt-ownership.sh
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+station_scripts=$here/station
 station=$here/../../tools/station.sh
 BT_FIXTURE=$(mktemp -d /tmp/pulsar-bt-test.XXXXXX)
 fixture_process_start() (
@@ -35,6 +36,11 @@ cleanup() {
     esac
   fi
   touch "$BT_FIXTURE/register-release" "$BT_FIXTURE/exec-release"
+  if [ -f "$BT_FIXTURE/metadata-supervisor-active" ]; then
+    rm -f "$PULSAR_DIR/enabled"
+    touch "$BT_FIXTURE/metadata-retry-release"
+    await_file "$BT_FIXTURE/metadata-supervisor-exited"
+  fi
   p=${test_pid_for_cleanup:-}
   if [ -s "$BT_FIXTURE/test/pid" ]; then read -r p < "$BT_FIXTURE/test/pid"; fi
   if [ -n "$p" ] && [ "$("$REAL_READLINK" "/proc/$p/exe" 2>/dev/null)" = "$BT_FIXTURE/test/pulsar" ]; then
@@ -102,6 +108,13 @@ cat > "$PULSAR_DIR/pulsar-meta" <<'EOF'
 # Имитируем другой UID без root и chown на тестовом хосте.
 if [ "$2" = "${FAIL_META_PATH:-}" ]; then exit 1; fi
 if [ "$2" = "${GONE_META_PATH:-}" ]; then exit 3; fi
+if [ "$1:$2" = "identity:$PULSAR_DIR" ]; then
+  if [ "${FAIL_ENABLE_META:-0}" = 1 ] && ! "$REAL_FLOCK" -n "$PULSAR_DIR/.pulsar-launch-lock" true; then
+    echo 'identity:failed:enable' >> "$BT_FIXTURE/events"
+    exit 1
+  fi
+  if [ "${FAIL_BOOT_CHECK:-0}" = 1 ] && [ -f "$BT_FIXTURE/boot-wait-crossed" ]; then exit 1; fi
+fi
 if [ "$1" = identity ] && [ "$2" = "${FAIL_IDENTITY_ONCE:-}" ] && [ ! -e "$BT_FIXTURE/identity-failed" ]; then
   touch "$BT_FIXTURE/identity-failed"
   exit 1
@@ -156,9 +169,8 @@ if [ "$1" = size ] && [ "${FAIL_SIZE_ONCE:-0}" = 1 ] && [ ! -e "$BT_FIXTURE/size
   touch "$BT_FIXTURE/size-failed"
   exit 1
 fi
-if [ "$1:$2" = "mode:$BT_FIXTURE/test" ] && [ "${FAIL_MODE_ONCE:-0}" = 1 ] &&
-   [ ! -e "$BT_FIXTURE/mode-failed" ]; then
-  touch "$BT_FIXTURE/mode-failed"
+if [ "$1:$2" = "mode:$BT_FIXTURE/test" ] && [ "${FAIL_MODE_AFTER_HANDOFF:-0}" = 1 ] &&
+   [ ! -f "$BT_FIXTURE/metadata-retry-release" ] && grep -qx 'quasar:stop' "$BT_FIXTURE/events"; then
   exit 1
 fi
 if [ "$1" != identity ] &&
@@ -259,6 +271,7 @@ case "$*" in
       touch "$BT_FIXTURE/supervisor-running"
     fi
     if [ -f "$BT_FIXTURE/supervisor-running" ]; then echo 502; exit 0; fi ;;
+  quasar_launcher2) [ ! -f "$BT_FIXTURE/quasar-running" ] || { echo 503; exit 0; } ;;
   'quasar_launcher2 maind') [ ! -f "$BT_FIXTURE/quasar-running" ] || { echo 503; exit 0; } ;;
 esac
 exit 1
@@ -303,6 +316,9 @@ if [ "$1" = 2 ] && [ "${HOLD_TEST_EXEC:-0}" = 1 ]; then
 fi
 if [ "$1" = 1 ] && [ "${HOLD_TEST_REGISTER:-0}" = 1 ]; then
   exec "$REAL_SLEEP" 1
+fi
+if [ "$1:${FAIL_BOOT_CHECK:-0}" = 1:1 ]; then
+  touch "$BT_FIXTURE/boot-wait-crossed" "$BT_FIXTURE/quasar-running"
 fi
 if [ "$1:${HOLD_METADATA_RETRY:-0}" = 3:1 ]; then
   touch "$BT_FIXTURE/metadata-retry-held"
@@ -385,8 +401,14 @@ if [ "${CHECK_START_LOCK:-0}" = 1 ]; then
     exit 1
   fi
 fi
+if [ "${FAIL_MODE_AFTER_HANDOFF:-0}" = 1 ]; then touch "$BT_FIXTURE/metadata-supervisor-active"; fi
 echo 'supervisor:start' >> "$BT_FIXTURE/events"
 touch "$BT_FIXTURE/supervisor-running"
+if [ "${FAIL_MODE_AFTER_HANDOFF:-0}" = 1 ]; then
+  "$@" || :
+  rm "$BT_FIXTURE/supervisor-running" "$BT_FIXTURE/metadata-supervisor-active"
+  touch "$BT_FIXTURE/metadata-supervisor-exited"
+fi
 EOF
 cat > "$BT_FIXTURE/bin/mv" <<'EOF'
 #!/bin/sh
@@ -445,7 +467,7 @@ chmod +x "$BT_FIXTURE"/bin/*
 export PATH=$BT_FIXTURE/bin:$PATH
 for script in ctl.sh supervise.sh; do
   sed "s|/tmp/pulsar-test|$BT_FIXTURE/test|g; s|/tmp/pulsar-bt-owner|$BT_FIXTURE/legacy-owner|g; s|/tmp/pulsar.log|$PULSAR_LOG|g" \
-    "$here/$script" > "$PULSAR_DIR/$script"
+    "$station_scripts/$script" > "$PULSAR_DIR/$script"
 done
 chmod +x "$PULSAR_DIR/ctl.sh" "$PULSAR_DIR/supervise.sh"
 chmod +x "$PULSAR_DIR/pulsar-meta"
@@ -868,7 +890,7 @@ quasar:start'
 # Без flock неуправляемый Pulsar должен запуститься и через ctl, и из supervisor.
 no_flock=$BT_FIXTURE/no-flock
 mkdir "$no_flock"
-for command in awk cat date id ipcs killall mv pidof rm setsid sleep touch wc; do
+for command in awk cat date grep id ipcs killall mv pidof rm setsid sleep touch wc; do
   ln -s "$(command -v "$command")" "$no_flock/$command"
 done
 cat > "$BT_FIXTURE/no-flock-binary" <<'EOF'
@@ -887,12 +909,7 @@ expect 'quasar:stop
 supervisor:start
 unmanaged:no-flock'
 rm -f "$BT_FIXTURE/supervisor-running"
-trace
-touch "$PULSAR_DIR/enabled"
-FAIL_MODE_ONCE=1 FOREIGN_TEST_DIR=1 PATH="$no_flock" /bin/sh "$PULSAR_DIR/supervise.sh"
-expect 'unmanaged:no-flock'
-[ -f "$BT_FIXTURE/mode-failed" ] || fail 'metadata failure was not retried'
-rm -f "$BT_FIXTURE/test/bt-reserved"
+rm "$BT_FIXTURE/test/bt-reserved"
 for identity_path in "$PULSAR_DIR" "$PULSAR_DIR/pulsar"; do
   rm -f "$BT_FIXTURE/identity-failed"
   touch "$PULSAR_DIR/enabled"
@@ -913,7 +930,7 @@ rm "$BT_FIXTURE/quasar-running"
 # Отсутствие или поломка поставляемого helper не должны отключать рабочий стек.
 printf 'yandex,pickle\0' > "$BT_FIXTURE/compatible"
 sed "s|/data/pulsar|$PULSAR_DIR|g; s|/tmp/pulsar-boot.lock|$BT_FIXTURE/boot.lock|g; s|/proc/device-tree/compatible|$BT_FIXTURE/compatible|g; s|/proc/device-tree/amlogic-dt-id|$BT_FIXTURE/amlogic-dt-id|g; s|/system/vendor/quasar/|$BT_FIXTURE/bin/|g; s|$BT_FIXTURE/bin/q stop|$PULSAR_Q stop|g" \
-  "$here/boot.sh" > "$BT_FIXTURE/boot.sh"
+  "$station_scripts/boot.sh" > "$BT_FIXTURE/boot.sh"
 rm -f "$PULSAR_DIR/pulsar.bad"
 cp "$PULSAR_DIR/pulsar" "$PULSAR_DIR/pulsar.prev"
 mv "$PULSAR_DIR/pulsar-meta" "$BT_FIXTURE/meta.saved"
@@ -980,6 +997,14 @@ PULSAR_BT_OWNER= FAIL_META_PATH="$legacy_marker" reject ctl enable
   [ "$(cat "$legacy_marker")" = '1 0 0' ] || fail 'unreadable legacy marker did not block startup'
 rm "$legacy_marker"
 touch "$PULSAR_DIR/enabled"
+trace
+FAIL_BOOT_CHECK=1 reject sh "$BT_FIXTURE/boot.sh"
+expect ''
+[ -f "$BT_FIXTURE/boot-wait-crossed" ] && [ -f "$BT_FIXTURE/quasar-running" ] &&
+  grep -q 'pulsar-meta недоступен' "$PULSAR_DIR/boot-error" ||
+  fail 'boot stopped Yandex after metadata became unavailable'
+[ ! -e "$BT_FIXTURE/boot.lock" ] || fail 'late boot rejection kept the lock'
+rm "$BT_FIXTURE/quasar-running"
 expect ''
 sh "$BT_FIXTURE/boot.sh"
 expect 'quasar:stop
@@ -1004,6 +1029,11 @@ FAIL_META_PATH="$BT_FIXTURE/test" ctl enable
 expect 'quasar:stop
 supervisor:start'
 rm -f "$BT_FIXTURE/supervisor-running" "$PULSAR_DIR/enabled"
+trace
+FAIL_ENABLE_META=1 reject ctl enable
+expect 'identity:failed:enable'
+[ ! -e "$PULSAR_DIR/enabled" ] && [ ! -e "$BT_FIXTURE/supervisor-running" ] ||
+  fail 'enable changed state after the locked metadata check failed'
 chmod 755 "$BT_FIXTURE/test"
 touch "$BT_FIXTURE/test/bt-reserved"
 trace
@@ -1031,6 +1061,40 @@ ADD_RESERVATION_ON_STOP=1 reject ctl enable
 expect 'quasar:stop'
 [ ! -e "$BT_FIXTURE/supervisor-running" ] || fail 'enable ignored a reservation created during stop'
 rm -f "$BT_FIXTURE/test/bt-reserved" "$PULSAR_DIR/enabled"
+
+for reservation in kept removed yandex; do
+  trace
+  rm -f "$BT_FIXTURE/metadata-retry-held" "$BT_FIXTURE/metadata-retry-release" \
+    "$BT_FIXTURE/metadata-supervisor-exited"
+  msg=$(ADD_RESERVATION_ON_STOP=1 FAIL_MODE_AFTER_HANDOFF=1 HOLD_METADATA_RETRY=1 PATH="$no_flock" ctl enable)
+  [ "$msg" = 'Ожидание метаданных Bluetooth: запуск Pulsar отложен' ] ||
+    fail "enable did not report deferred startup: $msg"
+  await_file "$BT_FIXTURE/metadata-retry-held"
+  expect 'quasar:stop
+supervisor:start'
+  [ -f "$PULSAR_DIR/enabled" ] && [ -f "$BT_FIXTURE/test/bt-reserved" ] ||
+    fail 'supervisor did not wait for Bluetooth metadata with the reservation in place'
+  if [ "$reservation" != kept ]; then rm "$BT_FIXTURE/test/bt-reserved"; fi
+  if [ "$reservation" = yandex ]; then touch "$BT_FIXTURE/quasar-running"; fi
+  touch "$BT_FIXTURE/metadata-retry-release"
+  await_file "$BT_FIXTURE/metadata-supervisor-exited"
+  case "$reservation" in
+    kept)
+    expect 'quasar:stop
+supervisor:start'
+    [ -f "$BT_FIXTURE/test/bt-reserved" ] || fail 'supervisor removed the active reservation'
+    rm "$BT_FIXTURE/test/bt-reserved" "$PULSAR_DIR/enabled" ;;
+    removed)
+    expect 'quasar:stop
+supervisor:start
+unmanaged:no-flock' ;;
+    yandex)
+    expect 'quasar:stop
+supervisor:start'
+    [ -f "$BT_FIXTURE/quasar-running" ] || fail 'deferred launch interfered with Yandex restart'
+    rm "$BT_FIXTURE/quasar-running" "$PULSAR_DIR/enabled" ;;
+  esac
+done
 trace
 (umask 077; : > "$BT_FIXTURE/legacy-owner.pending")
 (umask 077; : > "$PULSAR_DIR/.pulsar-bt-lock")
@@ -1273,7 +1337,7 @@ printf '%s\n' pulsar-bt-owner-lock/1
 EOF
 chmod +x "$t/ctl.sh"
 msg=$(sh "$station" lite2 test-start --bt 2>&1) && fail 'accepted obsolete test ownership protocol'
-case "$msg" in *'needs a separately pushed satellite/deploy/ctl.sh'*) ;; *) fail "$msg" ;; esac
+case "$msg" in *'needs a separately pushed satellite/deploy/station/ctl.sh'*) ;; *) fail "$msg" ;; esac
 [ ! -L "$t/bt-reserved" ] && [ ! -e "$t/state.conf" ] || fail 'obsolete test ctl acquired a reservation'
 mv "$BT_FIXTURE/test-ctl-with-owner-lock" "$t/ctl.sh"
 rm "$PULSAR_DIR/enabled"
@@ -1544,7 +1608,7 @@ chmod +x "$t/ctl.sh"
 ln -s dead "$t/bt-reserved"
 (umask 077; printf '0 0 0\n' > "$t/bt-owner"; : > "$t/bt-owner.pending")
 msg=$(sh "$station" lite2 test-stop 2>&1) && fail 'accepted incomplete restore from an old test ctl'
-case "$msg" in *'push the current satellite/deploy/ctl.sh and retry test-stop'*) ;; *) fail "$msg" ;; esac
+case "$msg" in *'push the current satellite/deploy/station/ctl.sh and retry test-stop'*) ;; *) fail "$msg" ;; esac
 [ ! -e "$t/bt-owner" ] && [ -f "$t/bt-owner.pending" ] &&
   [ "$(readlink "$t/bt-reserved")" = dead ] || fail 'test-stop released an unfinished restore'
 reject sh "$station" lite2 start
@@ -1773,7 +1837,7 @@ expect ''
   mkdir "$PULSAR_DIR"
   legacy=$BT_FIXTURE/legacy-owner
   for script in ctl.sh supervise.sh; do
-    sed "s|/tmp/pulsar-bt-owner|$legacy|g; s|/tmp/pulsar-test|$BT_FIXTURE/test|g" "$here/$script" > "$PULSAR_DIR/$script"
+    sed "s|/tmp/pulsar-bt-owner|$legacy|g; s|/tmp/pulsar-test|$BT_FIXTURE/test|g" "$station_scripts/$script" > "$PULSAR_DIR/$script"
     chmod +x "$PULSAR_DIR/$script"
   done
   cp "$BT_FIXTURE/data/pulsar-meta" "$PULSAR_DIR/pulsar-meta"

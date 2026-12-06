@@ -157,6 +157,7 @@ func deployFiles(s, bin, arch, code string, zigbee bool) (changed, supChanged, o
 	changed, supChanged = true, true
 	sshOut := filepath.Join(root, "ssh", "out", arch)
 	deploy := filepath.Join(root, "satellite", "deploy")
+	scripts := filepath.Join(deploy, "station")
 	fmt.Printf("== %s: daemon (%s)\n", s, arch)
 	if err := deployMeta(s, arch); err != nil {
 		fmt.Fprintf(os.Stderr, "%s: cannot install pulsar-meta: %v\n", s, err)
@@ -181,17 +182,17 @@ func deployFiles(s, bin, arch, code string, zigbee bool) (changed, supChanged, o
 	// Scripts: a running shell reads its script incrementally, so replace them atomically (new inode).
 	// A running supervisor keeps executing the old inode: when supervise.sh changed it is reloaded.
 	supHave, _ := sh(s, "[ -f "+dataDir+"/supervise.sh ] && sha256sum "+dataDir+"/supervise.sh")
-	if firstField(supHave) == sha256File(filepath.Join(deploy, "supervise.sh")) {
+	if firstField(supHave) == sha256File(filepath.Join(scripts, "supervise.sh")) {
 		supChanged = false
 	}
 	for _, f := range []string{"boot.sh", "supervise.sh", "ctl.sh"} {
-		if push(s, filepath.Join(deploy, f), dataDir+"/"+f+".new") != nil {
+		if push(s, filepath.Join(scripts, f), dataDir+"/"+f+".new") != nil {
 			return
 		}
 	}
-	// Новый boot.sh проверяет допуск к запуску через ctl.sh, поэтому публикуется последним.
+	// ctl.sh полагается на проверку Bluetooth в новом supervisor, а boot.sh — на проверку через ctl.sh.
 	if shTo(os.Stdout, s, "cd "+dataDir+" && chmod 755 boot.sh.new supervise.sh.new ctl.sh.new &&\n"+
-		"     mv ctl.sh.new ctl.sh && mv supervise.sh.new supervise.sh && mv boot.sh.new boot.sh") != nil {
+		"     mv supervise.sh.new supervise.sh && mv ctl.sh.new ctl.sh && mv boot.sh.new boot.sh") != nil {
 		return
 	}
 	if code == "yandexmini" {

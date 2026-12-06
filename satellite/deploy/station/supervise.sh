@@ -112,6 +112,13 @@ bt_test_wait() {
   done
 }
 
+deferred_handoff_clear() {
+  if [ "${PULSAR_WAIT_BT_ADMISSION:-0}" = 1 ] && pidof quasar_launcher2 maind >/dev/null 2>&1; then
+    say 'Штатный стек уже запущен: для передачи управления выполните ctl.sh enable'
+    return 1
+  fi
+}
+
 remember_bt_executable() {
   [ -n "$bt_executable" ] && [ -n "$bt_owner" ] || return 1
   bt_pinned_now && return 0
@@ -297,7 +304,7 @@ else
 fi
 
 fails=0 swapped=0 backoff=$BACKOFF_MIN last_inode= bt_protocol_inode= bt_protocol=
-bt_test_wait || exit 1
+bt_test_wait && deferred_handoff_clear || exit 1
 if [ -z "${PULSAR_BT_OWNER:-}" ]; then
   uid=$(id -u) || exit 1
   for marker in "$bt_legacy" "$bt_legacy.pending"; do
@@ -407,6 +414,8 @@ while [ -f "$D/enabled" ]; do
     1) exit 1 ;;
     2) exec 7>&-; sleep "$BACKOFF_MIN"; continue ;;
   esac
+  deferred_handoff_clear || exit 1
+  PULSAR_WAIT_BT_ADMISSION=0
   if registered_daemon; then
     say "pulsar is still running (pid $daemon_pid); not starting another instance"
     exit 1

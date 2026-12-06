@@ -63,7 +63,7 @@ description: >-
   «Установка и станция».
 - Особые файлы установщика (как `asound.conf` для `yandexmini` в `installer/deploy.go`) — если
   модели нужен свой.
-- `satellite/deploy/boot.sh`: список `yandex,(...)` в проверке `compatible`.
+- `satellite/deploy/station/boot.sh`: список `yandex,(...)` в проверке `compatible`.
 - Без `yandex,*` в `compatible` нужен маркер по образцу `mini_from_board_and_cfg` (`model.rs`) и
   проверки в `probe()` (`installer/probe.go`) и `boot.sh`.
 - Правило «три места» (`model.rs`, `installer/probe.go`, `boot.sh`) — `docs/development.md`,
@@ -73,7 +73,7 @@ description: >-
   станция».
 - Ключ dmix: если `ipc_key` dmix воспроизведения модели (в `/etc/asound.conf` станции или в своём
   asound.conf установщика) не 1024 и не 2277 — добавить его в `clear_dmix`
-  (`satellite/deploy/supervise.sh`) и `cleanup` (`tools/station.sh`); иначе зависший lock не
+  (`satellite/deploy/station/supervise.sh`) и `cleanup` (`tools/station.sh`); иначе зависший lock не
   снимется (`docs/hardware.md`, «Зависший dmix lock»).
 
 ## 3. Измерения

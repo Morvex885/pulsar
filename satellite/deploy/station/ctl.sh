@@ -64,7 +64,7 @@ bt_retry_metadata() (
     "$@"
     case $? in 0) return 0 ;; 2) ;; *) return 1 ;; esac
     bt_attempts=$((bt_attempts - 1))
-    [ "$bt_attempts" -gt 0 ] || return 1
+    [ "$bt_attempts" -gt 0 ] || return 2
     sleep 1
   done
 )
@@ -245,9 +245,19 @@ restart_daemon() { service_locked stop_daemon; }
 start_supervisor() { service_locked start_supervisor_locked; }
 
 start_supervisor_locked() {
-  [ -f "$D/enabled" ] && bt_test_wait || return 1
+  [ -f "$D/enabled" ] || return 1
+  bt_start_deferred=0
+  bt_test_wait
+  case $? in
+    0) ;;
+    2)
+      # Если передача управления уже состоялась, supervisor продолжит проверку.
+      ! pidof quasar_launcher2 maind >/dev/null 2>&1 || return 1
+      bt_start_deferred=1 ;;
+    *) return 1 ;;
+  esac
   pidof supervise.sh >/dev/null 2>&1 && return 0
-  (trap '' HUP; exec setsid "$D/supervise.sh" 7>&- </dev/null >/dev/null 2>&1) &
+  (trap '' HUP; PULSAR_WAIT_BT_ADMISSION=$bt_start_deferred exec setsid "$D/supervise.sh" 7>&- </dev/null >/dev/null 2>&1) &
   i=0
   while [ $i -lt 3 ] && ! pidof supervise.sh >/dev/null 2>&1; do
     sleep 1
@@ -258,10 +268,15 @@ start_supervisor_locked() {
 
 enable_locked() {
   # Проверка может повториться под блокировкой, пока штатный стек ещё работает.
-  bt_test_wait || return 1
+  require_meta && bt_retry_metadata bt_service_clear || return 1
   touch "$D/enabled" || return 1
   "$Q" stop >/dev/null 2>&1 7>&-
-  start_supervisor_locked
+  start_supervisor_locked || return 1
+  if [ "$bt_start_deferred" = 1 ]; then
+    echo 'Ожидание метаданных Bluetooth: запуск Pulsar отложен'
+  else
+    echo 'enabled'
+  fi
 }
 
 disable_locked() {
@@ -593,7 +608,6 @@ case "$1" in
       exit 1
     fi
     service_locked enable_locked || { echo 'supervisor did not start' >&2; exit 1; }
-    echo "enabled"
     ;;
   disable)
     service_locked disable_locked
