@@ -18,14 +18,33 @@ bt_test_dir=/tmp/pulsar-test
 
 bt_test_owner=$bt_test_dir/bt-owner
 
+require_meta() {
+  if meta_id=$("$D/pulsar-meta" identity "$D" 2>/dev/null); then
+    case "$meta_id" in *[!0-9:]*|:*|*:|*:*:*) ;; *:*) return 0 ;; esac
+  fi
+  echo 'pulsar-meta недоступен: повторно запустите установщик Pulsar' >&2
+  return 1
+}
+
+bt_exists() { [ -e "$1" ] || [ -L "$1" ]; }
+
 bt_test_dir_trusted() {
-  [ -d "$bt_test_dir" ] && [ ! -L "$bt_test_dir" ] &&
-    bt_test_uid=$(id -u) && [ "$(stat -c '%u:%a' "$bt_test_dir" 2>/dev/null)" = "$bt_test_uid:700" ]
+  [ -d "$bt_test_dir" ] && [ ! -L "$bt_test_dir" ] || return 1
+  bt_test_uid=$(id -u) || return 2
+  if ! bt_test_mode=$("$D/pulsar-meta" mode "$bt_test_dir" 2>/dev/null); then
+    bt_exists "$bt_test_dir" || return 1
+    return 2
+  fi
+  [ "$bt_test_mode" = "$bt_test_uid:700" ]
 }
 
 bt_test_clear() {
   # Как в tools/station.sh: проверяем только закрытый каталог нашего UID.
-  bt_test_dir_trusted || return 0
+  bt_test_dir_trusted || {
+    [ "$?" = 1 ] && return 0
+    echo 'Не удалось проверить метаданные тестового каталога Bluetooth' >&2
+    return 1
+  }
   [ -e "$bt_test_dir/bt-reserved" ] || [ -L "$bt_test_dir/bt-reserved" ] ||
     [ -e "$bt_test_owner" ] || [ -L "$bt_test_owner" ] ||
     [ -e "$bt_test_owner.pending" ] || [ -L "$bt_test_owner.pending" ] || return 0
@@ -51,6 +70,25 @@ bt_owner_path() {
   printf '%s/.pulsar-bt-owner.%s\n' "$D" "$bt_boot"
 }
 
+bt_check_owner_meta() {
+  for start_marker in "$1" "$1.pending"; do
+    bt_exists "$start_marker" || continue
+    if start_uid=$("$D/pulsar-meta" uid "$start_marker" 2>/dev/null); then
+      case "$start_uid" in ''|*[!0-9]*) ;; *) continue ;; esac
+    fi
+    bt_exists "$start_marker" || continue
+    echo "Не удалось проверить владельца маркера Bluetooth: $start_marker" >&2
+    return 1
+  done
+}
+
+bt_service_clear() {
+  bt_test_clear || return 1
+  if [ -z "${PULSAR_BT_OWNER:-}" ]; then bt_check_owner_meta "$bt_legacy" || return 1; fi
+  service_owner=$(bt_owner_path) || return 0
+  bt_check_owner_meta "$service_owner"
+}
+
 bt_owner_lock_path() {
   command -v flock >/dev/null 2>&1 || return 1
   bt_lock_dir=$D
@@ -66,7 +104,7 @@ bt_owner_lock_path() {
   bt_lock=$bt_lock_dir/.pulsar-bt-lock
   if [ -e "$bt_lock" ] || [ -L "$bt_lock" ]; then
     [ ! -L "$bt_lock" ] && [ -f "$bt_lock" ] &&
-      [ "$(stat -c '%u:%a' "$bt_lock")" = "$(id -u):600" ] || return 1
+      [ "$("$D/pulsar-meta" mode "$bt_lock")" = "$(id -u):600" ] || return 1
   fi
   printf '%s\n' "$bt_lock"
 }
@@ -99,10 +137,15 @@ bt_for_owners() {
 bt_no_lock() {
   # Без flock новый захват запрещён, но станции без снимка не нужен возврат.
   bt_lock_uid=$(id -u) || return 1
-  if [ "$(stat -c '%u' "$bt_owner" 2>/dev/null)" = "$bt_lock_uid" ] ||
-    [ "$(stat -c '%u' "$bt_owner.pending" 2>/dev/null)" = "$bt_lock_uid" ]; then
-    bt_error 'для возврата владения нужен flock'
-  fi
+  for bt_marker in "$bt_owner" "$bt_owner.pending"; do
+    bt_exists "$bt_marker" || continue
+    if ! bt_marker_uid=$("$D/pulsar-meta" uid "$bt_marker" 2>/dev/null); then
+      bt_exists "$bt_marker" || continue
+      bt_error 'не удалось проверить владельца маркера'
+      return 1
+    fi
+    [ "$bt_marker_uid" != "$bt_lock_uid" ] || { bt_error 'для возврата владения нужен flock'; return 1; }
+  done
 }
 
 bt_for_owners_locked() {
@@ -274,7 +317,7 @@ bt_read_owner() {
   bt_flags=
   [ -L "$bt_owner" ] || [ -e "$bt_owner" ] || return 0
   bt_uid=$(id -u) || return 1
-  if ! bt_meta=$(stat -c '%u:%a:%s' "$bt_owner" 2>/dev/null); then
+  if ! bt_meta=$("$D/pulsar-meta" snapshot "$bt_owner" 2>/dev/null); then
     [ ! -L "$bt_owner" ] && [ ! -e "$bt_owner" ] && return 0
     bt_error 'не удалось проверить файл снимка'
     return 1
@@ -342,7 +385,7 @@ bt_hide() {
 
 bt_restore_pending() {
   [ ! -L "$bt_pending" ] && [ -f "$bt_pending" ] &&
-    [ "$(stat -c '%u:%a:%s' "$bt_pending" 2>/dev/null)" = "$bt_uid:600:0" ] ||
+    [ "$("$D/pulsar-meta" snapshot "$bt_pending" 2>/dev/null)" = "$bt_uid:600:0" ] ||
     bt_error 'некорректный файл незавершённой передачи'
 }
 
@@ -368,8 +411,17 @@ bt_restore() {
   bt_pending=$bt_owner.pending
   if [ "$bt_owner" = "$bt_legacy" ]; then
     # В общем /tmp не создаём новый маркер и не трогаем чужие файлы.
-    if { [ ! -e "$bt_pending" ] && [ ! -L "$bt_pending" ]; } ||
-      { bt_meta=$(stat -c '%u' "$bt_pending" 2>/dev/null) && [ "$bt_meta" != "$(id -u)" ]; }; then
+    if bt_exists "$bt_pending"; then
+      bt_uid=$(id -u) || return 1
+      if bt_meta=$("$D/pulsar-meta" uid "$bt_pending" 2>/dev/null); then
+        [ "$bt_meta" = "$bt_uid" ] || bt_pending=
+      elif bt_exists "$bt_pending"; then
+        bt_error 'не удалось проверить владельца маркера'
+        return 1
+      else
+        bt_pending=
+      fi
+    else
       bt_pending=
     fi
   fi
@@ -478,8 +530,18 @@ valid_key() { # 44 base64 chars (32 bytes + one '='), and 32 bytes when a decode
 }
 
 case "$1" in
+  enable|disable|restart|reload|rollback) require_meta || exit 1 ;;
+  api-key) [ -z "${2-}" ] || require_meta || exit 1 ;;
+  bt-restore)
+    case "$#:${2-}" in
+      1:|2:--self|2:--test|2:--hide|2:--test-check|2:--owner-lock-path|2:--owner-lock|2:--check)
+        require_meta || exit 1 ;;
+    esac ;;
+esac
+
+case "$1" in
   enable)
-    bt_test_clear || exit 1
+    bt_service_clear || exit 1
     if [ ! -x "$D/pulsar" ] || [ ! -x "$D/supervise.sh" ]; then
       echo "$D/pulsar or supervise.sh missing or not executable, nothing changed" >&2
       exit 1
@@ -490,7 +552,7 @@ case "$1" in
     echo "enabled"
     ;;
   disable)
-    bt_test_clear || exit 1
+    bt_service_clear || exit 1
     rm -f "$D/enabled"
     stop_service || exit 1
     service_locked bt_for_owners bt_restore || exit 1
@@ -499,7 +561,7 @@ case "$1" in
     echo "disabled, Yandex stack started"
     ;;
   restart)
-    bt_test_clear || exit 1
+    bt_service_clear || exit 1
     if restart_daemon; then
       restarted
     else
@@ -509,7 +571,7 @@ case "$1" in
     ;;
   reload)
     case "$#:${2-}" in 1:|2:--stop) ;; *) exit 2 ;; esac
-    bt_test_clear || exit 1
+    bt_service_clear || exit 1
     stop_service || exit 1
     if [ "${2-}" = --stop ]; then
       # 75: остановка подтверждена, не удалось только скрыть окно Bluetooth.
@@ -529,8 +591,11 @@ case "$1" in
     ;;
   rollback)
     [ "$#" -eq 1 ] || exit 2
-    bt_test_clear || exit 1
+    bt_service_clear || exit 1
     rollback
+    ;;
+  boot-check)
+    require_meta && bt_service_clear
     ;;
   status)
     [ -f "$D/enabled" ] && echo "mode: pulsar" || echo "mode: yandex"
@@ -538,6 +603,10 @@ case "$1" in
     echo "quasar pid: $(pidof quasar_launcher2 maind)"
     ;;
   log)
+    if [ -f "$D/boot-error" ]; then
+      cat "$D/boot-error"
+      [ -f /tmp/pulsar.log ] || exit 0
+    fi
     tail -n "${2:-50}" /tmp/pulsar.log
     ;;
   api-key)
@@ -546,7 +615,7 @@ case "$1" in
         [ -s "$D/api_key" ] && echo "api key: set" || echo "api key: not set (plaintext API)"
         ;;
       clear)
-        bt_test_clear || exit 1
+        bt_service_clear || exit 1
         rm -f "$D/api_key"
         echo "api key removed"
         restart_daemon || { echo "pulsar did not exit" >&2; exit 1; }
@@ -554,7 +623,7 @@ case "$1" in
         ;;
       *)
         valid_key "$2" || { echo "not a base64 encoding of 32 bytes (44 characters), nothing changed" >&2; exit 1; }
-        bt_test_clear || exit 1
+        bt_service_clear || exit 1
         (umask 077; printf '%s' "$2" > "$D/api_key.tmp") && chmod 600 "$D/api_key.tmp" && mv "$D/api_key.tmp" "$D/api_key" \
           || { rm -f "$D/api_key.tmp"; echo "cannot write $D/api_key" >&2; exit 1; }
         echo "api key set"

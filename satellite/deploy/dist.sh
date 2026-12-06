@@ -23,6 +23,7 @@ put() { # repo-relative path, mode
 }
 for a in aarch64 armhf; do
   put satellite/build/$a/pulsar 755
+  put satellite/build/$a/pulsar-meta 755
   put ssh/out/$a/dropbearmulti 755
   put ssh/out/$a/sftp-server 755
 done

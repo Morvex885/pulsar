@@ -137,11 +137,15 @@ TOOLS     := $(basename $(notdir $(wildcard crates/*/src/bin/*.rs)))
 # Builds of both arches share target/ and wait for each other on its lock. The deployed binary is
 # stripped (/data holds the binary, its .prev and the upload: ~80 MB on the Lite 2, ~20 MB on the
 # Mini 2).
-binary: $(SS_STAMP) FORCE
+binary: $(BUILD)/pulsar-meta $(SS_STAMP) FORCE
 	+$(ZIGBUILD) -p pulsar --bin pulsar
 	@mkdir -p $(BUILD)
 	cp $(OUT)/pulsar $(BUILD)/pulsar.debug
 	$(ZIG) objcopy --strip-all $(BUILD)/pulsar.debug $(BUILD)/pulsar
+
+$(BUILD)/pulsar-meta: deploy/pulsar-meta.c
+	@mkdir -p $(dir $@)
+	$(ZIG) cc -target $(TARGET) $(CPU) -std=c99 -Os -s -Wall -Wextra -Werror $< -o $@
 
 # Without pulsar: `make binary tools` copies target/.../pulsar outside cargo's lock. After binary
 # when both are asked for: two cargo-zigbuild starting at once race on creating their zig wrapper

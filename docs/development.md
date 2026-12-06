@@ -35,6 +35,8 @@
 - `pulsar` — стрипнутый, именно он ставится на станцию;
 - `pulsar.debug` — нестрипнутый, с таблицами строк, для разбора crash-отчёта (см.
   [«Диагностика»](#диагностика)).
+- `pulsar-meta` — часть установочного архива для той же ABI; обновляется вместе со скриптами
+  установщиком, не входит в обновление из HA и не откатывается вместе с демоном.
 
 `ssh/build.sh` собирает dropbear и sftp-server для `pulsar-install --ssh` и архивов релиза.
 
@@ -90,8 +92,8 @@ go -C installer run . <ip>[:port]    # установить или обнови�
 [`../installer/probe.go`](../installer/probe.go). Правило: вторая ABI в `abis()` — только для
 userspace, действительно встреченного на этой модели.
 
-**Раскладка `/data/pulsar`:** `pulsar`, `pulsar.prev`, `pulsar.bad`, `boot.sh`, `supervise.sh`,
-`ctl.sh`, `state.conf`, `api_key`, `enabled`, `sendspin/`, `zigbee-coordinator.ybl`,
+**Раскладка `/data/pulsar`:** `pulsar`, `pulsar.prev`, `pulsar.bad`, `pulsar-meta`, `boot.sh`,
+`supervise.sh`, `ctl.sh`, `state.conf`, `api_key`, `enabled`, `sendspin/`, `zigbee-coordinator.ybl`,
 `zigbee-router.ybl` (Миди), `asound.conf` (только Мини).
 
 - `.prev` — цель отката супервизора; `.bad` — бинарник, заменённый откатом после crash-цикла.
