@@ -61,7 +61,7 @@ ssh/build.sh
   [docs/development.md, «Сборка»](docs/development.md#сборка).
 - `make -C satellite check` должен проходить. Хостовые тесты покрывают Rust-крейты и установщик;
   поведение железа проверяется на станции (skill `station-test`).
-- Перед `git push`, `gh pr create` и тегом `v*` пройти skill `pre-publish-review` до чистого раунда.
+- Перед `git push`, `gh pr create` и тегом `v*` пройти ревью по skill `pre-publish-review`.
 
 ## Правила кода
 
