@@ -31,10 +31,11 @@ bt_exists() { [ -e "$1" ] || [ -L "$1" ]; }
 bt_test_dir_trusted() {
   [ -d "$bt_test_dir" ] && [ ! -L "$bt_test_dir" ] || return 1
   bt_test_uid=$(id -u) || return 2
-  if ! bt_test_mode=$("$D/pulsar-meta" mode "$bt_test_dir" 2>/dev/null); then
+  bt_test_mode=$("$D/pulsar-meta" mode "$bt_test_dir" 2>/dev/null) || {
+    [ "$?" = 3 ] && return 1
     bt_exists "$bt_test_dir" || return 1
     return 2
-  fi
+  }
   [ "$bt_test_mode" = "$bt_test_uid:700" ]
 }
 
@@ -75,6 +76,8 @@ bt_check_owner_meta() {
     bt_exists "$start_marker" || continue
     if start_uid=$("$D/pulsar-meta" uid "$start_marker" 2>/dev/null); then
       case "$start_uid" in ''|*[!0-9]*) ;; *) continue ;; esac
+    elif [ "$?" = 3 ]; then
+      continue
     fi
     bt_exists "$start_marker" || continue
     echo "Не удалось проверить владельца маркера Bluetooth: $start_marker" >&2
@@ -139,11 +142,12 @@ bt_no_lock() {
   bt_lock_uid=$(id -u) || return 1
   for bt_marker in "$bt_owner" "$bt_owner.pending"; do
     bt_exists "$bt_marker" || continue
-    if ! bt_marker_uid=$("$D/pulsar-meta" uid "$bt_marker" 2>/dev/null); then
+    bt_marker_uid=$("$D/pulsar-meta" uid "$bt_marker" 2>/dev/null) || {
+      [ "$?" = 3 ] && continue
       bt_exists "$bt_marker" || continue
       bt_error 'не удалось проверить владельца маркера'
       return 1
-    fi
+    }
     [ "$bt_marker_uid" != "$bt_lock_uid" ] || { bt_error 'для возврата владения нужен flock'; return 1; }
   done
 }
@@ -317,11 +321,12 @@ bt_read_owner() {
   bt_flags=
   [ -L "$bt_owner" ] || [ -e "$bt_owner" ] || return 0
   bt_uid=$(id -u) || return 1
-  if ! bt_meta=$("$D/pulsar-meta" snapshot "$bt_owner" 2>/dev/null); then
-    [ ! -L "$bt_owner" ] && [ ! -e "$bt_owner" ] && return 0
+  bt_meta=$("$D/pulsar-meta" snapshot "$bt_owner" 2>/dev/null) || {
+    [ "$?" = 3 ] && return 0
+    bt_exists "$bt_owner" || return 0
     bt_error 'не удалось проверить файл снимка'
     return 1
-  fi
+  }
   # Чужой объект по старому пути в /tmp не мог появиться при нашем захвате.
   if [ "${bt_meta%%:*}" != "$bt_uid" ]; then
     [ "$bt_owner" != "$bt_test_owner" ] || { bt_error 'чужой файл тестового снимка'; return 1; }
@@ -415,11 +420,11 @@ bt_restore() {
       bt_uid=$(id -u) || return 1
       if bt_meta=$("$D/pulsar-meta" uid "$bt_pending" 2>/dev/null); then
         [ "$bt_meta" = "$bt_uid" ] || bt_pending=
-      elif bt_exists "$bt_pending"; then
+      elif [ "$?" = 3 ] || ! bt_exists "$bt_pending"; then
+        bt_pending=
+      else
         bt_error 'не удалось проверить владельца маркера'
         return 1
-      else
-        bt_pending=
       fi
     else
       bt_pending=
@@ -558,6 +563,7 @@ case "$1" in
     service_locked bt_for_owners bt_restore || exit 1
     bt_test_clear || exit 1
     pidof quasar_launcher2 >/dev/null 2>&1 || "$Q" start >/dev/null 2>&1 || exit 1
+    rm -f "$D/boot-error"
     echo "disabled, Yandex stack started"
     ;;
   restart)

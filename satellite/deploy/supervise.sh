@@ -48,7 +48,7 @@ meta_ready() {
   case "$meta_id" in *[!0-9:]*|:*|*:|*:*:*) return 1 ;; *:*) return 0 ;; *) return 1 ;; esac
 }
 if ! meta_ready; then
-  say 'pulsar-meta недоступен: повторно запустите установщик Pulsar'
+  echo '=== supervise: pulsar-meta недоступен: повторно запустите установщик Pulsar' > "$D/boot-error"
   exit 1
 fi
 
@@ -72,20 +72,35 @@ bt_pinned_now() { [ ! -L "$bt_executable" ] && [ "$BIN" -ef "$bt_executable" ]; 
 bt_exists() { [ -e "$1" ] || [ -L "$1" ]; }
 bt_pending() { [ -n "$bt_owner" ] && { bt_exists "$bt_owner" || bt_exists "$bt_owner.pending"; }; }
 
+bt_test_reserved() {
+  bt_exists "$bt_test_dir/bt-reserved" || bt_exists "$bt_test_dir/bt-owner" ||
+    bt_exists "$bt_test_dir/bt-owner.pending"
+}
+
 bt_test_clear() {
   # Проверяем здесь, даже если установленная ctl.sh ещё не знает о тестовом снимке.
   bt_test_dir=/tmp/pulsar-test
   [ -d "$bt_test_dir" ] && [ ! -L "$bt_test_dir" ] || return 0
-  if ! bt_test_uid=$(id -u) || ! bt_test_mode=$("$D/pulsar-meta" mode "$bt_test_dir" 2>/dev/null); then
+  bt_test_reserved || return 0
+  bt_test_uid=$(id -u) || return 1
+  bt_test_mode=$("$D/pulsar-meta" mode "$bt_test_dir" 2>/dev/null) || {
+    [ "$?" = 3 ] && return 0
     bt_exists "$bt_test_dir" || return 0
     say 'Не удалось проверить метаданные тестового каталога Bluetooth'
-    return 1
-  fi
-  [ "$bt_test_mode" = "$bt_test_uid:700" ] &&
-    { bt_exists "$bt_test_dir/bt-reserved" || bt_exists "$bt_test_dir/bt-owner" ||
-      bt_exists "$bt_test_dir/bt-owner.pending"; } || return 0
+    return 2
+  }
+  [ "$bt_test_mode" = "$bt_test_uid:700" ] && bt_test_reserved || return 0
   say 'Bluetooth тестового экземпляра не восстановлен: выполните test-stop'
   return 1
+}
+
+bt_test_wait() {
+  while :; do
+    bt_test_clear
+    case $? in 0) return 0 ;; 1) return 1 ;; esac
+    [ -f "$D/enabled" ] || return 1
+    sleep "$BACKOFF_MIN"
+  done
 }
 
 remember_bt_executable() {
@@ -135,11 +150,12 @@ bt_protocol_supported() {
 # 1: маркер исчез или принадлежит другому UID; 2: существующий маркер не проверен.
 our_marker() {
   bt_exists "$1" || return 1
-  if ! marker_uid=$("$D/pulsar-meta" uid "$1" 2>/dev/null); then
+  marker_uid=$("$D/pulsar-meta" uid "$1" 2>/dev/null) || {
+    [ "$?" = 3 ] && return 1
     bt_exists "$1" || return 1
     say "could not read Bluetooth marker owner: $1"
     return 2
-  fi
+  }
   [ "$marker_uid" = "$2" ]
 }
 
@@ -168,7 +184,7 @@ restore_bt() {
 wait_restore_bt() {
   restore_delay=$BACKOFF_MIN
   while [ -f "$D/enabled" ]; do
-    bt_test_clear || return 1
+    bt_test_wait || return 1
     if restore_bt "$@"; then
       [ -f "$D/enabled" ]
       return
@@ -190,7 +206,7 @@ install_prev() {
 
 give_back() { # Возврат стека Яндекса, как в ctl.sh disable.
   wait_restore_bt || exit 0
-  bt_test_clear || exit 1
+  bt_test_wait || exit 1
   rm -f "$D/enabled"
   say "$1; disabled, starting the Yandex stack"
   bt_test_clear || exit 1
@@ -272,7 +288,7 @@ else
 fi
 
 fails=0 swapped=0 backoff=$BACKOFF_MIN last_inode= bt_protocol_inode= bt_protocol=
-bt_test_clear || exit 1
+bt_test_wait || exit 1
 if [ -z "${PULSAR_BT_OWNER:-}" ]; then
   uid=$(id -u) || exit 1
   for marker in "$bt_legacy" "$bt_legacy.pending"; do
@@ -291,7 +307,7 @@ if [ -z "$bt_owner" ] && [ -n "$boot_id" ]; then
   wait_restore_bt "$D/.pulsar-bt-owner.$boot_id" || exit 0
 fi
 while [ -f "$D/enabled" ]; do
-  bt_test_clear || exit 1
+  bt_test_wait || exit 1
   if [ -n "$bt_owner" ] && bt_exists "$bt_owner.pending"; then wait_restore_bt || exit 0; fi
   rotate
   if [ ! -x "$BIN" ]; then
@@ -318,9 +334,10 @@ while [ -f "$D/enabled" ]; do
       if bt_exists "$bt_owner"; then
         if owner_size=$("$D/pulsar-meta" size "$bt_owner" 2>/dev/null); then
           if [ "$owner_size" = 6 ]; then wait_restore_bt || exit 0; fi
-        elif bt_exists "$bt_owner"; then
+        elif [ "$?" != 3 ] && bt_exists "$bt_owner"; then
           say "could not read Bluetooth snapshot size: $bt_owner"
-          exit 1
+          sleep "$BACKOFF_MIN"
+          continue
         fi
       fi
       if ! bt_pinned_now; then
@@ -369,7 +386,11 @@ while [ -f "$D/enabled" ]; do
     exec 7>&-
     continue
   fi
-  bt_test_clear || exit 1
+  bt_test_clear
+  case $? in
+    1) exit 1 ;;
+    2) exec 7>&-; sleep "$BACKOFF_MIN"; continue ;;
+  esac
   if registered_daemon; then
     say "pulsar is still running (pid $daemon_pid); not starting another instance"
     exit 1

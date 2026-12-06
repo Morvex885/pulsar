@@ -41,6 +41,10 @@ reject_empty() {
 }
 reject_empty identity broken
 reject_empty snapshot missing
+[ "$({ "$meta" identity broken 2>/dev/null || echo "$?"; })" = 3 ]
+[ "$({ "$meta" snapshot missing 2>/dev/null || echo "$?"; })" = 3 ]
+ln -s loop loop
+[ "$({ "$meta" identity loop 2>/dev/null || echo "$?"; })" = 1 ]
 reject_empty unknown pending
 [ "$({ "$meta" unknown pending || echo "$?"; })" = 2 ]
 [ "$({ "$meta" uid || echo "$?"; })" = 2 ]

@@ -72,7 +72,7 @@ up() {
         { [ -e ./bt-reserved ] || [ -L ./bt-reserved ] ||
           [ -e ./bt-owner ] || [ -L ./bt-owner ] ||
           [ -e ./bt-owner.pending ] || [ -L ./bt-owner.pending ]; } &&
-        test_owner_protocol "$dir" 2>/dev/null; then
+        legacy_recovery_controller "$dir" 2>/dev/null; then
       legacy_bt_ctl_hint
       echo "test Bluetooth recovery pending: keep the current test ctl.sh" >&2
       exit 1
@@ -153,8 +153,17 @@ legacy_bt_ctl_hint() {
   echo 'Bluetooth on a legacy install: keep a test ctl.sh that supports ownership locking without pulsar-meta, or run the current Pulsar installer' >&2
 }
 test_owner_protocol() {
-  test_protocol=$(PULSAR_BT_OWNER="$1/bt-owner" "$1/ctl.sh" bt-restore --owner-lock) &&
-    [ "$test_protocol" = pulsar-bt-owner-lock/2 ]
+  PULSAR_BT_OWNER="$1/bt-owner" "$1/ctl.sh" bt-restore --owner-lock
+}
+legacy_recovery_protocol() {
+  proto=$(test_owner_protocol "$1") || return 1
+  case "$proto" in pulsar-bt-owner-lock/1|pulsar-bt-owner-lock/2) return 0 ;; *) return 1 ;; esac
+}
+legacy_recovery_controller() {
+  # Пустой .pending можно снять под flock даже без dbus-send.
+  if lock_path=$(PULSAR_BT_OWNER="$1/bt-owner" "$1/ctl.sh" bt-restore --owner-lock-path) &&
+     [ "$lock_path" = "$1/.pulsar-bt-lock" ]; then return 0; fi
+  legacy_recovery_protocol "$1"
 }
 station_meta() {
   if [ -n "$meta_stat" ]; then
@@ -224,7 +233,8 @@ PROD_BT_RESTORE="
 for marker in '$BT_OWNER' '$BT_OWNER.pending'; do
   [ -e \"\$marker\" ] || [ -L \"\$marker\" ] || continue
   station_meta uid \"\$marker\" >/dev/null ||
-    { if [ -e \"\$marker\" ] || [ -L \"\$marker\" ]; then
+    { [ \"\$?\" = 3 ] && [ -z \"\$meta_stat\" ] && continue
+      if [ -e \"\$marker\" ] || [ -L \"\$marker\" ]; then
         echo 'could not read installed Bluetooth marker; leaving service untouched' >&2
         exit 1
       fi; }
@@ -273,7 +283,7 @@ for marker in '$BT_OWNER' '$BT_OWNER.pending'; do
   [ -e \"\$marker\" ] || [ -L \"\$marker\" ] || continue
   if owner=\$(station_meta uid \"\$marker\"); then
     [ \"\$owner\" != \"\$uid\" ] || reject_bt_marker \"\$marker\"
-  elif [ -e \"\$marker\" ] || [ -L \"\$marker\" ]; then
+  elif { [ \"\$?\" != 3 ] || [ -n \"\$meta_stat\" ]; } && { [ -e \"\$marker\" ] || [ -L \"\$marker\" ]; }; then
     reject_bt_marker \"\$marker\"
   fi
 done"
@@ -388,7 +398,7 @@ if [ "$bt" = 1 ]; then
       { echo 'Yandex mode or stack running: Bluetooth test refused' >&2; return 1; }
   }
   stock_stopped || exit 1
-  if ! test_owner_protocol "$T"; then
+  if ! test_protocol=$(test_owner_protocol "$T") || [ "$test_protocol" != pulsar-bt-owner-lock/2 ]; then
     if [ -n "$meta_stat" ]; then legacy_bt_ctl_hint
     else echo 'Bluetooth test needs a separately pushed satellite/deploy/ctl.sh with Bluetooth ownership locking' >&2; fi
     exit 1
@@ -489,16 +499,20 @@ test_lifecycle_lock "$2"
 meta_ready "$2" || exit 1
 if [ -e "$T" ] || [ -L "$T" ]; then test_dir_check "$T" || exit 1; fi
 test_bt_pending() {
-  [ -e "$T/bt-owner" ] || [ -L "$T/bt-owner" ] ||
-    [ -e "$T/bt-owner.pending" ] || [ -L "$T/bt-owner.pending" ]
+  test_bt_snapshot || [ -e "$T/bt-owner.pending" ] || [ -L "$T/bt-owner.pending" ]
+}
+test_bt_snapshot() {
+  [ -e "$T/bt-owner" ] || [ -L "$T/bt-owner" ]
+}
+legacy_can_stop() {
+  if ! test_bt_snapshot && test_bt_pending; then
+    legacy_recovery_controller "$T"
+  else
+    legacy_recovery_protocol "$T"
+  fi
 }
 reserved=0
 if [ -e "$T/bt-reserved" ] || [ -L "$T/bt-reserved" ]; then reserved=1; fi
-legacy_restore_ready() {
-  [ -z "$meta_stat" ] || test_owner_protocol "$T" ||
-    { legacy_bt_ctl_hint; return 1; }
-}
-if test_bt_pending; then legacy_restore_ready || exit 1; fi
 if [ -L "$T/bt-reserved" ]; then
   starter=$(readlink "$T/bt-reserved") || exit 1
   owner=${starter%%:*}
@@ -530,7 +544,11 @@ if [ -s "$T/pid" ]; then
   if ! IFS= read -r p < "$T/pid"; then p=; fi
   case "$p" in ''|*[!0-9]*) p=0 ;; esac
   if [ "$p" -gt 1 ] 2>/dev/null && test_running; then
-    if [ "$reserved" = 1 ]; then legacy_restore_ready || exit 1; fi
+    if [ -n "$meta_stat" ] && { [ "$reserved" = 1 ] || test_bt_pending; } &&
+       ! legacy_can_stop; then
+      legacy_bt_ctl_hint
+      exit 1
+    fi
     kill "$p" 2>/dev/null
     i=0
     while [ "$i" -lt 10 ] && test_running; do sleep 1; i=$((i + 1)); done
@@ -547,7 +565,6 @@ if [ -e "$T/pid" ] || [ -L "$T/test-launch" ] || [ "$reserved" = 1 ] || test_bt_
     p=${p##*/}
     ! test_running || { echo 'test pulsar still running, Bluetooth not restored' >&2; exit 1; }
   done
-  rm -f "$T/pid" "$T/.pid-launch" || exit 1
 fi
 # После выхода процесса, но до запуска штатного проигрывателя.
 clear_dmix
@@ -565,7 +582,7 @@ if test_bt_pending; then
   fi
 fi
 EOF
-      printf '%s\n' 'rm -f "$T/test-launch" || exit 1' '[ "$reserved" = 0 ] || rm -f "$T/bt-reserved"'
+      printf '%s\n' 'rm -f "$T/pid" "$T/.pid-launch" "$T/test-launch" || exit 1' '[ "$reserved" = 0 ] || rm -f "$T/bt-reserved"'
     } | r sh -s -- "$T" "$D"
     echo stopped ;;
   test-log) r "$TEST_DIR_CHECK; meta_ready '$D' && test_dir_check '$T' && tail -n ${1:-50} $T/log" ;;

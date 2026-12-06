@@ -78,7 +78,11 @@ case "$3" in
     printf 'push %s\n' "$5" >> "$META_TRACE"
     case "$5" in /data/pulsar/*) ;; *) exit 2 ;; esac
     dest=./device/${5#/data/pulsar/}
-    if [ "$META_FAULT" = corrupt ]; then printf corrupt > "$dest"; else cp "$4" "$dest"; fi ;;
+    if [ "$META_FAULT" = corrupt ]; then printf corrupt > "$dest"; else cp "$4" "$dest"; fi
+    case "$dest" in ./device/.pulsar-meta.*)
+      chmod 666 "$dest"
+      [ "$(stat -c '%a' "${dest%/*}")" = 700 ] || exit 2 ;;
+    esac ;;
   shell)
     printf '%s\n' "$4" >> "$META_TRACE"
     case "$4" in *"/tmp/pulsar.log"*|*"/etc/"*|*"/system/"*) exit 2 ;; esac

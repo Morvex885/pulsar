@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _FILE_OFFSET_BITS 64
 
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -21,8 +22,10 @@ int main(int argc, char **argv)
         return 2;
 
     if ((field == 0 ? stat(argv[2], &st) : lstat(argv[2], &st)) != 0) {
+        /* Имя может появиться снова до следующей shell-проверки. */
+        int status = errno == ENOENT ? 3 : 1;
         perror(argv[2]);
-        return 1;
+        return status;
     }
 
     switch (field) {

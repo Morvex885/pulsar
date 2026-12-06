@@ -101,6 +101,16 @@ cat > "$PULSAR_DIR/pulsar-meta" <<'EOF'
 #!/bin/sh
 # Имитируем другой UID без root и chown на тестовом хосте.
 if [ "$2" = "${FAIL_META_PATH:-}" ]; then exit 1; fi
+if [ "$2" = "${GONE_META_PATH:-}" ]; then exit 3; fi
+if [ "$1" = size ] && [ "${FAIL_SIZE_ONCE:-0}" = 1 ] && [ ! -e "$BT_FIXTURE/size-failed" ]; then
+  touch "$BT_FIXTURE/size-failed"
+  exit 1
+fi
+if [ "$1:$2" = "mode:$BT_FIXTURE/test" ] && [ "${FAIL_MODE_ONCE:-0}" = 1 ] &&
+   [ ! -e "$BT_FIXTURE/mode-failed" ]; then
+  touch "$BT_FIXTURE/mode-failed"
+  exit 1
+fi
 if [ "$1" != identity ] &&
    { { [ "${FOREIGN_OWNER:-0}" = 1 ] && [ "$2" = "${FOREIGN_MARKER:-$PULSAR_BT_OWNER}" ]; } ||
      { [ "${FOREIGN_TEST_DIR:-0}" = 1 ] && [ "$2" = "$BT_FIXTURE/test" ]; }; }; then
@@ -804,12 +814,19 @@ EOF
 chmod +x "$BT_FIXTURE/no-flock-binary"
 install_fixture "$BT_FIXTURE/no-flock-binary"
 trace
-PATH="$no_flock" ctl enable
-PATH="$no_flock" /bin/sh "$PULSAR_DIR/supervise.sh"
+touch "$BT_FIXTURE/test/bt-reserved"
+GONE_META_PATH="$BT_FIXTURE/test" PATH="$no_flock" ctl enable
+GONE_META_PATH="$BT_FIXTURE/test" PATH="$no_flock" /bin/sh "$PULSAR_DIR/supervise.sh"
 expect 'quasar:stop
 supervisor:start
 unmanaged:no-flock'
 rm -f "$BT_FIXTURE/supervisor-running"
+trace
+touch "$PULSAR_DIR/enabled"
+FAIL_MODE_ONCE=1 FOREIGN_TEST_DIR=1 PATH="$no_flock" /bin/sh "$PULSAR_DIR/supervise.sh"
+expect 'unmanaged:no-flock'
+[ -f "$BT_FIXTURE/mode-failed" ] || fail 'metadata failure was not retried'
+rm -f "$BT_FIXTURE/test/bt-reserved"
 
 # Отсутствие или поломка поставляемого helper не должны отключать рабочий стек.
 printf 'yandex,pickle\0' > "$BT_FIXTURE/compatible"
@@ -839,6 +856,7 @@ for absent in missing non-executable empty-executable; do
   reject ctl api-key AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
   [ "$(cat "$PULSAR_DIR/api_key")" = 'existing test key' ] || fail 'broken helper changed API key'
   reject supervise
+  ctl log 1 | grep -q '^=== supervise: pulsar-meta недоступен'
   reject sh "$BT_FIXTURE/boot.sh"
   ctl status >/dev/null
   ctl api-key >/dev/null
@@ -852,7 +870,6 @@ for absent in missing non-executable empty-executable; do
   expect ''
 done
 grep -q 'pulsar-meta недоступен' "$PULSAR_DIR/boot-error"
-grep -q 'pulsar-meta недоступен' "$PULSAR_LOG"
 rm -f "$PULSAR_LOG"
 sh "$station" lite2 log 1 | grep -q '^=== boot: .*pulsar-meta недоступен'
 mv -f "$BT_FIXTURE/meta.saved" "$PULSAR_DIR/pulsar-meta"
@@ -1043,6 +1060,22 @@ probe' ] || fail 'transient probe execution was cached'
   fi
 done
 
+# Ошибка чтения живого снимка не должна завершить supervisor между перезапусками.
+install_fixture "$BT_FIXTURE/probe-retry"
+trace
+touch "$PULSAR_DIR/enabled"
+supervise
+expect 'probe-launch:1'
+marker '1 0 0'
+trace
+touch "$PULSAR_DIR/enabled"
+FAIL_SIZE_ONCE=1 supervise
+expect 'Pairable:true
+Discoverable:false
+probe-launch:1'
+[ -f "$BT_FIXTURE/size-failed" ] && [ ! -e "$PULSAR_BT_OWNER" ] ||
+  fail 'snapshot was not recovered after the metadata retry'
+
 # Новый supervisor со старым ctl не даёт демону захватывать проигрыватель.
 mv "$PULSAR_DIR/ctl.sh" "$BT_FIXTURE/ctl-new"
 printf '#!/bin/sh\nexit 1\n' > "$PULSAR_DIR/ctl.sh"
@@ -1124,7 +1157,6 @@ case "$msg" in *'legacy test directory:'*) fail "$msg" ;; esac
 msg=$(FAIL_META_PATH="$t" sh "$station" lite2 stop 2>&1) && fail 'stop accepted unreadable test metadata'
 case "$msg" in *'could not read test directory metadata'*) ;; *) fail "$msg" ;; esac
 FAIL_META_PATH="$t" reject ctl restart
-FAIL_META_PATH="$t" reject supervise
 cat > "$t/pulsar-meta" <<'EOF'
 #!/bin/sh
 touch "$BT_FIXTURE/untrusted-meta-ran"
@@ -1167,8 +1199,13 @@ mkdir "$BT_FIXTURE/legacy-recovery"
 cat > "$BT_FIXTURE/legacy-recovery/ctl.sh" <<'EOF'
 #!/bin/sh
 case "$*" in
-  'bt-restore --owner-lock') echo pulsar-bt-owner-lock/2 ;;
-  'bt-restore --test') rm "$BT_FIXTURE/test/bt-owner" ;;
+  'bt-restore --owner-lock')
+    [ ! -e "$BT_FIXTURE/test/bt-owner.pending" ] || exit 1
+    echo pulsar-bt-owner-lock/1 ;;
+  'bt-restore --owner-lock-path')
+    [ -e "$BT_FIXTURE/test/bt-owner.pending" ] || exit 1
+    printf '%s\n' "$BT_FIXTURE/test/.pulsar-bt-lock" ;;
+  'bt-restore --test') rm -f "$BT_FIXTURE/test/bt-owner" "$BT_FIXTURE/test/bt-owner.pending" ;;
   *) exit 2 ;;
 esac
 EOF
@@ -1177,6 +1214,16 @@ msg=$(sh "$station" lite2 push "$PULSAR_DIR/ctl.sh" 2>&1) && fail 'push replaced
 case "$msg" in *'test Bluetooth recovery pending:'*) ;; *) fail "$msg" ;; esac
 sh "$station" lite2 test-stop
 [ ! -e "$t/bt-owner" ] || fail 'legacy recovery controller was not used'
+sh "$station" lite2 test-start
+await_test_ready
+(umask 077; : > "$t/bt-owner.pending")
+msg=$(sh "$station" lite2 push "$PULSAR_DIR/ctl.sh" 2>&1) && fail 'push replaced pending-only legacy controller'
+case "$msg" in *'test Bluetooth recovery pending:'*) ;; *) fail "$msg" ;; esac
+sh "$station" lite2 test-stop
+[ ! -e "$t/bt-owner.pending" ] || fail 'legacy controller could not recover without the acquisition probe'
+[ ! -e "$t/pid" ] || fail 'test-stop did not stop the live legacy fixture'
+rm "$t/state.conf" "$t/zigbee-coordinator.ybl"
+trace
 mv -f "$t/ctl.fresh" "$t/ctl.sh"
 mv "$BT_FIXTURE/legacy-pulsar-running" "$BT_FIXTURE/pulsar-running"
 mv "$BT_FIXTURE/legacy-supervisor-running" "$BT_FIXTURE/supervisor-running"

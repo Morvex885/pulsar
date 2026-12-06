@@ -85,11 +85,13 @@ func deployMeta(s, arch string) error {
 	if err == nil && firstField(have) == want && probe(dst) {
 		return nil
 	}
-	tmp, err := sh(s, "mktemp "+dataDir+"/.pulsar-meta.XXXXXX")
-	if err != nil || !metaUpload.MatchString(tmp) {
-		return fmt.Errorf("cannot create temporary helper on station")
+	// Старый ADB SEND может расширить права файла; каталог остаётся закрытым до mv.
+	stage, err := sh(s, "umask 077; mktemp -d "+dataDir+"/.pulsar-meta.XXXXXX")
+	if err != nil || !metaUpload.MatchString(stage) {
+		return fmt.Errorf("cannot create temporary helper directory on station")
 	}
-	defer sh(s, "rm -f "+tmp)
+	tmp := stage + "/pulsar-meta"
+	defer sh(s, "rm -f "+tmp+" && rmdir "+stage)
 	if err := push(s, local, tmp); err != nil {
 		return err
 	}
