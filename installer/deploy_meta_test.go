@@ -21,6 +21,10 @@ func TestDeployMeta(t *testing.T) {
 	t.Cleanup(func() { root, adbPath, opts = oldRoot, oldADB, oldOpts })
 	const working = "#!/bin/sh\n[ \"$1\" = identity ] && [ -d \"$2\" ] && echo 12:345\n"
 	const nonzero = "#!/bin/sh\necho 12:345; exit 1\n"
+	const controller = `#!/bin/sh
+printf '%s\n' "$*" >> "$META_FIXTURE/actions"
+[ "${META_CTL_FAIL:-0}" = 0 ]
+`
 	for _, tc := range []struct {
 		name, local, existing, fault string
 		mode                         os.FileMode
@@ -35,7 +39,7 @@ func TestDeployMeta(t *testing.T) {
 		{"bad-output", "#!/bin/sh\necho not-an-inode\n", "old helper", "", 0o755, false, true},
 		{"missing", "", "old helper", "", 0o755, false, false},
 		{"interrupted-supervisor", working, "old helper", "supervise.sh.new", 0o755, false, true},
-		{"interrupted-controller", working, "old helper", "ctl.sh.new", 0o755, false, true},
+		{"interrupted-after-supervisor", working, "old helper", "after-supervisor", 0o755, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tmp := filepath.Join(t.TempDir(), "fixture with spaces")
@@ -69,6 +73,10 @@ func TestDeployMeta(t *testing.T) {
 			write(filepath.Join(tmp, "bin", "sync"), "#!/bin/sh\nexit 0\n", 0o755)
 			write(filepath.Join(tmp, "bin", "mv"), `#!/bin/sh
 if [ "$META_FAULT" = "$1" ]; then exit 1; fi
+if [ "$META_FAULT:$1" = after-supervisor:supervise.sh.new ]; then
+  "$META_HOST_MV" "$@"
+  exit 1
+fi
 exec "$META_HOST_MV" "$@"
 `, 0o755)
 			write(adbPath, `#!/bin/sh
@@ -103,9 +111,10 @@ esac
 			for _, f := range protected {
 				write(filepath.Join(device, f), "old "+f, 0o755)
 			}
-			for _, f := range []string{"boot.sh", "supervise.sh", "ctl.sh"} {
+			for _, f := range []string{"boot.sh", "supervise.sh"} {
 				write(filepath.Join(root, "satellite", "deploy", "station", f), "new "+f, 0o755)
 			}
+			write(filepath.Join(root, "satellite", "deploy", "station", "ctl.sh"), controller, 0o755)
 			remote := filepath.Join(device, "pulsar-meta")
 			write(remote, tc.existing, tc.mode)
 			var ok bool
@@ -121,9 +130,9 @@ esac
 			if staged, err := filepath.Glob(filepath.Join(device, ".pulsar-meta.*")); err != nil || len(staged) != 0 {
 				t.Fatalf("staging files left behind: %v (%v)", staged, err)
 			}
-			if strings.HasSuffix(tc.fault, ".sh.new") {
+			if tc.fault == "supervise.sh.new" || tc.fault == "after-supervisor" {
 				wantSupervisor := "old supervise.sh"
-				if tc.fault == "ctl.sh.new" {
+				if tc.fault == "after-supervisor" {
 					wantSupervisor = "new supervise.sh"
 				}
 				if contents(remote) != working || contents(filepath.Join(device, "ctl.sh")) != "old ctl.sh" ||
@@ -131,6 +140,53 @@ esac
 					contents(filepath.Join(device, "supervise.sh")) != wantSupervisor ||
 					contents(filepath.Join(device, "pulsar")) != "old pulsar" {
 					t.Fatalf("interrupted publication left incompatible scripts: %s", commands)
+				}
+				if tc.fault == "after-supervisor" {
+					t.Setenv("META_FAULT", "")
+					_, reload, ok := deployFiles("fixture", bin, "armhf", "", false)
+					if !ok || reload == "" {
+						t.Fatal("resuming the interrupted install did not schedule reload")
+					}
+					write(filepath.Join(tmp, "bin", "pidof"), "#!/bin/sh\n[ \"$1\" = supervise.sh ]\n", 0o755)
+					t.Setenv("META_CTL_FAIL", "1")
+					if err := startInstalled("fixture", true); err == nil {
+						t.Fatal("failed reload reported success")
+					}
+					t.Setenv("META_CTL_FAIL", "0")
+					if err := startInstalled("fixture", true); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := os.Stat(filepath.Join(device, supervisorReloadApplied)); !os.IsNotExist(err) {
+						t.Fatalf("unverified start acknowledged reload: %v", err)
+					}
+					if err := os.Remove(filepath.Join(device, "enabled")); err != nil {
+						t.Fatal(err)
+					}
+					if err := startInstalled("fixture", true); err != nil {
+						t.Fatal(err)
+					}
+					// Подтверждение первого запуска не должно скрыть запрос от второй установки.
+					_, newer, ok := deployFiles("fixture", bin, "armhf", "", false)
+					if !ok || newer == "" || newer == reload {
+						t.Fatal("unacknowledged supervisor change was not carried over")
+					}
+					if err := acknowledgeSupervisor("fixture", reload); err != nil {
+						t.Fatal(err)
+					}
+					_, newer, ok = deployFiles("fixture", bin, "armhf", "", false)
+					if !ok || newer == "" {
+						t.Fatal("acknowledging the earlier supervisor lost a later reload request")
+					}
+					if err := acknowledgeSupervisor("fixture", newer); err != nil {
+						t.Fatal(err)
+					}
+					_, unchanged, ok := deployFiles("fixture", bin, "armhf", "", false)
+					if !ok || unchanged != "" {
+						t.Fatal("acknowledged supervisor was scheduled for another reload")
+					}
+					if got := contents(filepath.Join(tmp, "actions")); got != "reload\nreload\nreload --stop\nenable\n" {
+						t.Fatalf("interrupted install used the wrong start action: %q", got)
+					}
 				}
 				return
 			}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -12,6 +13,11 @@ import (
 	"runtime"
 	"strings"
 	"time"
+)
+
+const (
+	supervisorReloadPending = ".supervisor-reload"
+	supervisorReloadApplied = ".supervisor-applied"
 )
 
 // build builds missing outputs in a repository checkout; the release archive ships them and no
@@ -119,7 +125,7 @@ func installOne(st station) (ok bool, note string, lost bool) {
 		return false, "", false
 	}
 	ts := time.Now().Format("20060102150405")
-	changed, supChanged, ok := deployFiles(s, bin, st.arch, st.code, st.zigbee)
+	changed, reload, ok := deployFiles(s, bin, st.arch, st.code, st.zigbee)
 	if !ok {
 		return false, "", false
 	}
@@ -135,26 +141,46 @@ func installOne(st station) (ok bool, note string, lost bool) {
 	// Marker in the log: the health check looks only at what happens after it.
 	mark := fmt.Sprintf("=== install-marker %d %d", os.Getpid(), time.Now().Unix())
 	_ = shTo(os.Stdout, s, "echo '"+mark+"' >> /tmp/pulsar.log")
-	action := "restart"
-	if supChanged {
-		action = "reload"
-	}
-	_ = shTo(os.Stdout, s, "if [ -f "+dataDir+"/enabled ] && { pidof supervise.sh || pidof pulsar; } >/dev/null; then "+
-		dataDir+"/ctl.sh "+action+"; else "+dataDir+"/ctl.sh enable; fi")
+	startErr := startInstalled(s, reload != "")
 	fmt.Println()
 	if !healthCheck(s, changed, mark) {
 		return false, note, lost
+	}
+	if startErr == nil && reload != "" {
+		if err := acknowledgeSupervisor(s, reload); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: не удалось подтвердить перезапуск супервизора: %v\n", s, err)
+		}
 	}
 	_ = shTo(os.Stdout, s, dataDir+"/ctl.sh status; "+dataDir+"/ctl.sh log 5")
 	fmt.Println()
 	return true, note, lost
 }
 
-// deployFiles copies the daemon, scripts, the radio's firmware images (zigbee) and dropbear (--ssh).
-// changed: the binary was replaced; supChanged: supervise.sh differs from the installed one or
-// the Mini's asound.conf was replaced (the daemon reads it when it starts).
-func deployFiles(s, bin, arch, code string, zigbee bool) (changed, supChanged, ok bool) {
-	changed, supChanged = true, true
+func startInstalled(s string, reload bool) error {
+	const running = "{ pidof supervise.sh || pidof pulsar; } >/dev/null"
+	action, prepare := "restart", ""
+	if reload {
+		action = "reload"
+		// После прерванного disable старый supervisor может работать без enabled.
+		prepare = "if " + running + "; then ./ctl.sh reload --stop || exit 1; fi; "
+	}
+	return shTo(os.Stdout, s, "cd "+dataDir+" && "+
+		"if [ -f enabled ] && "+running+"; then ./ctl.sh "+action+"; else "+prepare+"./ctl.sh enable; fi")
+}
+
+func writeSupervisorGeneration(file, generation string) string {
+	return "printf '%s\\n' " + generation + " > " + file
+}
+
+func acknowledgeSupervisor(s, generation string) error {
+	// Не удаляем запрос: параллельная установка могла записать уже другое поколение.
+	return shTo(os.Stdout, s, "cd "+dataDir+" && "+writeSupervisorGeneration(supervisorReloadApplied, generation))
+}
+
+// deployFiles переносит файлы на станцию; непустой reload требует подтвердить
+// загрузку этого поколения супервизора после проверки здоровья демона.
+func deployFiles(s, bin, arch, code string, zigbee bool) (changed bool, reload string, ok bool) {
+	changed = true
 	sshOut := filepath.Join(root, "ssh", "out", arch)
 	deploy := filepath.Join(root, "satellite", "deploy")
 	scripts := filepath.Join(deploy, "station")
@@ -180,19 +206,24 @@ func deployFiles(s, bin, arch, code string, zigbee bool) (changed, supChanged, o
 		}
 	}
 	// Scripts: a running shell reads its script incrementally, so replace them atomically (new inode).
-	// A running supervisor keeps executing the old inode: when supervise.sh changed it is reloaded.
-	supHave, _ := sh(s, "[ -f "+dataDir+"/supervise.sh ] && sha256sum "+dataDir+"/supervise.sh")
-	if firstField(supHave) == sha256File(filepath.Join(scripts, "supervise.sh")) {
-		supChanged = false
-	}
+	// После прерванной установки хеш на диске уже может совпадать, а процесс работает со старым inode.
+	supHave, _ := sh(s, "cd "+dataDir+" && "+
+		"{ [ ! -e "+supervisorReloadPending+" ] || { pending=$(cat "+supervisorReloadPending+") && "+
+		"applied=$(cat "+supervisorReloadApplied+" 2>/dev/null) && [ -n \"$pending\" ] && [ \"$pending\" = \"$applied\" ]; }; } && "+
+		"sha256sum supervise.sh")
 	for _, f := range []string{"boot.sh", "supervise.sh", "ctl.sh"} {
 		if push(s, filepath.Join(scripts, f), dataDir+"/"+f+".new") != nil {
 			return
 		}
 	}
+	publish := ""
+	if firstField(supHave) != sha256File(filepath.Join(scripts, "supervise.sh")) {
+		reload = rand.Text()
+		publish = writeSupervisorGeneration(supervisorReloadPending, reload) + " && sync && "
+	}
 	// ctl.sh полагается на проверку Bluetooth в новом supervisor, а boot.sh — на проверку через ctl.sh.
 	if shTo(os.Stdout, s, "cd "+dataDir+" && chmod 755 boot.sh.new supervise.sh.new ctl.sh.new &&\n"+
-		"     mv supervise.sh.new supervise.sh && mv ctl.sh.new ctl.sh && mv boot.sh.new boot.sh") != nil {
+		"     "+publish+"mv supervise.sh.new supervise.sh && mv ctl.sh.new ctl.sh && mv boot.sh.new boot.sh") != nil {
 		return
 	}
 	if code == "yandexmini" {
@@ -210,11 +241,13 @@ func deployFiles(s, bin, arch, code string, zigbee bool) (changed, supChanged, o
 				fmt.Fprintf(os.Stderr, "%s: push corrupted (sha256 mismatch), asound.conf not replaced\n", s)
 				return
 			}
-			if shTo(os.Stdout, s, "cd "+dataDir+" && chmod 644 asound.conf.new && mv asound.conf.new asound.conf && sync") != nil {
+			if reload == "" {
+				reload = rand.Text()
+			}
+			if shTo(os.Stdout, s, "cd "+dataDir+" && chmod 644 asound.conf.new && "+
+				writeSupervisorGeneration(supervisorReloadPending, reload)+" && sync && mv asound.conf.new asound.conf && sync") != nil {
 				return
 			}
-			// The running daemon read the old config at start; reload the supervisor and daemon.
-			supChanged = true
 		}
 	}
 	if changed {
@@ -249,7 +282,7 @@ func deployFiles(s, bin, arch, code string, zigbee bool) (changed, supChanged, o
 	if opts.ssh {
 		_ = shTo(os.Stdout, s, "pidof dropbear >/dev/null || /data/dropbear/start.sh </dev/null >/dev/null 2>&1 &")
 	}
-	return changed, supChanged, true
+	return changed, reload, true
 }
 
 // deployRadioImage copies one of pulsar's radio firmware images, read by the daemon only when the
