@@ -895,12 +895,17 @@ for command in awk cat date grep id ipcs killall mv pidof rm setsid sleep touch 
 done
 cat > "$BT_FIXTURE/no-flock-binary" <<'EOF'
 #!/bin/sh
-[ "$PULSAR_BT_MANAGED" = 0 ] || exit 2
-echo 'unmanaged:no-flock' >> "$BT_FIXTURE/events"
 if [ "${FAIL_START_AND_RETURN_YANDEX:-0}" = startup-crash ]; then
+  if [ "$*" = '--version --supervisor-protocol' ]; then echo pulsar-bt-managed/1; exit 0; fi
+  [ "$PULSAR_BT_MANAGED" = 1 ] || exit 2
+  (umask 077; printf 'v2 1 1 1\n' > "$PULSAR_BT_OWNER") || exit 2
+  "$PULSAR_BT_INIT" stop || exit 2
+  echo 'managed:crash' >> "$BT_FIXTURE/events"
   touch "$BT_FIXTURE/quasar-running"
   exit 1
 fi
+[ "$PULSAR_BT_MANAGED" = 0 ] || exit 2
+echo 'unmanaged:no-flock' >> "$BT_FIXTURE/events"
 rm "$PULSAR_DIR/enabled"
 EOF
 chmod +x "$BT_FIXTURE/no-flock-binary"
@@ -1070,8 +1075,10 @@ for reservation in kept removed yandex startup-crash; do
   trace
   rm -f "$BT_FIXTURE/metadata-retry-held" "$BT_FIXTURE/metadata-retry-release" \
     "$BT_FIXTURE/metadata-supervisor-exited"
+  launch_path=$no_flock
+  if [ "$reservation" = startup-crash ]; then launch_path=$PATH; fi
   msg=$(ADD_RESERVATION_ON_STOP=1 FAIL_MODE_AFTER_HANDOFF=1 HOLD_METADATA_RETRY=1 \
-    FAIL_START_AND_RETURN_YANDEX="$reservation" PATH="$no_flock" ctl enable)
+    FAIL_START_AND_RETURN_YANDEX="$reservation" PATH="$launch_path" ctl enable)
   [ "$msg" = 'Ожидание метаданных Bluetooth: запуск Pulsar отложен' ] ||
     fail "enable did not report deferred startup: $msg"
   await_file "$BT_FIXTURE/metadata-retry-held"
@@ -1101,8 +1108,15 @@ supervisor:start'
     startup-crash)
     expect 'quasar:stop
 supervisor:start
-unmanaged:no-flock'
-    [ -f "$BT_FIXTURE/quasar-running" ] || fail 'startup retry interfered with Yandex restart'
+init:stop
+managed:crash
+Discoverable:false
+Pairable:false
+Pairable:true
+Discoverable:true
+init:start'
+    [ -f "$BT_FIXTURE/quasar-running" ] && [ ! -e "$PULSAR_BT_OWNER" ] &&
+      [ ! -e "$PULSAR_BT_OWNER.pending" ] || fail 'startup retry did not return Bluetooth to Yandex'
     rm "$BT_FIXTURE/quasar-running" "$PULSAR_DIR/enabled" ;;
   esac
 done

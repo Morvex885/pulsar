@@ -115,6 +115,9 @@ bt_test_wait() {
 deferred_handoff_clear() {
   if [ "${PULSAR_WAIT_BT_ADMISSION:-0}" = 1 ] && pidof quasar_launcher2 maind >/dev/null 2>&1; then
     say 'Штатный стек уже запущен: для передачи управления выполните ctl.sh enable'
+    # ctl сам берёт блокировку запуска перед возвратом снимка.
+    exec 7>&-
+    wait_restore_bt || return 1
     return 1
   fi
 }
