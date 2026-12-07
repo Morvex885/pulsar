@@ -200,7 +200,8 @@ if [ -n "${CHECK_REGISTERED_STOP_PID:-}" ] &&
   exit 1
 fi
 printf '%s:%s\n' "$prop" "$value" >> "$BT_FIXTURE/events"
-if [ "${HOLD_RESTORE:-0}" = 1 ] && [ "$prop" = Pairable ]; then
+if [ "$prop" = Pairable ] && { [ "${HOLD_RESTORE:-0}" = 1 ] ||
+   { [ "${FAIL_START_AND_RETURN_YANDEX:-0}" = startup-crash ] && [ "$value" = true ]; }; }; then
   : > "$BT_FIXTURE/restore-held"
   i=0
   while [ ! -f "$BT_FIXTURE/restore-release" ]; do
@@ -1076,7 +1077,10 @@ for reservation in kept removed yandex startup-crash; do
   rm -f "$BT_FIXTURE/metadata-retry-held" "$BT_FIXTURE/metadata-retry-release" \
     "$BT_FIXTURE/metadata-supervisor-exited"
   launch_path=$no_flock
-  if [ "$reservation" = startup-crash ]; then launch_path=$PATH; fi
+  if [ "$reservation" = startup-crash ]; then
+    launch_path=$PATH
+    rm -f "$BT_FIXTURE/restore-held" "$BT_FIXTURE/restore-release"
+  fi
   msg=$(ADD_RESERVATION_ON_STOP=1 FAIL_MODE_AFTER_HANDOFF=1 HOLD_METADATA_RETRY=1 \
     FAIL_START_AND_RETURN_YANDEX="$reservation" PATH="$launch_path" ctl enable)
   [ "$msg" = 'Ожидание метаданных Bluetooth: запуск Pulsar отложен' ] ||
@@ -1089,6 +1093,13 @@ supervisor:start'
   if [ "$reservation" != kept ]; then rm "$BT_FIXTURE/test/bt-reserved"; fi
   if [ "$reservation" = yandex ]; then touch "$BT_FIXTURE/quasar-running"; fi
   touch "$BT_FIXTURE/metadata-retry-release"
+  if [ "$reservation" = startup-crash ]; then
+    await_file "$BT_FIXTURE/restore-held"
+    msg=$(ctl enable 2>&1) && fail 'enable reported success while the old supervisor was returning Bluetooth'
+    case "$msg" in *'дождитесь завершения перехода'*) ;; *) fail "$msg" ;; esac
+    [ -f "$BT_FIXTURE/quasar-running" ] || fail 'enable stopped Yandex during Bluetooth recovery'
+    touch "$BT_FIXTURE/restore-release"
+  fi
   await_file "$BT_FIXTURE/metadata-supervisor-exited"
   case "$reservation" in
     kept)
@@ -1117,7 +1128,12 @@ Discoverable:true
 init:start'
     [ -f "$BT_FIXTURE/quasar-running" ] && [ ! -e "$PULSAR_BT_OWNER" ] &&
       [ ! -e "$PULSAR_BT_OWNER.pending" ] || fail 'startup retry did not return Bluetooth to Yandex'
-    rm "$BT_FIXTURE/quasar-running" "$PULSAR_DIR/enabled" ;;
+    rm "$BT_FIXTURE/quasar-running" "$PULSAR_DIR/enabled"
+    trace
+    ctl enable
+    expect 'quasar:stop
+supervisor:start'
+    rm "$BT_FIXTURE/supervisor-running" "$PULSAR_DIR/enabled" ;;
   esac
 done
 trace

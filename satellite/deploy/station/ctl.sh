@@ -266,9 +266,16 @@ start_supervisor_locked() {
   pidof supervise.sh >/dev/null 2>&1
 }
 
+enable_ready() {
+  if pidof supervise.sh >/dev/null 2>&1 && ! daemon_running; then
+    echo 'Супервизор ещё работает без демона: дождитесь завершения перехода и повторите ctl.sh enable' >&2
+    return 1
+  fi
+}
+
 enable_locked() {
   # Проверка может повториться под блокировкой, пока штатный стек ещё работает.
-  require_meta && bt_retry_metadata bt_service_clear || return 1
+  require_meta && bt_retry_metadata bt_service_clear && enable_ready || return 1
   touch "$D/enabled" || return 1
   "$Q" stop >/dev/null 2>&1 7>&-
   start_supervisor_locked || return 1
@@ -602,7 +609,7 @@ esac
 
 case "$1" in
   enable)
-    bt_service_clear || exit 1
+    enable_ready && bt_service_clear || exit 1
     if [ ! -x "$D/pulsar" ] || [ ! -x "$D/supervise.sh" ]; then
       echo "$D/pulsar or supervise.sh missing or not executable, nothing changed" >&2
       exit 1
