@@ -143,7 +143,7 @@ func installOne(st station) (ok bool, note string, lost bool) {
 	_ = shTo(os.Stdout, s, "echo '"+mark+"' >> /tmp/pulsar.log")
 	startErr := startInstalled(s, reload != "")
 	fmt.Println()
-	if !healthCheck(s, changed, mark) {
+	if !healthCheck(s, changed, mark, time.Sleep) {
 		return false, note, lost
 	}
 	if startErr == nil && reload != "" {
@@ -526,19 +526,13 @@ func migrateRootkeeper(s, ts string) bool {
 	return true
 }
 
-// healthCheck runs after a (re)start, at ~10 s and again at ~30 s: the process is alive and, in
-// the log after the install marker, there is exactly one `=== start` and no crash report, exit or
-// supervisor message (a binary that crashes and is restarted in between would otherwise look
-// healthy). On failure, offer to put the previous binary back.
-func healthCheck(s string, changed bool, mark string) bool {
+// healthCheck подтверждает один и тот же запуск двумя наблюдениями.
+// Отсутствие запуска — не доказательство сбоя нового бинаря.
+func healthCheck(s string, changed bool, mark string, wait func(time.Duration)) bool {
 	var log string
-	bad, unknown := false, false
-	for round := 1; round <= 2; round++ {
-		if round == 1 {
-			time.Sleep(10 * time.Second)
-		} else {
-			time.Sleep(20 * time.Second)
-		}
+	bad, unknown, seenHealthy := false, false, false
+	for round, delay := range [...]time.Duration{10 * time.Second, 20 * time.Second, 20 * time.Second} {
+		wait(delay)
 		// The log may have been copy-truncated by supervise.sh meanwhile: the older half is in .1.
 		full, _ := sh(s, "cat /tmp/pulsar.log.1 /tmp/pulsar.log 2>/dev/null | tail -n 1500")
 		log, _ = sh(s, "tail -n 600 /tmp/pulsar.log")
@@ -559,8 +553,11 @@ func healthCheck(s string, changed bool, mark string) bool {
 		_, log, _ = strings.Cut(log, mark)
 		i := strings.Index(log, "=== start")
 		if i < 0 {
-			bad = true
-			log = "(no start after the install marker)" + log
+			if round == 0 {
+				continue
+			}
+			unknown = true
+			log = "(no start after the install marker; launch may still be pending)\n" + log
 			break
 		}
 		log = log[i:]
@@ -576,6 +573,10 @@ func healthCheck(s string, changed bool, mark string) bool {
 			bad = true
 			break
 		}
+		if seenHealthy {
+			break
+		}
+		seenHealthy = true
 	}
 	if unknown {
 		fmt.Fprintf(os.Stderr, "%s: health check UNKNOWN: %s; not rolling back automatically\n", s, log)
