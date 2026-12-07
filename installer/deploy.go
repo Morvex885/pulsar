@@ -219,11 +219,12 @@ func deployFiles(s, bin, arch, code string, zigbee bool) (changed bool, reload s
 	publish := ""
 	if firstField(supHave) != sha256File(filepath.Join(scripts, "supervise.sh")) {
 		reload = rand.Text()
-		publish = writeSupervisorGeneration(supervisorReloadPending, reload) + " && sync && "
+		publish = writeSupervisorGeneration(supervisorReloadPending, reload) + " && "
 	}
-	// ctl.sh полагается на проверку Bluetooth в новом supervisor, а boot.sh — на проверку через ctl.sh.
+	// После сбоя питания потребитель не должен остаться с предыдущей версией зависимости.
 	if shTo(os.Stdout, s, "cd "+dataDir+" && chmod 755 boot.sh.new supervise.sh.new ctl.sh.new &&\n"+
-		"     "+publish+"mv supervise.sh.new supervise.sh && mv ctl.sh.new ctl.sh && mv boot.sh.new boot.sh") != nil {
+		"     "+publish+"sync && mv supervise.sh.new supervise.sh && sync &&\n"+
+		"     mv ctl.sh.new ctl.sh && sync && mv boot.sh.new boot.sh") != nil {
 		return
 	}
 	if code == "yandexmini" {

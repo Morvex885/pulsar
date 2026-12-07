@@ -40,6 +40,8 @@ printf '%s\n' "$*" >> "$META_FIXTURE/actions"
 		{"missing", "", "old helper", "", 0o755, false, false},
 		{"interrupted-supervisor", working, "old helper", "supervise.sh.new", 0o755, false, true},
 		{"interrupted-after-supervisor", working, "old helper", "after-supervisor", 0o755, false, true},
+		{"interrupted-supervisor-sync", working, "old helper", "sync-supervisor", 0o755, false, true},
+		{"interrupted-controller-sync", working, "old helper", "sync-controller", 0o755, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tmp := filepath.Join(t.TempDir(), "fixture with spaces")
@@ -70,7 +72,12 @@ printf '%s\n' "$*" >> "$META_FIXTURE/actions"
 			t.Setenv("META_FAULT", tc.fault)
 			t.Setenv("META_HOST_MV", hostMV)
 			write(trace, "", 0o600)
-			write(filepath.Join(tmp, "bin", "sync"), "#!/bin/sh\nexit 0\n", 0o755)
+			write(filepath.Join(tmp, "bin", "sync"), `#!/bin/sh
+case "$META_FAULT" in
+  sync-supervisor) [ "$(cat "$META_FIXTURE/device/supervise.sh")" = "old supervise.sh" ] ;;
+  sync-controller) [ "$(cat "$META_FIXTURE/device/ctl.sh")" = "old ctl.sh" ] ;;
+esac
+`, 0o755)
 			write(filepath.Join(tmp, "bin", "mv"), `#!/bin/sh
 if [ "$META_FAULT" = "$1" ]; then exit 1; fi
 if [ "$META_FAULT:$1" = after-supervisor:supervise.sh.new ]; then
@@ -130,12 +137,15 @@ esac
 			if staged, err := filepath.Glob(filepath.Join(device, ".pulsar-meta.*")); err != nil || len(staged) != 0 {
 				t.Fatalf("staging files left behind: %v (%v)", staged, err)
 			}
-			if tc.fault == "supervise.sh.new" || tc.fault == "after-supervisor" {
-				wantSupervisor := "old supervise.sh"
-				if tc.fault == "after-supervisor" {
-					wantSupervisor = "new supervise.sh"
+			if tc.fault == "supervise.sh.new" || tc.fault == "after-supervisor" || strings.HasPrefix(tc.fault, "sync-") {
+				wantSupervisor, wantCtl := "new supervise.sh", "old ctl.sh"
+				if tc.fault == "supervise.sh.new" {
+					wantSupervisor = "old supervise.sh"
 				}
-				if contents(remote) != working || contents(filepath.Join(device, "ctl.sh")) != "old ctl.sh" ||
+				if tc.fault == "sync-controller" {
+					wantCtl = controller
+				}
+				if contents(remote) != working || contents(filepath.Join(device, "ctl.sh")) != wantCtl ||
 					contents(filepath.Join(device, "boot.sh")) != "old boot.sh" ||
 					contents(filepath.Join(device, "supervise.sh")) != wantSupervisor ||
 					contents(filepath.Join(device, "pulsar")) != "old pulsar" {
