@@ -164,8 +164,10 @@ func startInstalled(s string, reload bool) error {
 		// 75 после reload --stop подтверждает остановку, но не закрытие окна Bluetooth.
 		prepare = "if " + running + "; then ./ctl.sh reload --stop || { rc=$?; [ \"$rc\" = 75 ] || exit \"$rc\"; }; fi; "
 	}
+	// 76 — запрос принят, но окончательный запуск проверит healthCheck.
 	return shTo(os.Stdout, s, "cd "+dataDir+" && "+
-		"if [ -f enabled ] && "+running+"; then ./ctl.sh "+action+"; else "+prepare+"./ctl.sh enable; fi")
+		"if [ -f enabled ] && "+running+"; then ./ctl.sh "+action+"; else "+prepare+
+		"./ctl.sh enable || [ \"$?\" = 76 ]; fi")
 }
 
 func writeSupervisorGeneration(file, generation string) string {

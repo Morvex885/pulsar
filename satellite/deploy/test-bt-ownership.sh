@@ -153,6 +153,7 @@ fi
 if [ "$1:$2" = "mode:$BT_FIXTURE/test" ] && [ -n "${FAIL_MODE_STAGE:-}" ] &&
    [ ! -e "$BT_FIXTURE/mode-$FAIL_MODE_STAGE" ]; then
   case "$FAIL_MODE_STAGE" in
+    enable-first) "$REAL_FLOCK" -n "$PULSAR_DIR/.pulsar-launch-lock" true ;;
     enable) ! "$REAL_FLOCK" -n "$PULSAR_DIR/.pulsar-launch-lock" true ;;
     enable-after-stop) grep -qx 'quasar:stop' "$BT_FIXTURE/events" ;;
     disable) [ ! -e "$PULSAR_DIR/enabled" ] && [ ! -e "$PULSAR_BT_OWNER" ] &&
@@ -262,12 +263,18 @@ case "$*" in
   pulsar)
     if [ -n "${SELF_PID-}" ]; then echo "$SELF_PID ${EXTRA_PIDS-}"; exit 0; fi
     if [ -f "$BT_FIXTURE/pulsar-running" ]; then echo "501 ${EXTRA_PIDS-}"; exit 0; fi
+    if [ "${MOCK_ENABLE_START:-0}" = 1 ] && [ -f "$BT_FIXTURE/supervisor-running" ]; then echo 501; exit 0; fi
     if [ -n "${EXTRA_PIDS-}" ]; then echo "$EXTRA_PIDS"; exit 0; fi
     if [ -s "$BT_FIXTURE/test/pid" ]; then
       read -r p < "$BT_FIXTURE/test/pid"
       if [ "$(readlink "/proc/$p/exe" 2>/dev/null)" = "$BT_FIXTURE/test/pulsar" ]; then echo "$p"; exit 0; fi
     fi ;;
   supervise.sh)
+    if [ "${MOCK_ENABLE_EXIT:-0}" = 1 ] && [ -f "$BT_FIXTURE/supervisor-running" ] &&
+       "$REAL_FLOCK" -n "$PULSAR_DIR/.pulsar-launch-lock" true; then
+      rm "$BT_FIXTURE/supervisor-running"
+      exit 1
+    fi
     if [ "${START_PROD_AFTER_TEST_RESERVES:-0}" = 1 ] && [ -L "$BT_FIXTURE/test/bt-reserved" ]; then
       touch "$BT_FIXTURE/supervisor-running"
     fi
@@ -913,7 +920,7 @@ chmod +x "$BT_FIXTURE/no-flock-binary"
 install_fixture "$BT_FIXTURE/no-flock-binary"
 trace
 touch "$BT_FIXTURE/test/bt-reserved"
-GONE_META_PATH="$BT_FIXTURE/test" PATH="$no_flock" ctl enable
+GONE_META_PATH="$BT_FIXTURE/test" MOCK_ENABLE_START=1 PATH="$no_flock" ctl enable
 GONE_META_PATH="$BT_FIXTURE/test" PATH="$no_flock" /bin/sh "$PULSAR_DIR/supervise.sh"
 expect 'quasar:stop
 supervisor:start
@@ -1035,25 +1042,33 @@ unmanaged:no-flock'
 # При пустом стенде ctl не читает права каталога; при резерве повторяет
 # проверку до остановки Яндекса или после возврата владения соответственно.
 trace
-FAIL_META_PATH="$BT_FIXTURE/test" ctl enable
+FAIL_META_PATH="$BT_FIXTURE/test" MOCK_ENABLE_START=1 ctl enable
 expect 'quasar:stop
 supervisor:start'
 rm -f "$BT_FIXTURE/supervisor-running" "$PULSAR_DIR/enabled"
 trace
 FAIL_ENABLE_META=1 reject ctl enable
-expect 'identity:failed:enable'
+expect 'identity:failed:enable
+identity:failed:enable
+identity:failed:enable'
 [ ! -e "$PULSAR_DIR/enabled" ] && [ ! -e "$BT_FIXTURE/supervisor-running" ] ||
   fail 'enable changed state after the locked metadata check failed'
 chmod 755 "$BT_FIXTURE/test"
 touch "$BT_FIXTURE/test/bt-reserved"
 trace
-FAIL_MODE_STAGE=enable ctl enable
+FAIL_MODE_STAGE=enable-first MOCK_ENABLE_START=1 ctl enable
+expect 'mode:failed:enable-first
+quasar:stop
+supervisor:start'
+rm -f "$BT_FIXTURE/supervisor-running" "$PULSAR_DIR/enabled"
+trace
+FAIL_MODE_STAGE=enable MOCK_ENABLE_START=1 ctl enable
 expect 'mode:failed:enable
 quasar:stop
 supervisor:start'
 rm -f "$BT_FIXTURE/supervisor-running" "$PULSAR_DIR/enabled"
 trace
-FAIL_MODE_STAGE=enable-after-stop ctl enable
+FAIL_MODE_STAGE=enable-after-stop MOCK_ENABLE_START=1 ctl enable
 expect 'quasar:stop
 mode:failed:enable-after-stop
 supervisor:start'
@@ -1071,20 +1086,29 @@ ADD_RESERVATION_ON_STOP=1 reject ctl enable
 expect 'quasar:stop'
 [ ! -e "$BT_FIXTURE/supervisor-running" ] || fail 'enable ignored a reservation created during stop'
 rm -f "$BT_FIXTURE/test/bt-reserved" "$PULSAR_DIR/enabled"
+trace
+msg=$(MOCK_ENABLE_EXIT=1 ctl enable 2>&1) && fail 'enable reported success after supervisor exited'
+case "$msg" in *'Супервизор завершился до запуска Pulsar'*) ;; *) fail "$msg" ;; esac
+expect 'quasar:stop
+supervisor:start'
+rm -f "$PULSAR_DIR/enabled"
 
-for reservation in kept removed yandex startup-crash; do
+for reservation in kept removed yandex startup-crash legacy; do
   trace
   rm -f "$BT_FIXTURE/metadata-retry-held" "$BT_FIXTURE/metadata-retry-release" \
     "$BT_FIXTURE/metadata-supervisor-exited"
   launch_path=$no_flock
+  owner_override=$PULSAR_BT_OWNER
+  if [ "$reservation" = legacy ]; then launch_path=$PATH; owner_override=; fi
   if [ "$reservation" = startup-crash ]; then
     launch_path=$PATH
     rm -f "$BT_FIXTURE/restore-held" "$BT_FIXTURE/restore-release"
   fi
-  msg=$(ADD_RESERVATION_ON_STOP=1 FAIL_MODE_AFTER_HANDOFF=1 HOLD_METADATA_RETRY=1 \
-    FAIL_START_AND_RETURN_YANDEX="$reservation" PATH="$launch_path" ctl enable)
-  [ "$msg" = 'Ожидание метаданных Bluetooth: запуск Pulsar отложен' ] ||
-    fail "enable did not report deferred startup: $msg"
+  rc=0
+  msg=$(ADD_RESERVATION_ON_STOP=1 FAIL_MODE_AFTER_HANDOFF=1 HOLD_METADATA_RETRY=1 PULSAR_BT_OWNER="$owner_override" \
+    FAIL_START_AND_RETURN_YANDEX="$reservation" PATH="$launch_path" ctl enable 2>&1) || rc=$?
+  [ "$rc" = 76 ] || fail "enable status while waiting: $rc ($msg)"
+  case "$msg" in *'Запуск Pulsar ещё не подтверждён'*) ;; *) fail "$msg" ;; esac
   await_file "$BT_FIXTURE/metadata-retry-held"
   expect 'quasar:stop
 supervisor:start'
@@ -1092,6 +1116,11 @@ supervisor:start'
     fail 'supervisor did not wait for Bluetooth metadata with the reservation in place'
   if [ "$reservation" != kept ]; then rm "$BT_FIXTURE/test/bt-reserved"; fi
   if [ "$reservation" = yandex ]; then touch "$BT_FIXTURE/quasar-running"; fi
+  if [ "$reservation" = legacy ]; then
+    (umask 077; printf '1 1 1\n' > "$BT_FIXTURE/legacy-owner")
+    "$PULSAR_BT_INIT" stop
+    touch "$BT_FIXTURE/quasar-running"
+  fi
   touch "$BT_FIXTURE/metadata-retry-release"
   if [ "$reservation" = startup-crash ]; then
     await_file "$BT_FIXTURE/restore-held"
@@ -1116,6 +1145,16 @@ unmanaged:no-flock' ;;
 supervisor:start'
     [ -f "$BT_FIXTURE/quasar-running" ] || fail 'deferred launch interfered with Yandex restart'
     rm "$BT_FIXTURE/quasar-running" "$PULSAR_DIR/enabled" ;;
+    legacy)
+    expect 'quasar:stop
+supervisor:start
+init:stop
+Pairable:true
+Discoverable:true
+init:start'
+    [ ! -e "$BT_FIXTURE/legacy-owner" ] && [ -f "$BT_FIXTURE/quasar-running" ] ||
+      fail 'deferred launch did not return legacy ownership to Yandex'
+    rm "$BT_FIXTURE/quasar-running" "$PULSAR_DIR/enabled" ;;
     startup-crash)
     expect 'quasar:stop
 supervisor:start
@@ -1130,7 +1169,7 @@ init:start'
       [ ! -e "$PULSAR_BT_OWNER.pending" ] || fail 'startup retry did not return Bluetooth to Yandex'
     rm "$BT_FIXTURE/quasar-running" "$PULSAR_DIR/enabled"
     trace
-    ctl enable
+    MOCK_ENABLE_START=1 ctl enable
     expect 'quasar:stop
 supervisor:start'
     rm "$BT_FIXTURE/supervisor-running" "$PULSAR_DIR/enabled" ;;

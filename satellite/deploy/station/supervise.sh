@@ -117,7 +117,7 @@ deferred_handoff_clear() {
     say 'Штатный стек уже запущен: для передачи управления выполните ctl.sh enable'
     # ctl сам берёт блокировку запуска перед возвратом снимка.
     exec 7>&-
-    wait_restore_bt || return 1
+    restore_legacy_bt && wait_restore_bt || return 1
     return 1
   fi
 }
@@ -215,6 +215,24 @@ wait_restore_bt() {
   return 1
 }
 
+restore_legacy_bt() {
+  [ -z "${PULSAR_BT_OWNER:-}" ] || return 0
+  legacy_uid=$(id -u) || return 1
+  for legacy_marker in "$bt_legacy" "$bt_legacy.pending"; do
+    while [ -f "$D/enabled" ]; do
+      our_marker "$legacy_marker" "$legacy_uid"
+      case $? in
+        0)
+          # Старый снимок не связан с новым путём и не должен пережить новый захват.
+          wait_restore_bt "$bt_legacy"
+          return ;;
+        1) break ;;
+        2) rotate; sleep "$BACKOFF_MIN" ;;
+      esac
+    done
+  done
+}
+
 install_prev() {
   # Запрет на захват для текущего бинаря действует до замены рабочего пути.
   if [ "$BIN" -ef "$bt_next" ]; then mv -f "$bt_next" "$bt_blocked" || return 1; fi
@@ -308,22 +326,7 @@ fi
 
 fails=0 swapped=0 backoff=$BACKOFF_MIN last_inode= bt_protocol_inode= bt_protocol=
 bt_test_wait && deferred_handoff_clear || exit 1
-if [ -z "${PULSAR_BT_OWNER:-}" ]; then
-  uid=$(id -u) || exit 1
-  for marker in "$bt_legacy" "$bt_legacy.pending"; do
-    while [ -f "$D/enabled" ]; do
-      our_marker "$marker" "$uid"
-      case $? in
-        0)
-          # Старый снимок не связан с новым путём и не должен пережить новый захват.
-          wait_restore_bt "$bt_legacy" || exit 0
-          break 2 ;;
-        1) break ;;
-        2) rotate; sleep "$BACKOFF_MIN" ;;
-      esac
-    done
-  done
-fi
+restore_legacy_bt || exit 0
 if [ -z "$bt_owner" ] && [ -n "$boot_id" ]; then
   # Если ctl заменили старой версией, снимок всё равно нельзя оставлять новому плееру.
   wait_restore_bt "$D/.pulsar-bt-owner.$boot_id" || exit 0

@@ -24,6 +24,7 @@ func TestDeployMeta(t *testing.T) {
 	const controller = `#!/bin/sh
 printf '%s\n' "$*" >> "$META_FIXTURE/actions"
 if [ "$*" = "reload --stop" ]; then exit "${META_STOP_STATUS:-0}"; fi
+if [ "$1" = enable ]; then exit "${META_ENABLE_STATUS:-0}"; fi
 [ "${META_CTL_FAIL:-0}" = 0 ]
 `
 	for _, tc := range []struct {
@@ -178,6 +179,7 @@ esac
 						t.Fatal("enabled service after an unconfirmed stop")
 					}
 					t.Setenv("META_STOP_STATUS", "75")
+					t.Setenv("META_ENABLE_STATUS", "76")
 					if err := startInstalled("fixture", true); err != nil {
 						t.Fatalf("confirmed stop with Bluetooth warning did not permit enable: %v", err)
 					}
