@@ -897,6 +897,10 @@ cat > "$BT_FIXTURE/no-flock-binary" <<'EOF'
 #!/bin/sh
 [ "$PULSAR_BT_MANAGED" = 0 ] || exit 2
 echo 'unmanaged:no-flock' >> "$BT_FIXTURE/events"
+if [ "${FAIL_START_AND_RETURN_YANDEX:-0}" = startup-crash ]; then
+  touch "$BT_FIXTURE/quasar-running"
+  exit 1
+fi
 rm "$PULSAR_DIR/enabled"
 EOF
 chmod +x "$BT_FIXTURE/no-flock-binary"
@@ -1062,11 +1066,12 @@ expect 'quasar:stop'
 [ ! -e "$BT_FIXTURE/supervisor-running" ] || fail 'enable ignored a reservation created during stop'
 rm -f "$BT_FIXTURE/test/bt-reserved" "$PULSAR_DIR/enabled"
 
-for reservation in kept removed yandex; do
+for reservation in kept removed yandex startup-crash; do
   trace
   rm -f "$BT_FIXTURE/metadata-retry-held" "$BT_FIXTURE/metadata-retry-release" \
     "$BT_FIXTURE/metadata-supervisor-exited"
-  msg=$(ADD_RESERVATION_ON_STOP=1 FAIL_MODE_AFTER_HANDOFF=1 HOLD_METADATA_RETRY=1 PATH="$no_flock" ctl enable)
+  msg=$(ADD_RESERVATION_ON_STOP=1 FAIL_MODE_AFTER_HANDOFF=1 HOLD_METADATA_RETRY=1 \
+    FAIL_START_AND_RETURN_YANDEX="$reservation" PATH="$no_flock" ctl enable)
   [ "$msg" = 'Ожидание метаданных Bluetooth: запуск Pulsar отложен' ] ||
     fail "enable did not report deferred startup: $msg"
   await_file "$BT_FIXTURE/metadata-retry-held"
@@ -1092,6 +1097,12 @@ unmanaged:no-flock' ;;
     expect 'quasar:stop
 supervisor:start'
     [ -f "$BT_FIXTURE/quasar-running" ] || fail 'deferred launch interfered with Yandex restart'
+    rm "$BT_FIXTURE/quasar-running" "$PULSAR_DIR/enabled" ;;
+    startup-crash)
+    expect 'quasar:stop
+supervisor:start
+unmanaged:no-flock'
+    [ -f "$BT_FIXTURE/quasar-running" ] || fail 'startup retry interfered with Yandex restart'
     rm "$BT_FIXTURE/quasar-running" "$PULSAR_DIR/enabled" ;;
   esac
 done

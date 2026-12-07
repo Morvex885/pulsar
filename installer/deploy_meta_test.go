@@ -23,6 +23,7 @@ func TestDeployMeta(t *testing.T) {
 	const nonzero = "#!/bin/sh\necho 12:345; exit 1\n"
 	const controller = `#!/bin/sh
 printf '%s\n' "$*" >> "$META_FIXTURE/actions"
+if [ "$*" = "reload --stop" ]; then exit "${META_STOP_STATUS:-0}"; fi
 [ "${META_CTL_FAIL:-0}" = 0 ]
 `
 	for _, tc := range []struct {
@@ -172,8 +173,13 @@ esac
 					if err := os.Remove(filepath.Join(device, "enabled")); err != nil {
 						t.Fatal(err)
 					}
+					t.Setenv("META_STOP_STATUS", "1")
+					if err := startInstalled("fixture", true); err == nil {
+						t.Fatal("enabled service after an unconfirmed stop")
+					}
+					t.Setenv("META_STOP_STATUS", "75")
 					if err := startInstalled("fixture", true); err != nil {
-						t.Fatal(err)
+						t.Fatalf("confirmed stop with Bluetooth warning did not permit enable: %v", err)
 					}
 					// Подтверждение первого запуска не должно скрыть запрос от второй установки.
 					_, newer, ok := deployFiles("fixture", bin, "armhf", "", false)
@@ -194,7 +200,7 @@ esac
 					if !ok || unchanged != "" {
 						t.Fatal("acknowledged supervisor was scheduled for another reload")
 					}
-					if got := contents(filepath.Join(tmp, "actions")); got != "reload\nreload\nreload --stop\nenable\n" {
+					if got := contents(filepath.Join(tmp, "actions")); got != "reload\nreload\nreload --stop\nreload --stop\nenable\n" {
 						t.Fatalf("interrupted install used the wrong start action: %q", got)
 					}
 				}

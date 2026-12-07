@@ -326,7 +326,7 @@ if [ -z "$bt_owner" ] && [ -n "$boot_id" ]; then
   wait_restore_bt "$D/.pulsar-bt-owner.$boot_id" || exit 0
 fi
 while [ -f "$D/enabled" ]; do
-  bt_test_wait || exit 1
+  bt_test_wait && deferred_handoff_clear || exit 1
   if [ -n "$bt_owner" ] && bt_exists "$bt_owner.pending"; then wait_restore_bt || exit 0; fi
   rotate
   if [ ! -x "$BIN" ]; then
@@ -415,7 +415,6 @@ while [ -f "$D/enabled" ]; do
     2) exec 7>&-; sleep "$BACKOFF_MIN"; continue ;;
   esac
   deferred_handoff_clear || exit 1
-  PULSAR_WAIT_BT_ADMISSION=0
   if registered_daemon; then
     say "pulsar is still running (pid $daemon_pid); not starting another instance"
     exit 1
@@ -444,11 +443,14 @@ while [ -f "$D/enabled" ]; do
       say "Bluetooth pairing flags could not be closed after daemon exit"
   fi
   if [ $up -ge $LONG ]; then
+    # Короткий сбой запуска не завершает отложенную передачу управления.
+    PULSAR_WAIT_BT_ADMISSION=0
     fails=0 swapped=0 backoff=$BACKOFF_MIN
     [ $rc -eq 0 ] && sleep 1 || sleep $backoff
     continue
   fi
   if [ $rc -eq 0 ] && [ $up -ge $MINUP ]; then
+    PULSAR_WAIT_BT_ADMISSION=0
     sleep 1
     continue
   fi

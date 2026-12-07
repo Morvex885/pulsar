@@ -161,8 +161,8 @@ func startInstalled(s string, reload bool) error {
 	action, prepare := "restart", ""
 	if reload {
 		action = "reload"
-		// После прерванного disable старый supervisor может работать без enabled.
-		prepare = "if " + running + "; then ./ctl.sh reload --stop || exit 1; fi; "
+		// 75 после reload --stop подтверждает остановку, но не закрытие окна Bluetooth.
+		prepare = "if " + running + "; then ./ctl.sh reload --stop || { rc=$?; [ \"$rc\" = 75 ] || exit \"$rc\"; }; fi; "
 	}
 	return shTo(os.Stdout, s, "cd "+dataDir+" && "+
 		"if [ -f enabled ] && "+running+"; then ./ctl.sh "+action+"; else "+prepare+"./ctl.sh enable; fi")
