@@ -134,7 +134,7 @@ alsa-lib на armhf-образах Миди версионированная (AL
 до перезагрузки. Причина — dmix в alsa-lib
 прошивки: shm-сегмент остаётся со счётчиком клиентов, который уже никто не уменьшит. Механизм
 подробно описан в заголовке
-[`../satellite/deploy/supervise.sh`](../satellite/deploy/supervise.sh); там он прописан для Миди и
+[`../satellite/deploy/station/supervise.sh`](../satellite/deploy/station/supervise.sh); там он прописан для Миди и
 Лайт 2.
 
 Ключи IPC:

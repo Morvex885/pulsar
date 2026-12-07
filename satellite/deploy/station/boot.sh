@@ -8,16 +8,17 @@ D=/data/pulsar
 [ -f "$D/enabled" ] || exit 0
 # Never stop the Yandex stack when there is nothing to replace it with.
 [ -x "$D/pulsar" ] && [ -x "$D/supervise.sh" ] || exit 0
-if ! detail=$(PULSAR_DIR=$D "$D/ctl.sh" boot-check 2>&1); then
+boot_admitted() {
+  if detail=$(PULSAR_DIR=$D "$D/ctl.sh" boot-check 2>&1); then return 0; fi
   # В общем /tmp нельзя безопасно открыть новый лог из root-скрипта.
   printf '=== boot: штатный стек оставлен: %s\n' "$detail" > "$D/boot-error"
-  exit 1
-fi
-rm -f "$D/boot-error"
+  return 1
+}
+boot_admitted || exit 1
 # Once per boot: two hooks (S99zpulsar and a leftover rootkeeper.sh line) may start this at the same
-# time, and both would pass the pidof checks below before either supervisor exists. Never removed:
-# releasing it before the exec would reopen that window; /tmp is tmpfs, so a reboot clears it.
-mkdir /tmp/pulsar-boot.lock 2>/dev/null || exit 0
+# time, and both would pass the pidof checks below before either supervisor exists.
+boot_lock=/tmp/pulsar-boot.lock
+mkdir "$boot_lock" 2>/dev/null || exit 0
 pidof pulsar >/dev/null 2>&1 && exit 0
 pidof supervise.sh >/dev/null 2>&1 && exit 0  # never two supervisors
 # Supported models only (see satellite/crates/pulsar-core/src/model.rs); anything else keeps the
@@ -35,6 +36,10 @@ while [ $i -lt 30 ] && ! pidof quasar_launcher2 >/dev/null 2>&1; do
   sleep 1
   i=$((i + 1))
 done
+# За время ожидания Яндекса состояние файлов могло измениться.
+if [ ! -f "$D/enabled" ]; then rmdir "$boot_lock"; exit 0; fi
+boot_admitted || { rmdir "$boot_lock"; exit 1; }
+rm -f "$D/boot-error"
 /system/vendor/quasar/q stop >/dev/null 2>&1
 
 exec setsid "$D/supervise.sh" </dev/null >/dev/null 2>&1

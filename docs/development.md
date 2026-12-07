@@ -81,7 +81,7 @@ go -C installer run . <ip>[:port]    # установить или обнови�
 [`../satellite/crates/pulsar-core/src/model.rs`](../satellite/crates/pulsar-core/src/model.rs)),
 установщик (`modelName()` / `abis()` / `stationCode()` и особый маркер Мини в `probe()` в
 [`../installer/probe.go`](../installer/probe.go)) и
-[`../satellite/deploy/boot.sh`](../satellite/deploy/boot.sh) (список кодовых имён `yandex,<codename>`
+[`../satellite/deploy/station/boot.sh`](../satellite/deploy/station/boot.sh) (список кодовых имён `yandex,<codename>`
 из `/proc/device-tree/compatible`). У Мини записи `yandex,*` нет, и все три места требуют ОБА
 признака: `/proc/device-tree/amlogic-dt-id` = `axg_s420_v03` и `deviceType=yandexmini` в
 `/system/vendor/quasar/quasar.cfg` (почему одного id мало —
@@ -136,7 +136,7 @@ ssh root@<ip> 'cd /data/pulsar && cp pulsar pulsar.prev &&
 
 ## Супервизор
 
-Контракт — заголовок [`../satellite/deploy/supervise.sh`](../satellite/deploy/supervise.sh)
+Контракт — заголовок [`../satellite/deploy/station/supervise.sh`](../satellite/deploy/station/supervise.sh)
 (коды выхода, короткие сбои, откат на `.prev`, возврат стека Яндекса, ротация лога, очистка
 зависшего dmix lock); здесь он не пересказывается. Механизм зависшего dmix lock —
 [hardware.md, «Зависший dmix lock»](hardware.md#зависший-dmix-lock).

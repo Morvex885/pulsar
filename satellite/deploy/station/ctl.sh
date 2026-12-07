@@ -64,7 +64,7 @@ bt_retry_metadata() (
     "$@"
     case $? in 0) return 0 ;; 2) ;; *) return 1 ;; esac
     bt_attempts=$((bt_attempts - 1))
-    [ "$bt_attempts" -gt 0 ] || return 1
+    [ "$bt_attempts" -gt 0 ] || return 2
     sleep 1
   done
 )
@@ -245,9 +245,19 @@ restart_daemon() { service_locked stop_daemon; }
 start_supervisor() { service_locked start_supervisor_locked; }
 
 start_supervisor_locked() {
-  [ -f "$D/enabled" ] && bt_test_wait || return 1
+  [ -f "$D/enabled" ] || return 1
+  bt_start_deferred=0
+  bt_test_wait
+  case $? in
+    0) ;;
+    2)
+      # Если передача управления уже состоялась, supervisor продолжит проверку.
+      ! pidof quasar_launcher2 maind >/dev/null 2>&1 || return 1
+      bt_start_deferred=1 ;;
+    *) return 1 ;;
+  esac
   pidof supervise.sh >/dev/null 2>&1 && return 0
-  (trap '' HUP; exec setsid "$D/supervise.sh" 7>&- </dev/null >/dev/null 2>&1) &
+  (trap '' HUP; PULSAR_WAIT_BT_ADMISSION=$bt_start_deferred exec setsid "$D/supervise.sh" 7>&- </dev/null >/dev/null 2>&1) &
   i=0
   while [ $i -lt 3 ] && ! pidof supervise.sh >/dev/null 2>&1; do
     sleep 1
@@ -256,12 +266,43 @@ start_supervisor_locked() {
   pidof supervise.sh >/dev/null 2>&1
 }
 
+enable_ready() {
+  if pidof supervise.sh >/dev/null 2>&1 && ! daemon_running; then
+    echo 'Супервизор ещё работает без демона: дождитесь завершения перехода и повторите ctl.sh enable' >&2
+    return 1
+  fi
+}
+
+enable_preflight() {
+  require_meta || return 2
+  bt_service_clear
+}
+
 enable_locked() {
   # Проверка может повториться под блокировкой, пока штатный стек ещё работает.
-  bt_test_wait || return 1
+  bt_retry_metadata enable_preflight && enable_ready || return 1
   touch "$D/enabled" || return 1
   "$Q" stop >/dev/null 2>&1 7>&-
   start_supervisor_locked
+}
+
+# Супервизор регистрирует демон под той же блокировкой: ждём уже после её снятия.
+enable_wait() {
+  i=0
+  while [ -f "$D/enabled" ] && pidof supervise.sh >/dev/null 2>&1; do
+    if daemon_running && ! pidof quasar_launcher2 maind >/dev/null 2>&1; then
+      echo 'enabled'
+      return 0
+    fi
+    if [ "$i" -ge 3 ]; then
+      echo 'Запуск Pulsar ещё не подтверждён: проверьте ctl.sh status' >&2
+      return 76
+    fi
+    sleep 1
+    i=$((i + 1))
+  done
+  echo 'Супервизор завершился до запуска Pulsar' >&2
+  return 1
 }
 
 disable_locked() {
@@ -576,7 +617,7 @@ valid_key() { # 44 base64 chars (32 bytes + one '='), and 32 bytes when a decode
 }
 
 case "$1" in
-  enable|disable|restart|reload|rollback) require_meta || exit 1 ;;
+  disable|restart|reload|rollback) require_meta || exit 1 ;;
   api-key) [ -z "${2-}" ] || require_meta || exit 1 ;;
   bt-restore)
     case "$#:${2-}" in
@@ -587,13 +628,13 @@ esac
 
 case "$1" in
   enable)
-    bt_service_clear || exit 1
+    enable_ready && bt_retry_metadata enable_preflight || exit 1
     if [ ! -x "$D/pulsar" ] || [ ! -x "$D/supervise.sh" ]; then
       echo "$D/pulsar or supervise.sh missing or not executable, nothing changed" >&2
       exit 1
     fi
     service_locked enable_locked || { echo 'supervisor did not start' >&2; exit 1; }
-    echo "enabled"
+    enable_wait
     ;;
   disable)
     service_locked disable_locked

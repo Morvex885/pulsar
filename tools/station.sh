@@ -114,7 +114,7 @@ own() {
 }
 # Remote snippet: remove a stale ALSA dmix lock (shm 0x400/0x401 or the Mini's 0x8e5/0x8e6
 # nobody is attached to, then its semaphore) left by a process killed while playing; without it
-# the station stays silent until a reboot (satellite/deploy/supervise.sh header). Run where no
+# the station stays silent until a reboot (satellite/deploy/station/supervise.sh header). Run where no
 # pulsar is playing.
 DMIX=$(cat <<'EOF'
 r= b=0 s=$(ipcs -m 2>/dev/null)
@@ -404,7 +404,7 @@ if [ "$bt" = 1 ]; then
   stock_stopped || exit 1
   if ! test_protocol=$(test_owner_protocol "$T") || [ "$test_protocol" != pulsar-bt-owner-lock/2 ]; then
     if [ -n "$meta_stat" ]; then legacy_bt_ctl_hint
-    else echo 'Bluetooth test needs a separately pushed satellite/deploy/ctl.sh with Bluetooth ownership locking' >&2; fi
+    else echo 'Bluetooth test needs a separately pushed satellite/deploy/station/ctl.sh with Bluetooth ownership locking' >&2; fi
     exit 1
   fi
   if ! production_lock=$("$D/ctl.sh" bt-restore --owner-lock-path 2>/dev/null) ||
@@ -580,7 +580,7 @@ if test_bt_pending; then
   fi
   if test_bt_pending; then
     if [ -n "$meta_stat" ]; then legacy_bt_ctl_hint
-    else echo 'test Bluetooth not restored: push the current satellite/deploy/ctl.sh and retry test-stop' >&2; fi
+    else echo 'test Bluetooth not restored: push the current satellite/deploy/station/ctl.sh and retry test-stop' >&2; fi
     echo 'do not start the installed service until test Bluetooth is restored' >&2
     exit 1
   fi

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -12,6 +13,11 @@ import (
 	"runtime"
 	"strings"
 	"time"
+)
+
+const (
+	supervisorReloadPending = ".supervisor-reload"
+	supervisorReloadApplied = ".supervisor-applied"
 )
 
 // build builds missing outputs in a repository checkout; the release archive ships them and no
@@ -119,7 +125,7 @@ func installOne(st station) (ok bool, note string, lost bool) {
 		return false, "", false
 	}
 	ts := time.Now().Format("20060102150405")
-	changed, supChanged, ok := deployFiles(s, bin, st.arch, st.code, st.zigbee)
+	changed, reload, ok := deployFiles(s, bin, st.arch, st.code, st.zigbee)
 	if !ok {
 		return false, "", false
 	}
@@ -135,28 +141,51 @@ func installOne(st station) (ok bool, note string, lost bool) {
 	// Marker in the log: the health check looks only at what happens after it.
 	mark := fmt.Sprintf("=== install-marker %d %d", os.Getpid(), time.Now().Unix())
 	_ = shTo(os.Stdout, s, "echo '"+mark+"' >> /tmp/pulsar.log")
-	action := "restart"
-	if supChanged {
-		action = "reload"
-	}
-	_ = shTo(os.Stdout, s, "if [ -f "+dataDir+"/enabled ] && { pidof supervise.sh || pidof pulsar; } >/dev/null; then "+
-		dataDir+"/ctl.sh "+action+"; else "+dataDir+"/ctl.sh enable; fi")
+	startErr := startInstalled(s, reload != "")
 	fmt.Println()
-	if !healthCheck(s, changed, mark) {
+	if !healthCheck(s, changed, mark, time.Sleep) {
 		return false, note, lost
+	}
+	if startErr == nil && reload != "" {
+		if err := acknowledgeSupervisor(s, reload); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: не удалось подтвердить перезапуск супервизора: %v\n", s, err)
+		}
 	}
 	_ = shTo(os.Stdout, s, dataDir+"/ctl.sh status; "+dataDir+"/ctl.sh log 5")
 	fmt.Println()
 	return true, note, lost
 }
 
-// deployFiles copies the daemon, scripts, the radio's firmware images (zigbee) and dropbear (--ssh).
-// changed: the binary was replaced; supChanged: supervise.sh differs from the installed one or
-// the Mini's asound.conf was replaced (the daemon reads it when it starts).
-func deployFiles(s, bin, arch, code string, zigbee bool) (changed, supChanged, ok bool) {
-	changed, supChanged = true, true
+func startInstalled(s string, reload bool) error {
+	const running = "{ pidof supervise.sh || pidof pulsar; } >/dev/null"
+	action, prepare := "restart", ""
+	if reload {
+		action = "reload"
+		// 75 после reload --stop подтверждает остановку, но не закрытие окна Bluetooth.
+		prepare = "if " + running + "; then ./ctl.sh reload --stop || { rc=$?; [ \"$rc\" = 75 ] || exit \"$rc\"; }; fi; "
+	}
+	// 76 — запрос принят, но окончательный запуск проверит healthCheck.
+	return shTo(os.Stdout, s, "cd "+dataDir+" && "+
+		"if [ -f enabled ] && "+running+"; then ./ctl.sh "+action+"; else "+prepare+
+		"./ctl.sh enable || [ \"$?\" = 76 ]; fi")
+}
+
+func writeSupervisorGeneration(file, generation string) string {
+	return "printf '%s\\n' " + generation + " > " + file
+}
+
+func acknowledgeSupervisor(s, generation string) error {
+	// Не удаляем запрос: параллельная установка могла записать уже другое поколение.
+	return shTo(os.Stdout, s, "cd "+dataDir+" && "+writeSupervisorGeneration(supervisorReloadApplied, generation))
+}
+
+// deployFiles переносит файлы на станцию; непустой reload требует подтвердить
+// загрузку этого поколения супервизора после проверки здоровья демона.
+func deployFiles(s, bin, arch, code string, zigbee bool) (changed bool, reload string, ok bool) {
+	changed = true
 	sshOut := filepath.Join(root, "ssh", "out", arch)
 	deploy := filepath.Join(root, "satellite", "deploy")
+	scripts := filepath.Join(deploy, "station")
 	fmt.Printf("== %s: daemon (%s)\n", s, arch)
 	if err := deployMeta(s, arch); err != nil {
 		fmt.Fprintf(os.Stderr, "%s: cannot install pulsar-meta: %v\n", s, err)
@@ -179,19 +208,25 @@ func deployFiles(s, bin, arch, code string, zigbee bool) (changed, supChanged, o
 		}
 	}
 	// Scripts: a running shell reads its script incrementally, so replace them atomically (new inode).
-	// A running supervisor keeps executing the old inode: when supervise.sh changed it is reloaded.
-	supHave, _ := sh(s, "[ -f "+dataDir+"/supervise.sh ] && sha256sum "+dataDir+"/supervise.sh")
-	if firstField(supHave) == sha256File(filepath.Join(deploy, "supervise.sh")) {
-		supChanged = false
-	}
+	// После прерванной установки хеш на диске уже может совпадать, а процесс работает со старым inode.
+	supHave, _ := sh(s, "cd "+dataDir+" && "+
+		"{ [ ! -e "+supervisorReloadPending+" ] || { pending=$(cat "+supervisorReloadPending+") && "+
+		"applied=$(cat "+supervisorReloadApplied+" 2>/dev/null) && [ -n \"$pending\" ] && [ \"$pending\" = \"$applied\" ]; }; } && "+
+		"sha256sum supervise.sh")
 	for _, f := range []string{"boot.sh", "supervise.sh", "ctl.sh"} {
-		if push(s, filepath.Join(deploy, f), dataDir+"/"+f+".new") != nil {
+		if push(s, filepath.Join(scripts, f), dataDir+"/"+f+".new") != nil {
 			return
 		}
 	}
-	// Новый boot.sh проверяет допуск к запуску через ctl.sh, поэтому публикуется последним.
+	publish := ""
+	if firstField(supHave) != sha256File(filepath.Join(scripts, "supervise.sh")) {
+		reload = rand.Text()
+		publish = writeSupervisorGeneration(supervisorReloadPending, reload) + " && "
+	}
+	// После сбоя питания потребитель не должен остаться с предыдущей версией зависимости.
 	if shTo(os.Stdout, s, "cd "+dataDir+" && chmod 755 boot.sh.new supervise.sh.new ctl.sh.new &&\n"+
-		"     mv ctl.sh.new ctl.sh && mv supervise.sh.new supervise.sh && mv boot.sh.new boot.sh") != nil {
+		"     "+publish+"sync && mv supervise.sh.new supervise.sh && sync &&\n"+
+		"     mv ctl.sh.new ctl.sh && sync && mv boot.sh.new boot.sh") != nil {
 		return
 	}
 	if code == "yandexmini" {
@@ -209,11 +244,13 @@ func deployFiles(s, bin, arch, code string, zigbee bool) (changed, supChanged, o
 				fmt.Fprintf(os.Stderr, "%s: push corrupted (sha256 mismatch), asound.conf not replaced\n", s)
 				return
 			}
-			if shTo(os.Stdout, s, "cd "+dataDir+" && chmod 644 asound.conf.new && mv asound.conf.new asound.conf && sync") != nil {
+			if reload == "" {
+				reload = rand.Text()
+			}
+			if shTo(os.Stdout, s, "cd "+dataDir+" && chmod 644 asound.conf.new && "+
+				writeSupervisorGeneration(supervisorReloadPending, reload)+" && sync && mv asound.conf.new asound.conf && sync") != nil {
 				return
 			}
-			// The running daemon read the old config at start; reload the supervisor and daemon.
-			supChanged = true
 		}
 	}
 	if changed {
@@ -248,7 +285,7 @@ func deployFiles(s, bin, arch, code string, zigbee bool) (changed, supChanged, o
 	if opts.ssh {
 		_ = shTo(os.Stdout, s, "pidof dropbear >/dev/null || /data/dropbear/start.sh </dev/null >/dev/null 2>&1 &")
 	}
-	return changed, supChanged, true
+	return changed, reload, true
 }
 
 // deployRadioImage copies one of pulsar's radio firmware images, read by the daemon only when the
@@ -491,19 +528,13 @@ func migrateRootkeeper(s, ts string) bool {
 	return true
 }
 
-// healthCheck runs after a (re)start, at ~10 s and again at ~30 s: the process is alive and, in
-// the log after the install marker, there is exactly one `=== start` and no crash report, exit or
-// supervisor message (a binary that crashes and is restarted in between would otherwise look
-// healthy). On failure, offer to put the previous binary back.
-func healthCheck(s string, changed bool, mark string) bool {
+// healthCheck подтверждает один и тот же запуск двумя наблюдениями.
+// Отсутствие запуска — не доказательство сбоя нового бинаря.
+func healthCheck(s string, changed bool, mark string, wait func(time.Duration)) bool {
 	var log string
-	bad, unknown := false, false
-	for round := 1; round <= 2; round++ {
-		if round == 1 {
-			time.Sleep(10 * time.Second)
-		} else {
-			time.Sleep(20 * time.Second)
-		}
+	bad, unknown, seenHealthy := false, false, false
+	for round, delay := range [...]time.Duration{10 * time.Second, 20 * time.Second, 20 * time.Second} {
+		wait(delay)
 		// The log may have been copy-truncated by supervise.sh meanwhile: the older half is in .1.
 		full, _ := sh(s, "cat /tmp/pulsar.log.1 /tmp/pulsar.log 2>/dev/null | tail -n 1500")
 		log, _ = sh(s, "tail -n 600 /tmp/pulsar.log")
@@ -524,8 +555,11 @@ func healthCheck(s string, changed bool, mark string) bool {
 		_, log, _ = strings.Cut(log, mark)
 		i := strings.Index(log, "=== start")
 		if i < 0 {
-			bad = true
-			log = "(no start after the install marker)" + log
+			if round == 0 {
+				continue
+			}
+			unknown = true
+			log = "(no start after the install marker; launch may still be pending)\n" + log
 			break
 		}
 		log = log[i:]
@@ -541,6 +575,10 @@ func healthCheck(s string, changed bool, mark string) bool {
 			bad = true
 			break
 		}
+		if seenHealthy {
+			break
+		}
+		seenHealthy = true
 	}
 	if unknown {
 		fmt.Fprintf(os.Stderr, "%s: health check UNKNOWN: %s; not rolling back automatically\n", s, log)
