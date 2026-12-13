@@ -798,7 +798,8 @@ impl Controller {
                 };
                 if manual {
                     self.install_update("requested from Home Assistant");
-                } else if checked {
+                }
+                if checked && !self.update_installing {
                     self.maybe_auto_update();
                 }
             }
