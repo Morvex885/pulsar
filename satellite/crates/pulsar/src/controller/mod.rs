@@ -175,6 +175,10 @@ pub struct Controller {
     exit: Option<ExitReason>,
     /// TZ last given to libc ("" = none yet).
     applied_tz: String,
+    /// Whether the OWW models are installed on this station.
+    oww_ready: bool,
+    /// The wake engine actually driving detection (`st.wake_engine` is the saved choice).
+    wake_engine: String,
 
     phase: Phase,
     /// Start of the current LISTENING phase (commands window).
@@ -439,9 +443,9 @@ impl Controller {
         st.volume = volume;
         // Changes made while starting are written like any other (StateFile, 1 s later).
         let mut changed = false;
-        if st.wake_engine == "oww" && !oww_ready {
+        let wake_engine = logic::effective_engine(&st.wake_engine, oww_ready).to_owned();
+        if wake_engine != st.wake_engine {
             warn!("wake engine oww is not installed here; using yandex");
-            st.wake_engine = "yandex".into();
         }
         if migrated {
             info!(
@@ -619,6 +623,8 @@ impl Controller {
             pending: HashMap::new(),
             exit: None,
             applied_tz,
+            oww_ready,
+            wake_engine,
             phase: Phase::Idle,
             listen_started_ms: 0,
             wake_dialog: false,
@@ -960,6 +966,6 @@ impl Controller {
     fn update_detection(&self) {
         self.mic.set_detection(!self.mic_muted());
         // The engine choice is persisted; apply it on start and whenever detection is restored.
-        self.mic.set_oww(self.st.wake_engine == "oww");
+        self.mic.set_oww(self.wake_engine == "oww");
     }
 }
