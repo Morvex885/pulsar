@@ -5,6 +5,7 @@
 use pulsar_core::model::LedLayout;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceIdentity {
@@ -409,6 +410,7 @@ pub struct UpdateState {
     /// Equals `current_version` when there is nothing newer (or nothing checked yet).
     pub latest_version: String,
     pub title: String,
+    pub release_summary: Arc<str>,
     pub release_url: String,
 }
 

@@ -182,6 +182,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
@@ -206,6 +208,31 @@ jobs:
           for t in macos-arm64:darwin-arm64 macos-amd64:darwin-amd64 linux-amd64:linux-amd64 linux-arm64:linux-arm64; do
             satellite/deploy/dist.sh "pulsar-${t%%:*}.tar.gz" "artifacts/installer/${t#*:}/pulsar-install"
           done
-          sha256sum pulsar-*.bin zigbee-*.ybl pulsar-*.zip pulsar-*.tar.gz > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes \
-            pulsar-*.bin pulsar-*.debug zigbee-*.ybl pulsar-*.zip pulsar-*.tar.gz SHA256SUMS
+          set -o pipefail
+          notice=$(git for-each-ref --format='%(if:equals=tag)%(objecttype)%(then)%(contents:body)%(end)' "$GITHUB_REF" | sed '/^[[:space:]]*$/d')
+          : > release-notes.md
+          if [ -n "$notice" ]; then
+            printf '%s\n\n' "$notice" >> release-notes.md
+          fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f tag_name="$GITHUB_REF_NAME" --jq '.body' >> release-notes.md
+
+          notes_file=release-notes.md
+          # Лимит ассета для ESPHome: предупреждение не должно пропасть из-за длинного списка.
+          if [ "$(wc -c < release-notes.md)" -gt 16384 ]; then
+            notes_file=release-notes-full.md
+            mv release-notes.md "$notes_file"
+            {
+              if [ -n "$notice" ]; then
+                printf '%s\n\n' "$notice"
+              fi
+              printf '%s\n' 'Полный список изменений — по ссылке на релиз.'
+            } > release-notes.md
+            if [ "$(wc -c < release-notes.md)" -gt 16384 ]; then
+              echo 'Release warning exceeds the size limit for Home Assistant' >&2
+              exit 1
+            fi
+          fi
+          sha256sum pulsar-*.bin zigbee-*.ybl pulsar-*.zip pulsar-*.tar.gz release-notes.md > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes-file "$notes_file" \
+            pulsar-*.bin pulsar-*.debug zigbee-*.ybl pulsar-*.zip pulsar-*.tar.gz release-notes.md SHA256SUMS

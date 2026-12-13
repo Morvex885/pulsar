@@ -809,6 +809,7 @@ impl Server {
         w.str(6, &u.current_version, false);
         w.str(7, &u.latest_version, false);
         w.str(8, &u.title, false);
+        w.str(9, &u.release_summary, false);
         w.str(10, &u.release_url, false);
         self.emit_state(to, msg::UPDATE_STATE, &w);
     }

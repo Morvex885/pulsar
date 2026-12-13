@@ -642,13 +642,19 @@ impl Controller {
             current_version: VERSION.into(),
             latest_version: if offer { version } else { VERSION }.into(),
             title: "pulsar".into(),
+            release_summary: release
+                .filter(|_| offer)
+                .map(|r| r.release_summary.clone())
+                .unwrap_or_default(),
             release_url: release.map_or_else(String::new, |r| r.url.clone()),
         });
     }
 
     pub(super) fn check_update(&mut self) {
-        // None: a request is in flight (C++ Updater::check returned silently).
-        if let Some(id) = self.updater.check() {
+        // До обработки Checked нельзя потерять связь запроса установки с показанным тегом.
+        if self.pending_check.is_none()
+            && let Some(id) = self.updater.check()
+        {
             self.pending_check = Some(id);
         }
     }
@@ -754,7 +760,11 @@ impl Controller {
                     warn!("update: no other release to install");
                     return;
                 }
-                self.install_update("requested from Home Assistant");
+                if self.pending_check.is_some() {
+                    self.pending_manual_update = true;
+                } else {
+                    self.install_update("requested from Home Assistant");
+                }
             }
             UpdateCommand::None => {}
         }
@@ -765,19 +775,32 @@ impl Controller {
     pub(super) fn on_updater(&mut self, ev: UpdateEvent) {
         match ev {
             UpdateEvent::Checked { id, result } => {
+                let mut manual = false;
                 if self.pending_check == Some(id) {
                     self.pending_check = None;
+                    manual = std::mem::take(&mut self.pending_manual_update);
                 }
-                match result {
-                    Err(e) => info!("update check: {e}"),
+                let checked = match result {
+                    Err(e) => {
+                        info!("update check: {e}");
+                        false
+                    }
                     Ok(r) => {
                         if r.version != self.release_version() {
                             info!("latest release {} (running {VERSION})", r.version);
+                            // «Установить» относилось к старому предложению, не к новому тегу.
+                            manual = false;
                         }
                         self.release = Some(r);
                         self.publish_update();
-                        self.maybe_auto_update();
+                        true
                     }
+                };
+                if manual {
+                    self.install_update("requested from Home Assistant");
+                }
+                if checked && !self.update_installing {
+                    self.maybe_auto_update();
                 }
             }
             UpdateEvent::Progress { value, .. } => {
