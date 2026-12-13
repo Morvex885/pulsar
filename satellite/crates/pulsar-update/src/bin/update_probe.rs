@@ -159,6 +159,7 @@ async fn install(args: &[String], binary: PathBuf) -> ExitCode {
     let r = Release {
         version: version.clone(),
         url: String::new(),
+        release_summary: Default::default(),
         bin_url: bin_url.clone(),
         sums_url: sums_url.clone(),
     };

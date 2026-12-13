@@ -56,6 +56,7 @@ fn spawn_test(server: &Server) -> (UpdaterHandle, UnboundedReceiver<UpdateEvent>
     spawn_with(Config {
         repo: "owner/repo".into(),
         user_agent: "User-Agent: pulsar/v1.0.0".into(),
+        current_version: "v1.0.0".into(),
         ca_bundle: data("ca.pem"),
         origin: server.url("/"),
     })
@@ -111,6 +112,11 @@ async fn check_finds_the_latest_release() {
             "/owner/repo/releases/latest",
             redirect(&s.url("/owner/repo/releases/tag/v1.2.3")),
         );
+        s.route(
+            "/owner/repo/releases/download/v1.2.3/release-notes.md",
+            redirect(&s.url("/asset")),
+        );
+        s.route("/asset", ok("## Новое\n\n- Звук\n".as_bytes()));
         assert!(!up.busy());
         assert_eq!(up.check(), Some(1));
         assert!(up.busy());
@@ -131,6 +137,7 @@ async fn check_finds_the_latest_release() {
             Ok(Release {
                 version: "v1.2.3".into(),
                 url: format!("{base}tag/v1.2.3"),
+                release_summary: "## Новое\n\n- Звук".into(),
                 bin_url: format!("{base}download/v1.2.3/pulsar-host.bin"),
                 sums_url: format!("{base}download/v1.2.3/SHA256SUMS"),
             })
@@ -175,10 +182,95 @@ async fn check_finds_the_latest_release() {
     .await;
 }
 
+#[tokio::test]
+async fn check_release_notes_optional() {
+    local(async {
+        let s = Server::start().await;
+        let (up, mut events) = spawn_test(&s);
+        let notes_path = "/owner/repo/releases/download/v1.2.3/release-notes.md";
+        for (version, reply) in [
+            ("v1.2.3", None),
+            ("v1.2.3", Some(ok(b""))),
+            ("v1.2.3", Some(ok(b"\xff"))),
+            ("v1.2.3", Some(ok(&[b'x'; 16 * 1024 + 1]))),
+            ("v1.0.0", None),
+            ("v0.9.0", None),
+        ] {
+            s.requests.borrow_mut().clear();
+            let url = s.url(&format!("/owner/repo/releases/tag/{version}"));
+            s.route("/owner/repo/releases/latest", redirect(&url));
+            if let Some(reply) = reply {
+                s.route(notes_path, reply);
+            }
+            let id = up.check().expect("idle");
+            let Some(UpdateEvent::Checked { id: got, result }) = events.recv().await else {
+                panic!("no Checked");
+            };
+            let release = result.expect("notes do not affect the release check");
+            assert_eq!(got, id);
+            assert_eq!(release.version, version);
+            assert_eq!(release.url, url);
+            assert!(release.release_summary.is_empty());
+            let requests = s.requests.borrow();
+            let paths: Vec<_> = requests
+                .iter()
+                .map(|head| head.split_whitespace().nth(1).unwrap())
+                .collect();
+            if version == "v1.2.3" {
+                assert_eq!(paths, ["/owner/repo/releases/latest", notes_path]);
+            } else {
+                assert_eq!(paths, ["/owner/repo/releases/latest"]);
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn check_release_notes_timeout() {
+    local(async {
+        let s = Server::start().await;
+        let (up, mut events) = spawn_test(&s);
+        let url = s.url("/owner/repo/releases/tag/v1.2.3");
+        s.route("/owner/repo/releases/latest", redirect(&url));
+        s.route(
+            "/owner/repo/releases/download/v1.2.3/release-notes.md",
+            Reply {
+                bytes: b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n".to_vec(),
+                end: End::Hang,
+            },
+        );
+        let id = up.check().expect("idle");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while s.requests.borrow().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("notes request");
+        // Переводим часы только после TLS: свой таймаут заметок короче сетевого.
+        tokio::time::pause();
+        let Some(UpdateEvent::Checked { id: got, result }) =
+            tokio::time::timeout(Duration::from_secs(6), events.recv())
+                .await
+                .expect("notes timeout")
+        else {
+            panic!("no Checked");
+        };
+        let release = result.expect("notes cannot block the update offer");
+        assert_eq!(got, id);
+        assert_eq!(release.version, "v1.2.3");
+        assert_eq!(release.url, url);
+        assert!(release.release_summary.is_empty());
+    })
+    .await;
+}
+
 fn release(s: &Server, version: &str) -> Release {
     Release {
         version: version.into(),
         url: String::new(),
+        release_summary: Default::default(),
         bin_url: s.url(&format!("/dl/{version}/pulsar-host.bin")),
         sums_url: s.url(&format!("/dl/{version}/SHA256SUMS")),
     }

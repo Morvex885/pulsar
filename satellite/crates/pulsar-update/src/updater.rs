@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt as _;
@@ -30,6 +31,7 @@ pub struct Release {
     pub version: String,
     /// Release page.
     pub url: String,
+    pub release_summary: Arc<str>,
     /// pulsar-<arch>.bin
     pub bin_url: String,
     /// SHA256SUMS
@@ -137,6 +139,7 @@ impl UpdaterHandle {
 struct Config {
     repo: String,
     user_agent: String,
+    current_version: String,
     ca_bundle: PathBuf,
     /// "https://github.com/"; another origin in tests.
     origin: String,
@@ -150,6 +153,7 @@ pub fn spawn(
     spawn_with(Config {
         repo,
         user_agent: format!("User-Agent: pulsar/{current_version}"),
+        current_version,
         ca_bundle: CA_BUNDLE.into(),
         origin: GITHUB.into(),
     })
@@ -277,8 +281,24 @@ async fn latest_release(cfg: &Config, cancel: &Cancel) -> Result<Release, String
     if !safe_tag(version) {
         return Err(format!("unexpected release tag in {}", resp.location));
     }
+    let mut release_summary = Arc::<str>::default();
+    if crate::release_newer(version, &cfg.current_version).0 {
+        // Заметки необязательны; лимит оставляет место для остальных полей кадра ESPHome Noise.
+        let url = format!("{base}download/{version}/release-notes.md");
+        let get = https_get(&tls, &url, &ua, 16 * 1024, None, Some(cancel), REDIRECTS);
+        if let Ok(notes) = tokio::time::timeout(Duration::from_secs(5), get).await
+            && notes.status == 200
+            && let Ok(text) = std::str::from_utf8(&notes.body)
+        {
+            let text = text.trim();
+            if !text.is_empty() {
+                release_summary = text.into();
+            }
+        }
+    }
     Ok(Release {
         url: format!("{base}tag/{version}"),
+        release_summary,
         bin_url: format!("{base}download/{version}/pulsar-{}.bin", arch()),
         sums_url: format!("{base}download/{version}/SHA256SUMS"),
         version: version.into(),

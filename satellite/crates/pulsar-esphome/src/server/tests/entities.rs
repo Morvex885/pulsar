@@ -962,9 +962,13 @@ async fn states_go_to_subscribers_and_zigbee_entities_need_modes() {
             h.publish_text_sensor(TextSensorId::Zigbee, "x");
             h.publish_sensor(SensorId::Illuminance, 12.5);
             h.fire_event(EventId::Button, "action_long");
+            let notes = "**Важно: требуется переустановка через pulsar-install.**\n\n## Новое";
+            let url = "https://github.com/owner/repo/releases/tag/v2";
             h.publish_update(&UpdateState {
                 current_version: "v1".into(),
                 latest_version: "v2".into(),
+                release_summary: notes.into(),
+                release_url: url.into(),
                 ..UpdateState::default()
             });
             let got = p.sync().await;
@@ -976,6 +980,19 @@ async fn states_go_to_subscribers_and_zigbee_entities_need_modes() {
             assert_eq!(field(&got[0].1, 2).unwrap().flt(), 12.5);
             assert_eq!(field(&got[1].1, 2).unwrap().str(), "action_long");
             assert_eq!(field(&got[2].1, 7).unwrap().str(), "v2");
+            assert_eq!(field(&got[2].1, 9).unwrap().str(), notes);
+            assert_eq!(field(&got[2].1, 10).unwrap().str(), url);
+
+            h.publish_update(&UpdateState {
+                current_version: "v2".into(),
+                latest_version: "v2".into(),
+                release_url: url.into(),
+                ..UpdateState::default()
+            });
+            let got = p.sync().await;
+            assert_eq!(got[0].0, msg::UPDATE_STATE);
+            assert!(field(&got[0].1, 9).is_none());
+            assert_eq!(field(&got[0].1, 10).unwrap().str(), url);
             // Zigbee buttons are ignored without the entities.
             p.send(msg::BUTTON_CMD, &kv(key::BUTTON_ZIGBEE_JOIN, |_| {}))
                 .await;
