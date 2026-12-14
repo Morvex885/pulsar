@@ -248,6 +248,7 @@ impl Server {
             key::SW_NEAREST_ANSWERS => SwitchId::NearestAnswers,
             key::SW_VOICE_INDICATION => SwitchId::VoiceIndication,
             key::SW_WAKE_SOUND => SwitchId::WakeSound,
+            key::SW_THINKING_SOUND => SwitchId::ThinkingSound,
             key::SW_CLOCK_COLON_BLINK => SwitchId::ClockColonBlink,
             key::SW_BLUETOOTH => SwitchId::Bluetooth,
             _ => return,

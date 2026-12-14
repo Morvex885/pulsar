@@ -279,6 +279,7 @@ pub enum SwitchId {
     ClockColonBlink = 10,
     /// Разрешает входящий A2DP; не отражает видимость окна сопряжения (`ApiConfig::bluetooth`).
     Bluetooth = 11,
+    ThinkingSound = 12,
 }
 
 #[repr(u32)]

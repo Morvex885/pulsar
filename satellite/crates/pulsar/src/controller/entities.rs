@@ -77,6 +77,7 @@ impl Controller {
         api.publish_switch(SwitchId::NearestAnswers, self.st.nearest_answers);
         api.publish_switch(SwitchId::VoiceIndication, self.st.voice_indication);
         api.publish_switch(SwitchId::WakeSound, self.st.wake_sound);
+        api.publish_switch(SwitchId::ThinkingSound, self.st.thinking_sound);
         self.publish_update();
         let api = &self.api;
         api.publish_binary_sensor(BinarySensorId::HwMicMute, self.hw_mic_muted);
@@ -187,6 +188,12 @@ impl Controller {
                 self.clock.set_colon_blink(state);
             }
             SwitchId::WakeSound => self.st.wake_sound = state,
+            SwitchId::ThinkingSound => {
+                self.st.thinking_sound = state;
+                if !state {
+                    self.stop_thinking_sound();
+                }
+            }
             SwitchId::ClockSpokenNumbers => {
                 self.st.clock_spoken_numbers = state;
                 if !state {

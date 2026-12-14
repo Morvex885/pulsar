@@ -57,6 +57,7 @@ pub(super) mod key {
     pub const SW_WAKE_SOUND: u32 = 39;
     pub const SW_CLOCK_COLON_BLINK: u32 = 40;
     pub const SW_BLUETOOTH: u32 = 41;
+    pub const SW_THINKING_SOUND: u32 = 45;
     pub const TEXT_BLUETOOTH: u32 = 42;
     pub const ACTION_BT: u32 = 43;
 }
@@ -138,6 +139,7 @@ pub(super) struct Cache {
     sw_nearest_answers: BoolState,
     sw_voice_indication: BoolState,
     sw_wake_sound: BoolState,
+    sw_thinking_sound: BoolState,
     sw_bluetooth: BoolState,
     bs_hw_mute: BoolState,
     update: UpdateState,
@@ -179,6 +181,7 @@ impl Cache {
             sw_nearest_answers: BoolState::default(),
             sw_voice_indication: BoolState::default(),
             sw_wake_sound: BoolState::default(),
+            sw_thinking_sound: BoolState::default(),
             sw_bluetooth: BoolState::default(),
             bs_hw_mute: BoolState::default(),
             update: UpdateState::default(),
@@ -285,7 +288,8 @@ impl Server {
             | SwitchId::AutoUpdate
             | SwitchId::NearestAnswers
             | SwitchId::VoiceIndication
-            | SwitchId::WakeSound => true,
+            | SwitchId::WakeSound
+            | SwitchId::ThinkingSound => true,
             SwitchId::Bluetooth => self.cfg.bluetooth,
         }
     }
@@ -390,6 +394,13 @@ impl Server {
             key::SW_WAKE_SOUND,
             "Wake sound",
             "mdi:volume-high",
+            cfg,
+        ));
+        out.push(switch(
+            "thinking_sound",
+            key::SW_THINKING_SOUND,
+            "Thinking sound",
+            "mdi:timer-sand",
             cfg,
         ));
         if self.cfg.bluetooth {
@@ -846,6 +857,7 @@ impl Server {
             c.bs_hw_mute,
         );
         let colon_blink = c.sw_clock_colon_blink;
+        let thinking_sound = c.sw_thinking_sound;
         let (lux, bri, scroll, speed) = (c.lux, c.clock_bri, c.clock_scroll, c.led_speed);
         self.send_media(to);
         self.send_bool(msg::SWITCH_STATE, key::SW_MICROPHONES, mic, to);
@@ -870,6 +882,12 @@ impl Server {
         self.send_bool(msg::SWITCH_STATE, key::SW_NEAREST_ANSWERS, nearest, to);
         self.send_bool(msg::SWITCH_STATE, key::SW_VOICE_INDICATION, voice, to);
         self.send_bool(msg::SWITCH_STATE, key::SW_WAKE_SOUND, wake_sound, to);
+        self.send_bool(
+            msg::SWITCH_STATE,
+            key::SW_THINKING_SOUND,
+            thinking_sound,
+            to,
+        );
         if self.cfg.bluetooth {
             self.send_bool(msg::SWITCH_STATE, key::SW_BLUETOOTH, bt, to);
         }
@@ -1053,6 +1071,7 @@ impl Server {
                         (&mut c.sw_voice_indication, key::SW_VOICE_INDICATION)
                     }
                     SwitchId::WakeSound => (&mut c.sw_wake_sound, key::SW_WAKE_SOUND),
+                    SwitchId::ThinkingSound => (&mut c.sw_thinking_sound, key::SW_THINKING_SOUND),
                     SwitchId::Bluetooth => (&mut c.sw_bluetooth, key::SW_BLUETOOTH),
                 };
                 *s = BoolState { has: true, v };

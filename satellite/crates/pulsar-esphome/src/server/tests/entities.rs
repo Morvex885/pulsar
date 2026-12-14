@@ -1137,12 +1137,18 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
             event(&mut rx).await;
             p.send(msg::LIST_ENTITIES_REQ, &Writer::new()).await;
             let mut keys = Vec::new();
+            let mut thinking_sounds = 0;
             loop {
                 let (t, m) = p.recv().await.unwrap();
                 if t == msg::LIST_DONE {
                     break;
                 }
-                keys.push(field(&m, 2).unwrap().u32());
+                let entity_key = field(&m, 2).unwrap().u32();
+                if entity_key == key::SW_THINKING_SOUND {
+                    thinking_sounds += 1;
+                } else {
+                    keys.push(entity_key);
+                }
             }
             // 18 сущностей и сервис led_show; нет часов, Lux, аппаратного MUTE, цвета корпуса и
             // Button.
@@ -1173,6 +1179,7 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
             for k in absent {
                 assert!(!keys.contains(&k), "unexpected entity key {k}");
             }
+            assert_eq!(thinking_sounds, 1);
             // The initial states carry the listed entities only.
             publish_selftest_states(&h);
             p.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
@@ -1687,7 +1694,7 @@ async fn mic_gain_is_universal_config_clamped_and_replayed() {
 }
 
 #[tokio::test]
-async fn wake_sound_and_colon_blink_switches_are_config_and_replay_both_states() {
+async fn sound_and_colon_blink_switches_are_config_and_replay_both_states() {
     for (sw, k, oid, name) in [
         (
             SwitchId::WakeSound,
@@ -1700,6 +1707,12 @@ async fn wake_sound_and_colon_blink_switches_are_config_and_replay_both_states()
             key::SW_CLOCK_COLON_BLINK,
             "clock_colon_blink",
             "Clock colon blink",
+        ),
+        (
+            SwitchId::ThinkingSound,
+            key::SW_THINKING_SOUND,
+            "thinking_sound",
+            "Thinking sound",
         ),
     ] {
         local()

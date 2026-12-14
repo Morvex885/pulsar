@@ -7,6 +7,7 @@ mod entities;
 mod logic;
 mod media;
 mod speech_numbers;
+mod thinking;
 mod voice;
 
 use std::collections::{BTreeMap, HashMap};
@@ -94,6 +95,7 @@ enum Tk {
     Watchdog,
     /// В follow-up-реплике речь не началась за окно.
     FollowupWait,
+    ThinkingCue,
     /// The shown running HA timer runs out.
     TimerTick,
     /// Next round of the timer ring.
@@ -209,6 +211,7 @@ pub struct Controller {
     tts_url: String,
     tts_played: bool,
     speech_display: speech_numbers::SpeechDisplay,
+    thinking: thinking::ThinkingSound,
     /// A run's TTS_START left HA's assist satellite "responding" until AnnounceFinished, also
     /// when nothing plays here, and that report is still to be sent (`send_tts_report`).
     tts_report_owed: bool,
@@ -634,6 +637,7 @@ impl Controller {
             tts_url: String::new(),
             tts_played: false,
             speech_display: speech_numbers::SpeechDisplay::default(),
+            thinking: thinking::ThinkingSound::default(),
             tts_report_owed: false,
             followup: logic::Followup::default(),
             announcing: false,
@@ -797,6 +801,7 @@ impl Controller {
                 self.play_no_reply_cue();
                 self.end_silent_followup();
             }
+            Tk::ThinkingCue => self.play_thinking_cue(),
             Tk::TimerTick => self.show_timers(),
             Tk::RingTick => self.ring_timer(),
             Tk::UpdateCheck => self.check_update(),

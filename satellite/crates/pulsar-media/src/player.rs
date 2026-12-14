@@ -368,12 +368,15 @@ impl Shared {
 
     /// Delivers the result of list `id` unless a later play() / stop() superseded it meanwhile
     /// (that call already delivered false).
-    fn complete(&self, ch: Channel, id: PlayId, ok: bool) {
+    fn complete(&self, ch: Channel, id: PlayId, ok: bool) -> bool {
         let mut p = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        if p[ch.index()].as_ref().is_some_and(|play| play.id == id) {
-            p[ch.index()] = None;
-            self.send(PlayerEvent::Done { id, ok });
+        let slot = &mut p[ch.index()];
+        if slot.as_ref().is_none_or(|play| play.id != id) {
+            return false;
         }
+        *slot = None;
+        self.send(PlayerEvent::Done { id, ok });
+        true
     }
 }
 
@@ -1135,6 +1138,33 @@ impl PlayerHandle {
         id
     }
 
+    /// Фоновый сигнал не должен заменять звуки с более высоким приоритетом, включая те,
+    /// которые ещё стоят в очереди GLib и не успели сменить публичное состояние канала.
+    pub fn play_idle_announce(&self, url: String) -> Option<PlayId> {
+        let pending = self
+            .inner
+            .shared
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if pending[Channel::Announce.index()].is_some() {
+            return None;
+        }
+        drop(pending);
+        Some(self.play(Channel::Announce, vec![url]))
+    }
+
+    /// Отмена сигнала не должна обрывать объявление или ответ, занявший канал после него.
+    pub fn stop_announce(&self, id: PlayId) {
+        if self.inner.shared.complete(Channel::Announce, id, false) {
+            self.invoke(move |m| {
+                if m.chans[Channel::Announce.index()].item == id {
+                    m.stop(Channel::Announce);
+                }
+            });
+        }
+    }
+
     /// MUSIC only; ANNOUNCE ignores pause and resume.
     pub fn pause(&self, ch: Channel) {
         self.invoke(move |m| m.pause(ch));
@@ -1674,6 +1704,36 @@ mod tests {
                 Done { id, ok: false }
             ]
         );
+    }
+
+    #[test]
+    fn idle_announce_cannot_replace_or_stop_new_playback() {
+        let r = Rig::new();
+        let cue = r.h.play_idle_announce("/thinking.wav".into()).unwrap();
+        assert!(r.h.play_idle_announce("/extra.wav".into()).is_none());
+        r.h.play(Announce, urls(&["/answer.wav"]));
+        r.h.stop_announce(cue);
+        assert!(r.h.play_idle_announce("/extra.wav".into()).is_none());
+        r.pump();
+        let calls = r.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|call| call == "ch1 uri file:///answer.wav")
+        );
+        assert!(!calls.iter().any(|call| call.contains("extra.wav")));
+        assert_eq!(calls.last().map(String::as_str), Some("ch1 Playing"));
+    }
+
+    #[test]
+    fn current_idle_announce_can_be_stopped() {
+        let r = Rig::new();
+        let cue = r.h.play_idle_announce("/thinking.wav".into()).unwrap();
+        r.pump();
+        r.calls();
+        r.h.stop_announce(cue);
+        r.pump();
+        assert_eq!(r.calls(), ["ch1 Null", "out flush"]);
     }
 
     #[test]
