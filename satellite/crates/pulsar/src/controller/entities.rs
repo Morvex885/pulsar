@@ -643,7 +643,8 @@ impl Controller {
             latest_version: if offer { version } else { VERSION }.into(),
             title: "pulsar".into(),
             release_summary: release
-                .filter(|_| offer)
+                // Не дублируем до 16 КиБ заметок на каждый процент в очереди голосового API.
+                .filter(|_| offer && !self.update_installing)
                 .map(|r| r.release_summary.clone())
                 .unwrap_or_default(),
             release_url: release.map_or_else(String::new, |r| r.url.clone()),
@@ -655,7 +656,10 @@ impl Controller {
         if self.pending_check.is_none()
             && let Some(id) = self.updater.check()
         {
-            self.pending_check = Some(id);
+            self.pending_check = Some(logic::PendingCheck {
+                id,
+                requested: None,
+            });
         }
     }
 
@@ -754,15 +758,9 @@ impl Controller {
     fn on_update(&mut self, cmd: UpdateCommand) {
         match cmd {
             UpdateCommand::Check => self.check_update(),
-            UpdateCommand::Install => {
-                let v = self.release_version();
-                if v.is_empty() || v == VERSION {
-                    warn!("update: no other release to install");
-                    return;
-                }
-                if self.pending_check.is_some() {
-                    self.pending_manual_update = true;
-                } else {
+            UpdateCommand::Install(requested) => {
+                let release = self.release.as_ref().map_or("", |r| r.version.as_str());
+                if logic::manual_update(&mut self.pending_check, requested, release, VERSION) {
                     self.install_update("requested from Home Assistant");
                 }
             }
@@ -770,16 +768,12 @@ impl Controller {
         }
     }
 
-    /// Every Checked / Installed is handled (the C++ callbacks carried no sequence number);
-    /// the ids only tell when the request in flight has been answered.
     pub(super) fn on_updater(&mut self, ev: UpdateEvent) {
         match ev {
             UpdateEvent::Checked { id, result } => {
-                let mut manual = false;
-                if self.pending_check == Some(id) {
-                    self.pending_check = None;
-                    manual = std::mem::take(&mut self.pending_manual_update);
-                }
+                let Some(check) = self.pending_check.take_if(|check| check.id == id) else {
+                    return;
+                };
                 let checked = match result {
                     Err(e) => {
                         info!("update check: {e}");
@@ -788,16 +782,14 @@ impl Controller {
                     Ok(r) => {
                         if r.version != self.release_version() {
                             info!("latest release {} (running {VERSION})", r.version);
-                            // «Установить» относилось к старому предложению, не к новому тегу.
-                            manual = false;
                         }
                         self.release = Some(r);
                         self.publish_update();
                         true
                     }
                 };
-                if manual {
-                    self.install_update("requested from Home Assistant");
+                if let Some(requested) = check.requested {
+                    self.on_update(UpdateCommand::Install(requested));
                 }
                 if checked && !self.update_installing {
                     self.maybe_auto_update();
@@ -835,8 +827,7 @@ impl Controller {
         }
     }
 
-    /// An install that ended without a new binary, or never started: HA sees the update entity
-    /// idle again, the clock shows the time.
+    /// Без замены бинаря возвращаем обычную индикацию, в том числе активный таймер.
     fn install_failed(&mut self) {
         self.update_installing = false;
         self.clock.set_updating(false);

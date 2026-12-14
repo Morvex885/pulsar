@@ -430,6 +430,29 @@ pub fn sw_mute_after_hw_event(sw_muted: bool, event: InputEvent) -> bool {
     sw_muted && !matches!(event, InputEvent::Mute(false))
 }
 
+pub(super) struct PendingCheck {
+    pub id: u64,
+    pub requested: Option<String>,
+}
+
+// ESPHome не передаёт версию в команде. Сверяем предложение соединения с последним
+// результатом проверки, в том числе когда команда уже стояла в очереди контроллера.
+pub(super) fn manual_update(
+    pending: &mut Option<PendingCheck>,
+    requested: String,
+    release: &str,
+    current: &str,
+) -> bool {
+    if requested != release || !pulsar_update::release_newer(release, current).0 {
+        return false;
+    }
+    if let Some(check) = pending {
+        check.requested = Some(requested);
+        return false;
+    }
+    true
+}
+
 /// Restarting cuts off whatever plays: automatic installs wait for silence.
 pub fn idle_for_update(
     phase: Phase,
