@@ -276,7 +276,7 @@ pub(crate) trait Backend: Send {
     fn element(&self, ch: Channel) -> *const c_void;
     /// ANNOUNCE: item `item` of the PCM output starts (the pipeline is in NULL); false when its
     /// output could not be set up.
-    fn out_begin(&mut self, item: u64) -> bool;
+    fn out_begin(&mut self, item: u64, item_gain: f32) -> bool;
     /// ANNOUNCE reached EOS and its pipeline is in NULL: the output plays the rest, then reports
     /// PlayedOut.
     fn out_end(&mut self);
@@ -392,6 +392,7 @@ struct Chan {
     music_start_reported: bool,
     /// ANNOUNCE: the output item of the current url (0 = none).
     out_gen: u64,
+    item_gain: f32,
     all_ok: bool,
     /// Network retries of the current url.
     retries: u32,
@@ -418,6 +419,7 @@ impl Chan {
             reached_playing: false,
             music_start_reported: false,
             out_gen: 0,
+            item_gain: 1.0,
             all_ok: true,
             retries: 0,
             started_ms: 0,
@@ -509,6 +511,7 @@ impl Machine {
     fn start_current(&mut self, ch: Channel) {
         let c = &self.chans[ch.index()];
         let uri = to_uri(&c.urls[c.index]).into_owned();
+        let item_gain = c.item_gain;
         info!(
             "player: ch{} play [{}/{}] {uri}",
             ch.index(),
@@ -525,7 +528,7 @@ impl Machine {
             self.out_gen += 1;
             let item = self.out_gen;
             self.chans[ch.index()].out_gen = item;
-            if !self.backend.out_begin(item) {
+            if !self.backend.out_begin(item, item_gain) {
                 error!("player: ch{} no output for {uri}", ch.index());
                 self.advance(ch, false);
                 return;
@@ -762,7 +765,7 @@ impl Machine {
         }
     }
 
-    fn play(&mut self, ch: Channel, id: PlayId, urls: Vec<String>) {
+    fn play(&mut self, ch: Channel, id: PlayId, urls: Vec<String>, item_gain: f32) {
         if urls.is_empty() {
             self.halt(ch, true);
             self.shared.complete(ch, id, false);
@@ -773,6 +776,7 @@ impl Machine {
         c.urls = urls;
         c.index = 0;
         c.item = id;
+        c.item_gain = item_gain;
         c.active = true;
         c.want_play = true;
         c.music_start_reported = false;
@@ -949,8 +953,8 @@ impl Backend for GstBackend {
         self.pipes[ch.index()].addr()
     }
 
-    fn out_begin(&mut self, item: u64) -> bool {
-        let Some(fd) = self.out.begin(item) else {
+    fn out_begin(&mut self, item: u64, item_gain: f32) -> bool {
+        let Some(fd) = self.out.begin(item, item_gain) else {
             return false;
         };
         self.pipes[Channel::Announce.index()].set_out_fd(fd);
@@ -1125,13 +1129,23 @@ impl PlayerHandle {
     /// (3 times, 1/2/4 s apart, resuming at the position reached) before moving on; local files
     /// and ANNOUNCE fail at once.
     pub fn play(&self, ch: Channel, urls: Vec<String>) -> PlayId {
+        self.play_with_gain(ch, urls, 1.0)
+    }
+
+    /// Усиление зависит от ответа, чтобы сменивший его сигнал играл с обычной громкостью.
+    pub fn play_speech(&self, url: String, gain_db: u32) -> PlayId {
+        let gain = 10.0_f32.powf(gain_db as f32 / 20.0);
+        self.play_with_gain(Channel::Announce, vec![url], gain)
+    }
+
+    fn play_with_gain(&self, ch: Channel, urls: Vec<String>, item_gain: f32) -> PlayId {
         let id = PlayId(self.inner.next_id.get());
         self.inner.next_id.set(id.0 + 1);
         self.inner.shared.supersede(ch, Some(id));
         if self.inner.exec.is_none() {
             self.inner.shared.complete(ch, id, false);
         }
-        self.invoke(move |m| m.play(ch, id, urls));
+        self.invoke(move |m| m.play(ch, id, urls, item_gain));
         id
     }
 
@@ -1387,8 +1401,8 @@ mod tests {
         fn element(&self, _: Channel) -> *const c_void {
             std::ptr::null()
         }
-        fn out_begin(&mut self, item: u64) -> bool {
-            self.log(format!("out begin {item}"));
+        fn out_begin(&mut self, item: u64, item_gain: f32) -> bool {
+            self.log(format!("out begin {item} gain {item_gain}"));
             true
         }
         fn out_end(&mut self) {
@@ -1627,7 +1641,7 @@ mod tests {
                 "ch1 Null",
                 "out flush",
                 "ch1 uri file:///a.wav",
-                "out begin 1",
+                "out begin 1 gain 1",
                 "ch1 Playing"
             ]
         );
@@ -1651,7 +1665,7 @@ mod tests {
                 "ch1 Null",
                 "out flush",
                 "ch1 uri http://192.168.1.50/b.flac",
-                "out begin 2",
+                "out begin 2 gain 1",
                 "ch1 Playing"
             ]
         );
@@ -1711,6 +1725,19 @@ mod tests {
         // After the list ended, a late event of its item changes nothing.
         r.out(OutEvent::PlayedOut(2));
         assert!(r.events().is_empty());
+    }
+
+    #[test]
+    fn speech_gain_does_not_transfer_to_replacement_cue() {
+        let r = Rig::new();
+        r.h.play_speech("/answer.wav".into(), 6);
+        r.pump();
+        let gain = 10.0_f32.powf(0.3);
+        assert!(r.calls().contains(&format!("out begin 1 gain {gain}")));
+
+        r.h.play(Announce, urls(&["/wake.wav"]));
+        r.pump();
+        assert!(r.calls().iter().any(|call| call == "out begin 2 gain 1"));
     }
 
     #[test]

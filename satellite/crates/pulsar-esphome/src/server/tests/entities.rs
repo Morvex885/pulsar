@@ -1144,12 +1144,13 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
                 }
                 keys.push(field(&m, 2).unwrap().u32());
             }
-            // 18 сущностей и сервис led_show; нет часов, Lux, аппаратного MUTE, цвета корпуса и
+            // 19 сущностей и сервис led_show; нет часов, Lux, аппаратного MUTE, цвета корпуса и
             // Button.
-            assert_eq!(keys.len(), 19, "keys: {keys:?}");
+            assert_eq!(keys.len(), 20, "keys: {keys:?}");
             assert!(keys.contains(&key::NUMBER_FOLLOWUP_DURATION));
             assert!(keys.contains(&key::NUMBER_COMMAND_OFFSET));
             assert!(keys.contains(&key::NUMBER_MIC_GAIN));
+            assert!(keys.contains(&key::NUMBER_ASSIST_GAIN));
             assert!(keys.contains(&key::ACTION_LED_SHOW));
             assert!(keys.contains(&key::SW_WAKE_SOUND));
             let absent = [

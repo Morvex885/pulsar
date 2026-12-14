@@ -74,8 +74,8 @@ struct FeedState {
 }
 
 /// PCM of one item between its reader and the writer.
-#[derive(Default)]
 struct Feed {
+    item_gain: f32,
     state: Mutex<FeedState>,
     space: Condvar,
 }
@@ -155,7 +155,7 @@ impl Output {
     }
 
     /// Item `item` starts (any previous one is dropped); returns the fd for the fdsink.
-    pub(crate) fn begin(&mut self, item: u64) -> Option<RawFd> {
+    pub(crate) fn begin(&mut self, item: u64, item_gain: f32) -> Option<RawFd> {
         self.flush();
         let (src, sink_end) = UnixStream::pair()
             .inspect_err(|e| error!("player: announce socketpair: {e}"))
@@ -166,7 +166,11 @@ impl Output {
             .set_nonblocking(true)
             .inspect_err(|e| error!("player: announce socket: {e}"))
             .ok()?;
-        let feed = Arc::new(Feed::default());
+        let feed = Arc::new(Feed {
+            item_gain,
+            state: Mutex::default(),
+            space: Condvar::new(),
+        });
         let reader_feed = Arc::clone(&feed);
         std::thread::Builder::new()
             .name("announce-rd".into())
@@ -377,7 +381,7 @@ impl Writer {
             }
         }
         if self.phase == Phase::Playing {
-            let wrote = match self.write(&mut st) {
+            let wrote = match self.write(&mut st, feed.item_gain) {
                 Ok(w) => w,
                 Err(()) => {
                     drop(st);
@@ -433,8 +437,8 @@ impl Writer {
         }
     }
 
-    /// Writes what the device takes. Err when the PCM failed for good.
-    fn write(&mut self, st: &mut FeedState) -> Result<bool, ()> {
+    /// Пишет доступные устройству кадры. Ошибка означает, что восстановить PCM не удалось.
+    fn write(&mut self, st: &mut FeedState, item_gain: f32) -> Result<bool, ()> {
         let mut wrote = false;
         loop {
             let frames = st.data.len() / FRAME_BYTES;
@@ -455,7 +459,7 @@ impl Writer {
                 return Ok(wrote);
             }
             let n = frames.min(avail);
-            let gain = f32::from_bits(self.gain.load(Ordering::Relaxed));
+            let gain = f32::from_bits(self.gain.load(Ordering::Relaxed)) * item_gain;
             let (head, tail) = st.data.as_slices();
             let head_frames = head.len() / FRAME_BYTES;
             let res = if gain == 1.0 && head_frames > 0 {
@@ -466,7 +470,10 @@ impl Writer {
                 self.scratch.clear();
                 let mut bytes = head.iter().chain(tail).copied().take(n * FRAME_BYTES);
                 while let (Some(lo), Some(hi)) = (bytes.next(), bytes.next()) {
-                    #[allow(clippy::cast_possible_truncation, reason = "saturating, gain 0..1")]
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        reason = "пики усиленного ответа насыщаются на границах i16"
+                    )]
                     let v = (f32::from(i16::from_le_bytes([lo, hi])) * gain) as i16;
                     self.scratch.extend_from_slice(&v.to_le_bytes());
                 }

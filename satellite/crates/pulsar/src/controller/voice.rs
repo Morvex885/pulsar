@@ -456,7 +456,8 @@ impl Controller {
         self.update_ui();
         let url = self.tts_url.clone();
         let dialog = self.dialog;
-        self.play_announce(vec![url], Pending::Tts { dialog });
+        let id = self.player.play_speech(url, self.st.assist_gain_db);
+        self.pending.insert(id, Pending::Tts { dialog });
     }
 
     pub(super) fn clear_speech_display(&mut self) {
