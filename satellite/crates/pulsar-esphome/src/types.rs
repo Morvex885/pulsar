@@ -390,13 +390,14 @@ pub enum EventId {
     Button = 1,
 }
 
-/// "Firmware" update entity command (api.proto UpdateCommand).
-#[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Команда сущности «Прошивка» (api.proto UpdateCommand).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum UpdateCommand {
-    None = 0,
-    Install = 1,
-    Check = 2,
+    None,
+    /// Точное значение `latest_version` из последнего предложения, отправленного этому
+    /// соединению. Без предложения команда установки не передаётся.
+    Install(String),
+    Check,
 }
 
 /// UpdateStateResponse of the "Firmware" entity.

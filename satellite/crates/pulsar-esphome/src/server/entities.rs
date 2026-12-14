@@ -2,6 +2,7 @@
 //! subscribers on every publish) and the 60 s diagnostics.
 
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 
 use pulsar_core::model::LedLayout;
 use tokio::time::Instant;
@@ -234,13 +235,17 @@ impl Server {
         self.clients.iter().any(Client::subscribes_states)
     }
 
-    /// State updates go to every client that subscribed to states.
-    pub(super) fn broadcast(&mut self, msg_type: u32, w: &Writer) {
+    fn for_each_state_subscriber(&mut self, mut f: impl FnMut(&mut Self, u64)) {
         self.for_each_client(|s, id| {
             if s.client(id).is_some_and(|c| c.subscribes_states()) {
-                s.send_msg(id, msg_type, w);
+                f(s, id);
             }
         });
+    }
+
+    /// State updates go to every client that subscribed to states.
+    pub(super) fn broadcast(&mut self, msg_type: u32, w: &Writer) {
+        self.for_each_state_subscriber(|s, id| s.send_msg(id, msg_type, w));
     }
 
     fn emit_state(&mut self, to: To, msg_type: u32, w: &Writer) {
@@ -811,7 +816,16 @@ impl Server {
         w.str(8, &u.title, false);
         w.str(9, &u.release_summary, false);
         w.str(10, &u.release_url, false);
-        self.emit_state(to, msg::UPDATE_STATE, &w);
+
+        let offer = (has && !u.latest_version.is_empty() && u.latest_version != u.current_version)
+            .then(|| Arc::from(u.latest_version.as_str()));
+        let send = |s: &mut Self, id| {
+            s.send_msg_with(id, msg::UPDATE_STATE, &w, |c| c.queue_update_offer(&offer));
+        };
+        match to {
+            Some(id) => send(self, id),
+            None => self.for_each_state_subscriber(send),
+        }
     }
 
     fn send_ip(&mut self, to: To) {

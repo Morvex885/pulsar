@@ -112,15 +112,16 @@ impl Server {
                         _ => {}
                     }
                 }
-                let cmd = match cmd {
-                    0 => Some(UpdateCommand::None),
-                    1 => Some(UpdateCommand::Install),
-                    2 => Some(UpdateCommand::Check),
+                let cmd = match (key, cmd) {
+                    (key::UPDATE, 0) => Some(UpdateCommand::None),
+                    (key::UPDATE, 1) => self
+                        .client(id)
+                        .and_then(|c| c.update_offer.as_deref())
+                        .map(|v| UpdateCommand::Install(v.to_owned())),
+                    (key::UPDATE, 2) => Some(UpdateCommand::Check),
                     _ => None,
                 };
-                if key == key::UPDATE
-                    && let Some(cmd) = cmd
-                {
+                if let Some(cmd) = cmd {
                     self.emit(ApiEvent::Update(cmd));
                 }
             }

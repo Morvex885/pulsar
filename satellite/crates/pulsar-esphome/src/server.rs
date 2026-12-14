@@ -4,6 +4,7 @@
 //! `server/commands.rs`.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::future::poll_fn;
 use std::io::{self, Read, Write};
@@ -501,6 +502,9 @@ struct Client {
     wake_config_reads: u8,
     /// Subscribed to entity states.
     states: bool,
+    update_offer: Option<Arc<str>>,
+    /// Изменения предложения в очереди; смещение конца фрейма в `wbuf`.
+    pending_update_offers: VecDeque<(usize, Option<Arc<str>>)>,
     /// Input left in `rbuf` by a batch that yielded (BATCH_YIELD).
     pending_input: bool,
     /// Ввод закончен; осталось разобрать уже прочитанные фреймы.
@@ -545,6 +549,27 @@ impl Client {
         self.wbuf.len() - self.woff
     }
 
+    fn queue_update_offer(&mut self, offer: &Option<Arc<str>>) {
+        let last = self
+            .pending_update_offers
+            .back()
+            .map_or(&self.update_offer, |(_, offer)| offer);
+        if last != offer {
+            self.pending_update_offers
+                .push_back((self.wbuf.len(), offer.clone()));
+        }
+    }
+
+    fn commit_written_update_offers(&mut self) {
+        while self
+            .pending_update_offers
+            .front()
+            .is_some_and(|(end, _)| *end <= self.woff)
+        {
+            self.update_offer = self.pending_update_offers.pop_front().unwrap().1;
+        }
+    }
+
     /// The write buffer for appending, emptied first when everything in it went out.
     fn out(&mut self) -> &mut Vec<u8> {
         if self.woff != 0 && self.woff == self.wbuf.len() {
@@ -555,25 +580,26 @@ impl Client {
     }
 }
 
-/// One message in the client's framing. Before the Noise handshake finishes nothing can be
-/// sent (dropped).
-fn append_frame(c: &mut Client, msg_type: u32, msg: &[u8], scratch: &mut Vec<u8>) {
+/// Кодирует сообщение; возвращает `false`, если фрейм не добавлен в очередь.
+fn append_frame(c: &mut Client, msg_type: u32, msg: &[u8], scratch: &mut Vec<u8>) -> bool {
     c.out();
     if c.proto != Proto::Noise {
         frame::append_plain(&mut c.wbuf, msg_type, msg);
-        return;
+        return true;
     }
     match c
         .noise
         .append_encrypted(&mut c.wbuf, msg_type, msg, scratch)
     {
-        Ok(()) | Err(EncryptError::NotReady) => {}
+        Ok(()) => return true,
+        Err(EncryptError::NotReady) => {}
         Err(EncryptError::TooLarge) => error!(
             "api: message {msg_type} too large for a Noise frame ({} bytes)",
             msg.len()
         ),
         Err(EncryptError::Failed) => error!("api: noise encrypt failed"),
     }
+    false
 }
 
 /// Finds a client whose socket is ready, starting after the one served last so that every
@@ -812,6 +838,8 @@ impl Server {
             hello: false,
             wake_config_reads: 0,
             states: false,
+            update_offer: None,
+            pending_update_offers: VecDeque::new(),
             pending_input: false,
             read_end: None,
             voice: false,
@@ -1168,22 +1196,30 @@ impl Server {
     // ------------------------------------------------------------ output
 
     fn send_msg(&mut self, id: u64, msg_type: u32, w: &Writer) {
-        let Some(i) = self.clients.iter().position(|c| c.id == id) else {
+        self.send_msg_with(id, msg_type, w, |_| {});
+    }
+
+    fn send_msg_with(
+        &mut self,
+        id: u64,
+        msg_type: u32,
+        w: &Writer,
+        on_frame: impl FnOnce(&mut Client),
+    ) {
+        let Some(c) = self.clients.iter_mut().find(|c| c.id == id) else {
             return;
         };
-        append_frame(
-            &mut self.clients[i],
-            msg_type,
-            w.data(),
-            &mut self.tx_scratch,
-        );
+        if !append_frame(c, msg_type, w.data(), &mut self.tx_scratch) {
+            return;
+        }
+        on_frame(c);
         if self.batch == Some(id) {
             self.batch_out += w.data().len();
         }
         // Replies to input go out together when process() flushes after the batch, unless they
         // pile up: requests that each produce a lot (repeated hellos, entity lists) must still
         // meet the backlog limit of flush within one batch.
-        if self.batch != Some(id) || self.clients[i].backlog() >= BATCH_FLUSH {
+        if self.batch != Some(id) || c.backlog() >= BATCH_FLUSH {
             self.flush(id);
         }
     }
@@ -1205,8 +1241,12 @@ impl Server {
                         self.close_client(id, "client not reading");
                         return;
                     }
+                    c.commit_written_update_offers();
                     if c.woff > WBUF_COMPACT && c.woff * 2 > c.wbuf.len() {
                         c.wbuf.drain(..c.woff);
+                        for (end, _) in &mut c.pending_update_offers {
+                            *end -= c.woff;
+                        }
                         c.woff = 0;
                     }
                     c.want_out = true;
@@ -1219,6 +1259,7 @@ impl Server {
                 }
             }
         }
+        c.commit_written_update_offers();
         c.wbuf.clear();
         if c.wbuf.capacity() > BUF_SHRINK_ABOVE {
             c.wbuf.shrink_to(BUF_KEEP);
