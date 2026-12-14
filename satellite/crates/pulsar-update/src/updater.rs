@@ -21,6 +21,10 @@ use crate::sys;
 
 const MAX_BINARY: usize = 64 << 20;
 const MAX_SMALL: usize = 1 << 20;
+// Оставляем место для остальных полей кадра ESPHome Noise.
+const MAX_NOTES: usize = 16 * 1024;
+const NOTES_ASSET: &str = "release-notes.md";
+const NOTES_TIMEOUT: Duration = Duration::from_secs(5);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 const REDIRECTS: u32 = 5;
 const GITHUB: &str = "https://github.com/";
@@ -281,28 +285,54 @@ async fn latest_release(cfg: &Config, cancel: &Cancel) -> Result<Release, String
     if !safe_tag(version) {
         return Err(format!("unexpected release tag in {}", resp.location));
     }
-    let mut release_summary = Arc::<str>::default();
-    if crate::release_newer(version, &cfg.current_version).0 {
-        // Заметки необязательны; лимит оставляет место для остальных полей кадра ESPHome Noise.
-        let url = format!("{base}download/{version}/release-notes.md");
-        let get = https_get(&tls, &url, &ua, 16 * 1024, None, Some(cancel), REDIRECTS);
-        if let Ok(notes) = tokio::time::timeout(Duration::from_secs(5), get).await
-            && notes.status == 200
-            && let Ok(text) = std::str::from_utf8(&notes.body)
-        {
-            let text = text.trim();
-            if !text.is_empty() {
-                release_summary = text.into();
-            }
-        }
-    }
+    let sums_url = format!("{base}download/{version}/SHA256SUMS");
+    let release_summary = if crate::release_newer(version, &cfg.current_version).0 {
+        // У необязательных заметок и их контрольной суммы один общий срок ожидания.
+        let notes_url = format!("{base}download/{version}/{NOTES_ASSET}");
+        tokio::time::timeout(
+            NOTES_TIMEOUT,
+            release_notes(&tls, &ua, cancel, &notes_url, &sums_url),
+        )
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+    } else {
+        Arc::<str>::default()
+    };
     Ok(Release {
         url: format!("{base}tag/{version}"),
         release_summary,
         bin_url: format!("{base}download/{version}/pulsar-{}.bin", arch()),
-        sums_url: format!("{base}download/{version}/SHA256SUMS"),
+        sums_url,
         version: version.into(),
     })
+}
+
+async fn release_notes(
+    tls: &Tls,
+    ua: &[&str],
+    cancel: &Cancel,
+    notes_url: &str,
+    sums_url: &str,
+) -> Option<Arc<str>> {
+    let notes = https_get(tls, notes_url, ua, MAX_NOTES, None, Some(cancel), REDIRECTS).await;
+    if notes.status != 200 || notes.body.is_empty() {
+        return None;
+    }
+    let sums = https_get(tls, sums_url, ua, MAX_SMALL, None, Some(cancel), REDIRECTS).await;
+    if sums.status != 200
+        || expected_sha(&sums.body, NOTES_ASSET)? != sha256_hex(&notes.body).as_bytes()
+    {
+        return None;
+    }
+
+    let text = std::str::from_utf8(&notes.body).ok()?.trim();
+    // Внешние изображения в HA возможны также в HTML и блоках Mermaid.
+    if text.is_empty() || ["![", "<", "```", "~~~"].iter().any(|s| text.contains(s)) {
+        return None;
+    }
+    Some(text.into())
 }
 
 /// Tag names go into URLs and file contents: plain characters only.

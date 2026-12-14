@@ -27,6 +27,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
 /// The response header must end within this many buffered bytes.
 const MAX_HEAD: usize = 65536;
+// Предел строки размера чанка, включая CRLF.
+const MAX_CHUNK_LINE: usize = 65536;
 const READ_CHUNK: usize = 16384;
 const CLOSED_IN_BODY: &str = "connection closed in the body";
 const TOO_LARGE: &str = "response too large";
@@ -479,9 +481,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     }
 
     /// Reads more into `buf`.
-    async fn fill(&mut self) -> Result<Fill, String> {
+    async fn fill(&mut self, limit: usize) -> Result<Fill, String> {
         let old = self.buf.len();
-        self.buf.resize(old + READ_CHUNK, 0);
+        self.buf.resize(old + limit.min(READ_CHUNK), 0);
         let r = self.io.read(&mut self.buf[old..]).await;
         let n = *r.as_ref().unwrap_or(&0);
         self.buf.truncate(old + n);
@@ -503,15 +505,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 self.buf.drain(..end + 4);
                 return Ok(head);
             }
-            if self.buf.len() > MAX_HEAD || matches!(self.fill().await?, Fill::Closed) {
+            if self.buf.len() > MAX_HEAD || matches!(self.fill(READ_CHUNK).await?, Fill::Closed) {
                 return Err("connection closed in the response header".into());
             }
         }
     }
 
     /// More body bytes; the stream ending counts as an error here.
-    async fn more(&mut self) -> Result<(), String> {
-        match self.fill().await? {
+    async fn more(&mut self, limit: usize) -> Result<(), String> {
+        match self.fill(limit).await? {
             Fill::More => Ok(()),
             Fill::Closed => Err(CLOSED_IN_BODY.into()),
         }
@@ -531,11 +533,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         }
         if chunked {
             loop {
+                let mut start = 0;
                 let eol = loop {
-                    match find(&self.buf, b"\r\n") {
-                        Some(eol) => break eol,
-                        None => self.more().await?,
+                    let end = self.buf.len().min(MAX_CHUNK_LINE);
+                    if let Some(eol) = find(&self.buf[start..end], b"\r\n") {
+                        break start + eol;
                     }
+                    if end == MAX_CHUNK_LINE {
+                        return Err(TOO_LARGE.into());
+                    }
+                    // Последний байт может быть началом CRLF на стыке чтений.
+                    start = end.saturating_sub(1);
+                    self.more(MAX_CHUNK_LINE - end).await?;
                 };
                 // strtoul reads from the line start on, across whitespace (as the C++ client).
                 let n = chunk_size(&self.buf);
@@ -548,7 +557,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 }
                 let n = n as usize;
                 while self.buf.len() < n + 2 {
-                    self.more().await?;
+                    self.more(READ_CHUNK).await?;
                 }
                 out.extend_from_slice(&self.buf[..n]);
                 self.buf.drain(..n + 2);
@@ -576,7 +585,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 out.truncate(length as usize);
                 return Ok(());
             }
-            match self.fill().await? {
+            match self.fill(READ_CHUNK).await? {
                 Fill::More => {}
                 // Without a length the body ends with the connection.
                 Fill::Closed if length < 0 => return Ok(()),

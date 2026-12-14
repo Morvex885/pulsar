@@ -246,11 +246,7 @@ pub struct Controller {
     release: Option<Release>,
     update_installing: bool,
     update_progress: f32,
-    /// A check whose `Checked` has not been handled yet (C++ `Updater::busy()` until its
-    /// callback ran).
-    pending_check: Option<u64>,
-    /// Запрос ручной установки версии, показанной до завершения проверки.
-    pending_manual_update: bool,
+    pending_check: Option<logic::PendingCheck>,
     /// An install whose `Installed` has not been handled yet.
     install_id: Option<u64>,
     /// Version being installed (for the messages of its outcome).
@@ -662,7 +658,6 @@ impl Controller {
             update_installing: false,
             update_progress: 0.0,
             pending_check: None,
-            pending_manual_update: false,
             install_id: None,
             install_version: String::new(),
             zigbee_status: String::new(),

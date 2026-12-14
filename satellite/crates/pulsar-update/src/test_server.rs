@@ -30,6 +30,8 @@ pub enum End {
     Drop,
     /// Keep the connection open without sending more.
     Hang,
+    /// Завершить тело после сдвига виртуальных часов, не задерживая реальный TCP.
+    DelayedByte(std::time::Duration, u8),
 }
 
 #[derive(Clone)]
@@ -154,6 +156,13 @@ impl Server {
                         }
                         End::Drop => {}
                         End::Hang => std::future::pending::<()>().await,
+                        End::DelayedByte(delay, byte) => {
+                            tokio::time::pause();
+                            tokio::time::advance(delay).await;
+                            tokio::time::resume();
+                            let _ = tls.write_all(&[byte]).await;
+                            let _ = tls.shutdown().await;
+                        }
                     }
                 });
             }

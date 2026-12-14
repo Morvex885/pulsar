@@ -360,14 +360,22 @@ async fn commands_are_validated_like_cxx() {
                 ]
             );
 
-            // Update: the entity's key and commands 0..2 only.
-            for (k, cmd) in [(key::UPDATE, 2), (key::UPDATE, 3), (key::MEDIA, 1)] {
+            // Check/None не требуют предложения; неверные ключи и команды игнорируются.
+            for (k, cmd) in [
+                (key::UPDATE, 2),
+                (key::UPDATE, 0),
+                (key::UPDATE, 3),
+                (key::MEDIA, 2),
+            ] {
                 c.send(msg::UPDATE_CMD, kv(k, |w| w.u32(2, cmd, false)))
                     .await;
             }
             assert_eq!(
                 drain(c.p, &mut rx).await,
-                [ApiEvent::Update(UpdateCommand::Check)]
+                [
+                    ApiEvent::Update(UpdateCommand::Check),
+                    ApiEvent::Update(UpdateCommand::None),
+                ]
             );
 
             // Actions: argument counts, sint32 and legacy int arguments, effect and face checks.
@@ -913,6 +921,151 @@ async fn voice_events_come_from_the_owner() {
                         data: Default::default(),
                     },
                 ]
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn update_install_requires_an_offer_on_this_connection() {
+    local()
+        .run_until(async {
+            let (h, mut rx, port) = start(None);
+            let mut p = Peer::connect(port).await;
+            p.hello("HA").await;
+            event(&mut rx).await;
+
+            let install = kv(key::UPDATE, |w| w.u32(2, 1, false));
+            p.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
+            let states = p.sync().await;
+            let (_, state) = states
+                .iter()
+                .find(|(t, _)| *t == msg::UPDATE_STATE)
+                .unwrap();
+            assert!(field(state, 2).unwrap().boolean());
+            p.send(msg::UPDATE_CMD, &install).await;
+            assert!(drain(&mut p, &mut rx).await.is_empty());
+
+            let publish = |latest_version: &str| {
+                h.publish_update(&UpdateState {
+                    current_version: "v1".into(),
+                    latest_version: latest_version.into(),
+                    ..UpdateState::default()
+                });
+            };
+            publish("v2");
+            assert_eq!(
+                field(&p.expect(msg::UPDATE_STATE).await, 7).unwrap().str(),
+                "v2"
+            );
+            p.send(msg::UPDATE_CMD, &install).await;
+            assert_eq!(
+                drain(&mut p, &mut rx).await,
+                [ApiEvent::Update(UpdateCommand::Install("v2".into()))]
+            );
+
+            let mut other = Peer::connect(port).await;
+            other.hello("other").await;
+            event(&mut rx).await;
+            other.send(msg::UPDATE_CMD, &install).await;
+            assert!(drain(&mut other, &mut rx).await.is_empty());
+
+            other.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
+            other.sync().await;
+            other.send(msg::UPDATE_CMD, &install).await;
+            assert_eq!(
+                drain(&mut other, &mut rx).await,
+                [ApiEvent::Update(UpdateCommand::Install("v2".into()))]
+            );
+
+            for no_offer in ["", "v1"] {
+                publish("v3");
+                p.expect(msg::UPDATE_STATE).await;
+                p.send(msg::UPDATE_CMD, &install).await;
+                assert_eq!(
+                    drain(&mut p, &mut rx).await,
+                    [ApiEvent::Update(UpdateCommand::Install("v3".into()))]
+                );
+                publish(no_offer);
+                p.expect(msg::UPDATE_STATE).await;
+                p.send(msg::UPDATE_CMD, &install).await;
+                assert!(drain(&mut p, &mut rx).await.is_empty());
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn install_before_flush_uses_the_previous_offer() {
+    let (id, cfg) = selftest("now");
+    let listener = bind(0).unwrap();
+    let peer = Peer::connect(listener.port()).await;
+    let (mut s, handle) = new_server(id, cfg, listener);
+    let mut rx = handle.events;
+    let (stream, addr) = s.listener.accept().await.unwrap();
+    stream.writable().await.unwrap();
+    s.on_accept(stream, addr);
+    let id = s.next_client;
+    let input = &mut s.client(id).unwrap().rbuf;
+    append_plain(input, msg::HELLO_REQ, &[]);
+    append_plain(input, msg::SUBSCRIBE_STATES_REQ, &[]);
+    s.process(id, None);
+    event(&mut rx).await;
+
+    let publish = |s: &mut Server, version: &str| {
+        s.publish(Publish::Update(Box::new(UpdateState {
+            current_version: "v1".into(),
+            latest_version: version.into(),
+            ..UpdateState::default()
+        })));
+    };
+    publish(&mut s, "v2");
+    // Удерживаем новый кадр до конца пакета, не полагаясь на заполнение TCP-буфера.
+    s.batch = Some(id);
+    publish(&mut s, "v3");
+    let install = kv(key::UPDATE, |w| w.u32(2, 1, false));
+    for expected in ["v2", "v3"] {
+        let input = &mut s.client(id).unwrap().rbuf;
+        append_plain(input, msg::UPDATE_CMD, install.data());
+        s.process(id, None);
+        assert_eq!(
+            event(&mut rx).await,
+            ApiEvent::Update(UpdateCommand::Install(expected.into()))
+        );
+    }
+    drop(peer);
+}
+
+#[tokio::test]
+async fn update_install_uses_last_sent_offer_when_new_frame_is_dropped() {
+    local()
+        .run_until(async {
+            let (h, mut rx, port) = start(None);
+            let mut p = Peer::noise(port, &[0; 32]).await.unwrap();
+            p.hello("HA").await;
+            event(&mut rx).await;
+            p.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
+            p.sync().await;
+
+            h.publish_update(&UpdateState {
+                current_version: "v1".into(),
+                latest_version: "v2".into(),
+                ..UpdateState::default()
+            });
+            p.expect(msg::UPDATE_STATE).await;
+            h.publish_update(&UpdateState {
+                current_version: "v1".into(),
+                latest_version: "v3".into(),
+                release_summary: "x".repeat(1 << 16).into(),
+                ..UpdateState::default()
+            });
+            // Фрейм не помещается в Noise; клиент всё ещё видел только v2.
+            assert!(p.sync().await.is_empty());
+            let install = kv(key::UPDATE, |w| w.u32(2, 1, false));
+            p.send(msg::UPDATE_CMD, &install).await;
+            assert_eq!(
+                drain(&mut p, &mut rx).await,
+                [ApiEvent::Update(UpdateCommand::Install("v2".into()))]
             );
         })
         .await;
