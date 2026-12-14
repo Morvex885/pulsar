@@ -81,19 +81,20 @@ impl Oww {
         // Each graph has its own input shape: mel [1, 1760], embedding [1, 76, 32, 1],
         // classifier [1, 16, 96]. Pinning it per model also lets tract fold the shapes; applying
         // the mel fact to all three fails with `Failed analyse for node ... Reshape`.
-        let plan = |file: &Path, fact: tract_onnx::prelude::InferenceFact| -> Result<Plan, String> {
-            let bytes = fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
-            let mut rdr = std::io::Cursor::new(bytes);
-            tract_onnx::onnx()
-                .model_for_read(&mut rdr)
-                .map_err(|e| format!("{}: {e}", file.display()))?
-                .with_input_fact(0, fact)
-                .map_err(|e| format!("{}: input fact: {e}", file.display()))?
-                .into_optimized()
-                .map_err(|e| format!("{}: {e}", file.display()))?
-                .into_runnable()
-                .map_err(|e| format!("{}: {e}", file.display()))
-        };
+        let plan =
+            |file: &Path, fact: tract_onnx::prelude::InferenceFact| -> Result<Plan, String> {
+                let bytes = fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+                let mut rdr = std::io::Cursor::new(bytes);
+                tract_onnx::onnx()
+                    .model_for_read(&mut rdr)
+                    .map_err(|e| format!("{}: {e}", file.display()))?
+                    .with_input_fact(0, fact)
+                    .map_err(|e| format!("{}: input fact: {e}", file.display()))?
+                    .into_optimized()
+                    .map_err(|e| format!("{}: {e}", file.display()))?
+                    .into_runnable()
+                    .map_err(|e| format!("{}: {e}", file.display()))
+            };
 
         // The classifier is whichever single file is not one of the two shared models.
         let mut classifier = None;
@@ -115,7 +116,10 @@ impl Oww {
             classifier.ok_or_else(|| format!("{}: no classifier .onnx", dir.display()))?;
 
         let mut oww = Oww {
-            mel: plan(&dir.join("melspectrogram.onnx"), f32::fact([1, MEL_INPUT]).into())?,
+            mel: plan(
+                &dir.join("melspectrogram.onnx"),
+                f32::fact([1, MEL_INPUT]).into(),
+            )?,
             emb: plan(
                 &dir.join("embedding_model.onnx"),
                 f32::fact([1, EMB_WINDOW, 32, 1]).into(),
@@ -292,7 +296,10 @@ mod tests {
         }
         assert!(available(&dir));
         fs::remove_file(dir.join("embedding_model.onnx")).unwrap();
-        assert!(!available(&dir), "a missing shared graph must not offer the engine");
+        assert!(
+            !available(&dir),
+            "a missing shared graph must not offer the engine"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

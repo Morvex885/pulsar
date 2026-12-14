@@ -149,7 +149,10 @@ pub fn spawn(
     // OpenWakeWord runs.
     let oww = match oww::Oww::load(std::path::Path::new(oww::DIR)) {
         Ok(o) => {
-            info!("wake engine: openWakeWord '{}' (yandex spotter off)", o.name);
+            info!(
+                "wake engine: openWakeWord '{}' (yandex spotter off)",
+                o.name
+            );
             Some(o)
         }
         Err(e) => {
@@ -1010,7 +1013,9 @@ fn processing(
                 }
             }) {
             Ok(_) => {
-                info!("wake engine: openWakeWord '{name}' on its own thread (yandex spotter still fed)");
+                info!(
+                    "wake engine: openWakeWord '{name}' on its own thread (yandex spotter still fed)"
+                );
                 oww_hit = Some(hit);
                 oww_tx = Some(txq);
             }
