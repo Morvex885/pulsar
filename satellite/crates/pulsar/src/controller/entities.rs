@@ -97,6 +97,7 @@ impl Controller {
         api.publish_select(SelectId::MusicViz, &self.st.music_viz);
         api.publish_select(SelectId::ClockMusic, &self.st.clock_music);
         api.publish_select(SelectId::ClockFormat, &self.st.clock_format);
+        api.publish_select(SelectId::WakeEngine, &self.wake_engine);
         api.publish_select(SelectId::CaseColor, self.case_color_option());
         if let Some(z) = &self.zigbee {
             api.publish_select(
@@ -137,6 +138,10 @@ impl Controller {
                 self.persist();
             }
         }
+        // HA speaks only after it has registered the entity list, so this is the first
+        // moment a state published at connect is certain to land (a brand-new entity is
+        // otherwise 'unavailable' until its first change).
+
         info!("time from HA: epoch={epoch} tz='{tz}' (local clock now follows TZ)");
     }
 
@@ -310,6 +315,20 @@ impl Controller {
                 let _ = self.persist_now();
                 self.api.publish_select(id, pulsar_zigbee::role(role).label);
                 self.exit = Some(ExitReason::ZigbeeRoleChanged);
+            }
+            SelectId::WakeEngine => {
+                if option != "yandex" && option != "oww" {
+                    return;
+                }
+                // The detector thread is already running; this only decides whether its hits are
+                // forwarded as wake words, so switching is instant and reversible.
+                self.st.wake_engine = option.clone();
+                self.wake_engine =
+                    logic::effective_engine(&self.st.wake_engine, self.oww_ready).to_owned();
+                self.mic.set_oww(self.wake_engine == "oww");
+                self.persist();
+                self.api.publish_select(id, &self.wake_engine);
+                info!("wake engine -> {}", self.wake_engine);
             }
             SelectId::MusicViz => {
                 self.leds.set_music_style(option.clone());

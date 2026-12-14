@@ -669,6 +669,16 @@ pub fn wake_word_id_ok(id: &str) -> bool {
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
 }
 
+/// The engine that actually drives detection: a saved "oww" whose models are not installed is
+/// used as "yandex" in memory; the saved choice itself is left alone.
+pub fn effective_engine(saved: &str, oww_ready: bool) -> &str {
+    if saved == "oww" && !oww_ready {
+        "yandex"
+    } else {
+        saved
+    }
+}
+
 /// Модели активации в `models`: какие слова есть, решает прошивка. Модель — каталог со всеми
 /// файлами `MODEL_FILES`; `alisa` первой, остальные по имени. Ошибки чтения пишутся в лог, а
 /// модель сохранённого слова `saved` проверяется напрямую: урезанный ошибкой список не должен

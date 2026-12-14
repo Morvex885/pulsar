@@ -56,6 +56,9 @@ pub struct Settings {
     pub wake_word: String,
     /// Фраза была сохранена или выбрана; до этого `wake_word=` не пишется.
     pub has_wake_word: bool,
+    /// Wake engine: "yandex" (the firmware spotter) or "oww" (OpenWakeWord, when its models are
+    /// present in /data/pulsar/oww).
+    pub wake_engine: String,
     /// POSIX TZ (the default matches what the Yandex firmware showed); updated from HA.
     pub tz: String,
     /// Install new releases without asking.
@@ -117,6 +120,7 @@ impl Default for Settings {
             music_viz: "All styles".into(),
             clock_music: "Off".into(),
             clock_format: "24h".into(),
+            wake_engine: "yandex".into(),
             led_speed: 1.0,
             voice_indication: true,
             wake_sound: true,
@@ -200,6 +204,7 @@ impl Settings {
                     self.wake_word = v;
                     self.has_wake_word = true;
                 }
+                b"wake_engine" => self.wake_engine = v,
                 b"tz" => self.tz = v,
                 b"auto_update" => self.auto_update = on,
                 b"nearest_answers" => self.nearest_answers = on,
@@ -261,8 +266,8 @@ impl Settings {
         format!(
             "volume2={}\nvolume={}\nmuted={}\nmic_muted={}\nclock_on={}\nclock_brightness={}\n\
              clock_scroll_ms={}\nlight_on={}\nlight_brightness={}\nlight_r={}\nlight_g={}\n\
-             light_b={}\nlight_effect={}\n{wake_key}{wake_word}{wake_end}tz={}\n\
-             auto_update={}\nupdate_attempt={}\nzigbee_role={}\nzigbee_flash_failed={:x}\n\
+             light_b={}\nlight_effect={}\n{wake_key}{wake_word}{wake_end}wake_engine={}\n\
+             tz={}\nauto_update={}\nupdate_attempt={}\nzigbee_role={}\nzigbee_flash_failed={:x}\n\
              nearest_answers={}\nmusic_viz={}\n\
              led_speed={}\nvoice_indication={}\nled_case_color={}\nclock_music={}\n\
              clock_auto_brightness={}\nfollowup_duration_s={}\nclock_format={}\n\
@@ -281,6 +286,7 @@ impl Settings {
             f(self.light.g),
             f(self.light.b),
             self.light.effect,
+            self.wake_engine,
             self.tz,
             b(self.auto_update),
             self.update_attempt,

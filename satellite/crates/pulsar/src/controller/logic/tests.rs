@@ -911,6 +911,15 @@ fn strings(l: &[&str]) -> Vec<String> {
     l.iter().map(|s| (*s).to_owned()).collect()
 }
 
+/// A saved "oww" without installed models drives "yandex"; the saved choice stays "oww".
+#[test]
+fn effective_engine_falls_back_in_memory_only() {
+    assert_eq!(effective_engine("oww", true), "oww");
+    assert_eq!(effective_engine("oww", false), "yandex");
+    assert_eq!(effective_engine("yandex", true), "yandex");
+    assert_eq!(effective_engine("yandex", false), "yandex");
+}
+
 #[test]
 fn wake_word_id_format() {
     for id in ["alisa", "a", "x_1-2", "abcdefghijklmno"] {

@@ -175,6 +175,10 @@ pub struct Controller {
     exit: Option<ExitReason>,
     /// TZ last given to libc ("" = none yet).
     applied_tz: String,
+    /// Whether the OWW models are installed on this station.
+    oww_ready: bool,
+    /// The wake engine actually driving detection (`st.wake_engine` is the saved choice).
+    wake_engine: String,
 
     phase: Phase,
     /// Start of the current LISTENING phase (commands window).
@@ -333,6 +337,9 @@ impl Controller {
         let wake_dirs = initial.map(model_dir).collect();
         let case_colors = pulsar_hw::case_colors();
         let dir = logic::state_dir(state_path.as_os_str());
+        // Offered only when the models are installed: a confirmed choice that cannot detect is
+        // worse than no choice at all; the saved choice itself is left alone (in-memory fallback).
+        let oww_ready = pulsar_audio::oww::available(Path::new(pulsar_audio::oww::DIR));
         let strings = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         let with_none = |l: Vec<String>| std::iter::once("None".to_owned()).chain(l).collect();
         // Opened before the entity list: the Clock auto brightness switch exists only when the
@@ -366,6 +373,11 @@ impl Controller {
         let cfg = ApiConfig {
             wake_words: wake_names.into_iter().map(wake_word_info).collect(),
             active_wake_words: Vec::new(),
+            wake_engines: if oww_ready {
+                strings(&["yandex", "oww"])
+            } else {
+                strings(&["yandex"])
+            },
             light_effects: strings(pulsar_hw::effect_names(model.led_layout)),
             clock_faces: with_none(strings(pulsar_clock::face_names())),
             music_styles: strings(pulsar_hw::music_styles()),
@@ -431,6 +443,10 @@ impl Controller {
         st.volume = volume;
         // Changes made while starting are written like any other (StateFile, 1 s later).
         let mut changed = false;
+        let wake_engine = logic::effective_engine(&st.wake_engine, oww_ready).to_owned();
+        if wake_engine != st.wake_engine {
+            warn!("wake engine oww is not installed here; using yandex");
+        }
         if migrated {
             info!(
                 "volume {:.3} from an earlier build -> {:.3}",
@@ -607,6 +623,8 @@ impl Controller {
             pending: HashMap::new(),
             exit: None,
             applied_tz,
+            oww_ready,
+            wake_engine,
             phase: Phase::Idle,
             listen_started_ms: 0,
             wake_dialog: false,
@@ -947,5 +965,7 @@ impl Controller {
 
     fn update_detection(&self) {
         self.mic.set_detection(!self.mic_muted());
+        // The engine choice is persisted; apply it on start and whenever detection is restored.
+        self.mic.set_oww(self.wake_engine == "oww");
     }
 }
