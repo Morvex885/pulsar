@@ -52,6 +52,7 @@ check:
 	  -- -D warnings
 	$(CARGO) test --workspace --locked
 	sh deploy/test-bt-ownership.sh
+	sh ../tools/test-ha-release-notes.sh
 
 # Изолированные тесты передачи звука Bluetooth ↔ Sendspin с реальным C++ на Linux/x86_64.
 SENDSPIN_CHECK_BUILD := $(CURDIR)/build/sendspin-check

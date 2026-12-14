@@ -315,6 +315,47 @@ async fn chunked_body() {
 }
 
 #[tokio::test]
+async fn chunk_line_limit_allows_split_crlf_and_large_payload() {
+    let payload = "x".repeat(MAX_CHUNK_LINE + 1);
+    let prefix = format!("{:x};", payload.len());
+    let extension = "y".repeat(MAX_CHUNK_LINE - prefix.len() - 2);
+    let line = format!("{prefix}{extension}\r");
+    let tail = format!("\n{payload}\r\n0\r\n\r\n");
+    let e = exchange_script(
+        pieces(&[
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+            &line,
+            &tail,
+        ]),
+        payload.len(),
+        true,
+    )
+    .await;
+    assert_eq!((e.r.status, e.r.error.as_str()), (200, ""));
+    assert_eq!(e.r.body, payload.as_bytes());
+}
+
+#[tokio::test]
+async fn oversized_chunk_line_leaves_remaining_input_unread() {
+    let line = format!("1;{}", "x".repeat(MAX_CHUNK_LINE - 3));
+    let mut conn = Conn {
+        io: Script {
+            pieces: pieces(&[&line, "\r\nx\r\n0\r\n\r\n"]).into(),
+            written: Vec::new(),
+        },
+        buf: Vec::new(),
+    };
+    let mut body = Vec::new();
+    let result = conn.read_body(-1, true, 1, &mut body, &mut None).await;
+    assert_eq!(result.unwrap_err(), TOO_LARGE);
+    assert!(body.is_empty());
+    assert_eq!(
+        conn.io.pieces.front().unwrap().as_ref().unwrap().as_slice(),
+        b"\nx\r\n0\r\n\r\n"
+    );
+}
+
+#[tokio::test]
 async fn header_errors() {
     let e = exchange_script(pieces(&["HTTP/1.1 200 OK\r\nServer: x\r\n"]), 100, true).await;
     assert_eq!(

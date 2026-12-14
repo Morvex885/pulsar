@@ -471,6 +471,38 @@ fn volume_click_gating() {
 }
 
 #[test]
+fn manual_update_tracks_the_offered_version() {
+    let current = "v1.0.0";
+    let offered = "v1.1.0";
+    for (checked, install) in [(Some(offered), true), (Some("v1.2.0"), false), (None, true)] {
+        let mut pending = Some(PendingCheck {
+            id: 1,
+            requested: None,
+        });
+        let request = |pending: &mut Option<PendingCheck>| {
+            manual_update(pending, offered.into(), offered, current)
+        };
+        assert!(!request(&mut pending));
+        assert!(!request(&mut pending));
+        let requested = pending.take().unwrap().requested.unwrap();
+        // При сетевой ошибке остаётся прежнее предложение.
+        let latest = checked.unwrap_or(offered);
+        assert_eq!(
+            manual_update(&mut pending, requested, latest, current),
+            install
+        );
+    }
+    for (sent, latest) in [
+        (offered, "v1.2.0"),
+        (current, current),
+        ("v0.9.0", "v0.9.0"),
+        ("", ""),
+    ] {
+        assert!(!manual_update(&mut None, sent.into(), latest, current));
+    }
+}
+
+#[test]
 fn idle_and_auto_update() {
     let idle = |phase, a, r, m, ss, z| idle_for_update(phase, a, r, m, ss, false, z);
     assert!(idle(
