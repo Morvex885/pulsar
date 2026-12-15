@@ -12,7 +12,7 @@ from time import monotonic
 from typing import Any
 
 from aiohttp import ClientError, ClientTimeout
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
@@ -52,7 +52,7 @@ def _iso_date(value: object) -> date:
 @dataclass(frozen=True)
 class _Rates:
     valute: Mapping[str, Any]
-    date: str
+    date: date
 
     @property
     def codes(self) -> list[str]:
@@ -63,19 +63,23 @@ class _Rates:
         if not isinstance(data, Mapping):
             return None
         valute, published_at = data.get("Valute"), data.get("Date")
-        if not (
-            isinstance(valute, Mapping)
-            and valute
-            and isinstance(published_at, str)
-            and published_at
-        ):
+        if not isinstance(valute, Mapping) or not isinstance(published_at, str):
             return None
-        normalized = valute
-        if not all(_valid_code(code) and code.isupper() for code in valute):
-            normalized = {code.upper(): row for code, row in valute.items() if _valid_code(code)}
-            if not normalized:
-                return None
-        return cls(normalized, published_at)
+        try:
+            published = _iso_date(published_at[:10])
+        except ValueError:
+            return None
+        usable = {}
+        for code, row in valute.items():
+            if not _valid_code(code) or (code := code.upper()) == "RUB":
+                continue
+            try:
+                price, nominal = _row_price(row, "Value")
+                if isfinite(price) and isfinite(nominal) and float(price / nominal) > 0:
+                    usable[code] = row
+            except (DecimalException, ValueError, OverflowError):
+                continue
+        return cls(usable, published) if usable else None
 
 
 @dataclass(frozen=True)
@@ -171,10 +175,7 @@ class RatesSource:
             return rates
 
 
-def _rub_price(rates: _Rates, code: str, field: str) -> tuple[Decimal, Decimal]:
-    if code == "RUB":
-        return _ONE, _ONE
-    row = rates.valute[code]
+def _row_price(row: object, field: str) -> tuple[Decimal, Decimal]:
     if not isinstance(row, Mapping):
         raise ValueError
     price = Decimal(str(row.get(field)))
@@ -188,6 +189,10 @@ def _rub_price(rates: _Rates, code: str, field: str) -> tuple[Decimal, Decimal]:
     ):
         raise ValueError
     return price, nominal
+
+
+def _rub_price(rates: _Rates, code: str, field: str) -> tuple[Decimal, Decimal]:
+    return (_ONE, _ONE) if code == "RUB" else _row_price(rates.valute[code], field)
 
 
 def _valid_amount_and_day(amount: int | float, when: str) -> bool:
@@ -211,7 +216,7 @@ def exchange(
     try:
         if isinstance(rates, _Rates):
             today = dt.now(_MOSCOW).date()
-            published = _iso_date(rates.date[:10])
+            published = rates.date
             if any(code != "RUB" and code not in rates.valute for code in (base, quote)):
                 return {"error": "unknown_currency"}
             tomorrow_available = when == "tomorrow" and published == today + timedelta(days=1)
@@ -346,8 +351,18 @@ def _report(rates: _Rates | _Table, query: CurrencyQuery, quote: str) -> Currenc
 async def async_load(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> Callable[[dict, Context], Awaitable[str]]:
-    source: RatesSource = entry.runtime_data["rates"]
-    agent = entry.options.get("llm_agent")
+    runtime = entry.runtime_data
+    options = entry.options
+    source: RatesSource = runtime["rates"]
+    agent = options.get("llm_agent")
+
+    def current() -> bool:
+        return (
+            not entry.disabled_by
+            and entry.state is not ConfigEntryState.UNLOAD_IN_PROGRESS
+            and entry.options is options
+            and getattr(entry, "runtime_data", None) is runtime
+        )
 
     async def async_handle(trigger: dict, context: Context) -> str:
         phrase_language = language_code(trigger.get("phrase_language"), "ru")
@@ -360,15 +375,9 @@ async def async_load(
         if (query := PACKS[phrase_language].currency.parse(trigger)) is not None:
             quote = query.quote or source.default_quote(rates)
             return speech.render(_report(rates, query, quote))
-        if isinstance(rates, _Table):
-            if rates.date is not None and rates.date > dt.now().date():
-                return speech.UNAVAILABLE
-        else:
-            try:
-                _iso_date(rates.date[:10])
-            except ValueError:
-                return speech.UNAVAILABLE
-        if not (agent_id := entity_id(hass, agent)):
+        if isinstance(rates, _Table) and rates.date is not None and rates.date > dt.now().date():
+            return speech.UNAVAILABLE
+        if not current() or not (agent_id := entity_id(hass, agent)):
             return speech.UNKNOWN
 
         # Агент может снова передать эту же фразу локальному Assist.
@@ -386,6 +395,8 @@ async def async_load(
             return speech.UNKNOWN
         finally:
             _FALLBACK_ACTIVE.reset(token)
+        if not current():
+            return speech.UNKNOWN
         response = (result or {}).get("response", {})
         if response.get("response_type") == "error":
             return speech.UNKNOWN

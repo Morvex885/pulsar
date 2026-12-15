@@ -273,8 +273,11 @@ def snapshot(hass: HomeAssistant, entry: ConfigEntry) -> dict:
         },
         music_setup=dict(options["music_setup"]) if "music_setup" in options else None,
     )
-    for key in ("rates_builtin", "rates_quote", *_STATE_FIELDS.values(), *UNIT_OPTIONS):
+    for key in ("rates_builtin", "rates_quote", *UNIT_OPTIONS):
         settings[key] = options.get(key)
+    for domain, key in _STATE_FIELDS.items():
+        value = options.get(key)
+        settings[key] = _binding(hass, value, domain) or value
     return {
         "entry_id": entry.entry_id,
         "revision": revision(entry),
@@ -313,8 +316,10 @@ def _currency(
         rates = _rates_ok(hass.states.get(current) if current else None)
         if rates is None:
             errors["rates_sensor"] = "invalid_rates"
-        elif isinstance(rates, _Table) and (quote or hass.config.currency.upper()) not in rates.codes:
-            errors["rates_quote"] = "unsupported_quote"
+        else:
+            default_quote = "RUB" if isinstance(rates, _Rates) else hass.config.currency.upper()
+            if (quote or default_quote) not in rates.codes:
+                errors["rates_quote"] = "unsupported_quote"
     if agent and not agent_binding:
         errors["llm_agent"] = "invalid_entity"
     if errors:

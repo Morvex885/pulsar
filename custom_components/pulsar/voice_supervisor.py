@@ -156,7 +156,7 @@ async def _async_install_source(
 
 async def async_ensure_app(
     hass: HomeAssistant, client: SupervisorClient, stage: Callable[[str], None]
-) -> str:
+) -> InstalledAddonComplete:
     from aiohasupervisor.exceptions import SupervisorError
 
     app = await async_installed_app(client)
@@ -175,25 +175,30 @@ async def async_ensure_app(
                 app = await client.addons.addon_info(slug)
                 _check_app(app, slug, repository)
                 if app.state == "started" and app.hostname:
-                    return app.hostname
-                if app.state == "stopped" and may_start:
+                    return app
+                if app.state in {"stopped", "error"} and may_start:
+                    may_start = False
                     await client.addons.start_addon(slug)
                 elif app.state == "startup":
                     await asyncio.sleep(_POLL_INTERVAL)
                 else:
                     raise VoiceError("starting")
-                may_start = False
     except (SupervisorError, TimeoutError) as err:
         raise VoiceError("starting") from err
 
 
-async def async_uninstall_app(client: SupervisorClient, slug: str) -> None:
+async def async_uninstall_app(
+    client: SupervisorClient,
+    slug: str,
+    confirm: Callable[[InstalledAddonComplete], None],
+) -> None:
     from aiohasupervisor.exceptions import SupervisorError
     from aiohasupervisor.models.addons import AddonsUninstall
 
     app = await async_installed_app(client)
     if not app or app.slug != slug:
         raise VoiceError("conflict")
+    confirm(app)
     try:
         await client.addons.uninstall_addon(slug, AddonsUninstall(remove_config=True))
     except (SupervisorError, TimeoutError) as err:

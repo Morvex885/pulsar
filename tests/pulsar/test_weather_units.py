@@ -1,5 +1,7 @@
 """Единицы погоды зависят от настроек HA, а не от языка вопроса."""
 
+from copy import deepcopy
+
 import pytest
 from homeassistant.util.unit_system import METRIC_SYSTEM, US_CUSTOMARY_SYSTEM
 
@@ -51,6 +53,7 @@ def test_converts_all_fields_that_share_a_weather_unit():
         ],
     }
     targets = {"temperature": "°C", "wind_speed": "Beaufort", "pressure": "inHg", "precipitation": "mm"}
+    original = deepcopy(result)
     converted = convert_weather(result, targets)
     assert converted["units"] == targets
     assert converted["rows"] == [
@@ -59,8 +62,7 @@ def test_converts_all_fields_that_share_a_weather_unit():
          "pressure": pytest.approx(29.53, abs=0.005), "precipitation": pytest.approx(0.508)},
         {"wind_speed": 0, "wind_gust_speed": 0, "precipitation": 0, "humidity": 0},
     ]
-    assert result["units"]["temperature"] == "°F"
-    assert result["rows"][0]["temperature"] == 41
+    assert result == original
     assert convert_weather(converted, targets) == converted
 
 

@@ -27,18 +27,24 @@ _ORDINALS = (
 PHRASES: dict[str, list[str]] = {
     "convert": [
         (
-            "{q} в [(белорусских|белорусские|канадских|канадские|австралийских|"
-            "австралийские|турецких|турецкие|чешских|чешские|египетских|египетские)] "
-            "(рублях|рубли|долларах|доллары|евро|юанях|юани|фунтах|фунты|иенах|иены|"
+            "{q} в ([(белорусских|белорусские|канадских|канадские|австралийских|"
+            "австралийские|турецких|турецкие|египетских|египетские)] "
+            "(рубли|долларах|доллары|евро|юанях|юани|фунтах|фунты|иенах|иены|"
             "йенах|йены|франках|франки|тенге|лирах|лиры|гривнах|гривны|дирхамах|дирхамы|"
             "лари|драмах|драмы|сумах|сумы|сомах|сомы|сомони|рупиях|рупии|батах|баты|"
-            "злотых|кронах|кроны|вонах|воны|манатах|манаты|донгах|донги) "
+            "злотых|вонах|воны|манатах|манаты|донгах|донги)|белорусских рублях|"
+            "чешских кронах|чешские кроны) "
             "[по [(текущему|сегодняшнему|нынешнему)] курсу] [(сегодня|сейчас)]"
-        )
+        ),
+        # И курс, и перевод «в рублях» должны давать ровно одно совпадение.
+        (
+            "{q} в рублях [по [(текущему|сегодняшнему|нынешнему)] курсу] "
+            "[будет] [(сейчас|сегодня|на сегодня|на завтра|завтра)]"
+        ),
     ],
     "convert_rub": [
         (
-            "{q} [это] сколько (рублей|в рублях) [по "
+            "{q} сколько рублей [по "
             "[(текущему|сегодняшнему|нынешнему)] курсу] [(сегодня|сейчас)]"
         )
     ],
@@ -49,7 +55,7 @@ PHRASES: dict[str, list[str]] = {
             "тенге|белорусского рубля|лиры|турецкой лиры|гривны|дирхама|лари|драма|"
             "сума|сома|сомони|рупии|бата|злотого|чешской кроны|воны|маната|донга|"
             "канадского доллара|австралийского доллара|египетского фунта) "
-            "[(к рублю|в рублях)] [будет] [(сейчас|сегодня|на сегодня|на завтра|завтра)]"
+            "[к рублю] [будет] [(сейчас|сегодня|на сегодня|на завтра|завтра)]"
         ),
         (
             "[а] (почем|почём|сколько [сейчас] стоит|сколько будет стоить) "
@@ -122,7 +128,15 @@ _NUMBER_WORDS = {
 _CODE = re.compile(r"\b([A-Z]{3})(?:\s+(?i:сегодня|на завтра|завтра|сейчас))?[.?!]*\s*$")
 _EXPLICIT_CBR = re.compile(r"\b(?:цб|центробанк[ауеом]*)\b", re.IGNORECASE)
 _RUB_TARGET = re.compile(r"\s+(?:к рублю|в рублях)\b", re.IGNORECASE)
+_RATE_PREFIX = re.compile(
+    r"^\s*(?:а\s+)?(?:какой\s+)?(?:(?:сейчас|сегодня|теперь|завтра)\s+)?(?:будет\s+)?курс\s+",
+    re.IGNORECASE,
+)
+_AMOUNT_PREFIX = re.compile(r"^\s*(?:(?:переведи(?:те)?|конвертируй(?:те)?)\s+)?[$€£₽]?\s*")
+_NEGATIVE = re.compile(r"^(?:[-−]|\bминус\b)")
+_AMOUNT_TOKENS = re.compile(r"\d+(?:[ \u00a0\u202f]\d{3}(?!\d))*(?:[.,]\d+)?|[.,]\d+|[а-я]+")
 _SCALES = (("миллиард", 10**9), ("миллион", 10**6), ("тысяч", 10**3), ("тыщ", 10**3))
+_SHORT_SCALES = {"млрд": 10**9, "млн": 10**6, "тыс": 10**3, "к": 10**3}
 
 
 def _detect(text: str) -> str | None:
@@ -135,32 +149,27 @@ def _detect(text: str) -> str | None:
     return None
 
 
-def _amount(raw: str) -> float:
-    text = raw.lower().replace("ё", "е")
-    text = re.sub(r"(\d)\s(?=\d{3}(?:\D|$))", r"\1", text)
-    text = re.sub(r"(\d),(\d)", r"\1.\2", text)
-    if match := re.search(r"\d+(?:\.\d+)?", text):
-        if "миллиард" in text or "млрд" in text:
-            multiplier = 10**9
-        elif "миллион" in text or "млн" in text:
-            multiplier = 10**6
-        elif "тыс" in text or "тыщ" in text or re.search(r"\d\s*к\b", text):
-            multiplier = 10**3
-        else:
-            multiplier = 1
-        return float(match[0]) * multiplier
+def _amount(raw: str) -> float | None:
+    text = _AMOUNT_PREFIX.sub("", raw.lower().replace("ё", "е"), count=1)
+    if _NEGATIVE.match(text):
+        return None
 
-    total, current = 0, None
-    for token in re.findall(r"[а-я]+", text):
+    total = current = None
+    for match in _AMOUNT_TOKENS.finditer(text):
+        token = match[0]
         if token in _NUMBER_WORDS:
-            current = (current or 0) + _NUMBER_WORDS[token]
-        else:
-            for stem, scale in _SCALES:
-                if token.startswith(stem):
-                    total += (1 if current is None else current) * scale
-                    current = None
-                    break
-    return total + (current or 0) if current is not None or total else 1
+            current = (current or 0) + Decimal(str(_NUMBER_WORDS[token]))
+        elif token[0].isdecimal() or token[0] in ".,":
+            current = (current or 0) + Decimal("".join(token.split()).replace(",", "."))
+        elif token != "и":
+            scale = _SHORT_SCALES.get(token) or next(
+                (value for stem, value in _SCALES if token.startswith(stem)), None
+            )
+            if scale is None or (token == "к" and current is None):
+                break
+            total = (total or 0) + (1 if current is None else current) * scale
+            current = None
+    return 1.0 if total is None and current is None else float((total or 0) + (current or 0))
 
 
 def parse(trigger: dict) -> CurrencyQuery | None:
@@ -177,20 +186,20 @@ def parse(trigger: dict) -> CurrencyQuery | None:
         base = _detect(text)
         return CurrencyQuery(kind, base, "RUB" if target else None, 1, when, cbr_only) if base else None
 
-    text = (trigger.get("slots") or {}).get("q")
     if kind == "convert_rub":
         quote = "RUB"
-        if not text:
-            text = re.split(r"\bсколько\b", sentence, flags=re.IGNORECASE)[0]
+        text = re.split(r"\bсколько\b", sentence, maxsplit=1, flags=re.IGNORECASE)[0]
     else:
         parts = re.split(r"\s+в\s+", sentence, flags=re.IGNORECASE)
         if len(parts) < 2 or not (quote := _detect(parts[-1])):
             return None
-        if not text:
-            text = " в ".join(parts[:-1])
-    if not (base := _detect(text)):
+        text = " в ".join(parts[:-1])
+        if quote == "RUB" and _RUB_TARGET.search(sentence) and _RATE_PREFIX.match(text):
+            base = _detect(text)
+            return CurrencyQuery("rate", base, "RUB", 1, when, cbr_only) if base else None
+    if not (base := _detect(text)) or (amount := _amount(text)) is None:
         return None
-    return CurrencyQuery("convert", base, quote, _amount(text), when, cbr_only)
+    return CurrencyQuery("convert", base, quote, amount, when, cbr_only)
 
 
 def _name(code: str) -> str:
@@ -207,15 +216,15 @@ def _whole(n: int, code: str) -> str:
     return f"{words(n)} {code}"
 
 
-def _qty(x: float, code: str, *, approximate: bool = False) -> str:
+def _qty(x: float, code: str) -> str:
     n = round(x)
     i = int(x)
     p = 2 if x < 1 and round((x - i) * 100) % 10 else 1
     f = round((x - i) * 10**p)
-    if (approximate and x >= 10) or f in (0, 10**p):
+    if x >= 10 or f in (0, 10**p):
         if x and not n:
             return _precise(x, code)
-        about = "примерно " if approximate and abs(x - n) >= 0.05 else ""
+        about = "примерно " if abs(x - n) >= 0.05 else ""
         return about + _whole(n, code)
     forms = _CURRENCIES.get(code)
     name = forms[3] if forms else code
@@ -267,12 +276,13 @@ def _diff(change: float, comparison: str) -> str:
     return f", на {amount} {direction}, чем {comparison}"
 
 
-def _cbr_rate(v: dict) -> str:
+def _cbr_base(v: dict) -> str:
     code, nominal = v["base"], v["nominal"]
-    forms = _CURRENCIES.get(code)
-    gender = forms[4] if forms else "m"
-    many = forms[2] if forms else code
-    title = _title(_name(code) if nominal == 1 else f"{words(nominal, gender)} {many}")
+    return _name(code) if nominal == 1 else _whole(nominal, code)
+
+
+def _cbr_rate(v: dict) -> str:
+    title = _title(_cbr_base(v))
     current = _rub(v["rub_per_nominal"])
     if v["when"] == "tomorrow":
         diff = _diff(v["change"], "сегодня") if "change" in v else ""
@@ -306,7 +316,7 @@ def render(report: CurrencyReport) -> str:
                 else f"{_NO_TOMORROW} Сейчас " if first.get("tomorrow_available") is False
                 else "По курсу ЦБ "
             )
-            return head + ", ".join(f"{_name(row['base'])} — {_rub(row['rub_per_nominal'])}" for row in rows) + "."
+            return head + ", ".join(f"{_cbr_base(row)} — {_rub(row['rub_per_nominal'])}" for row in rows) + "."
         rates = ", ".join(f"{_name(row['base'])} — {_precise(row['unit_rate'], row['quote'])}" for row in rows)
         head = _title(_attribution(first))
         return f"{_prefix(first)}{head}: {rates}."
@@ -318,9 +328,7 @@ def render(report: CurrencyReport) -> str:
         return f"{_prefix(v)}{amount} — {_precise(v['unit_rate'], v['quote'])} {_attribution(v)}{time}."
     source, base, quote = v["source"], v["base"], v["quote"]
     amount = v["amount"]
-    if source == "cbr" and base in _CURRENCIES:
-        text = _qty(amount, base)
-    elif amount == int(amount):
+    if amount == int(amount):
         text = _whole(int(amount), base)
     else:
         forms = _CURRENCIES.get(base)
@@ -330,7 +338,7 @@ def render(report: CurrencyReport) -> str:
     if source == "cbr" and quote == "RUB":
         converted = _rub(v["converted"], kopecks=False)
     elif source == "cbr" and base in _CURRENCIES and quote in _CURRENCIES:
-        converted = _qty(v["converted"], quote, approximate=True)
+        converted = _qty(v["converted"], quote)
     else:
         converted = _precise(v["converted"], quote)
     return f"{_prefix(v)}{amount} — это {converted} {_attribution(v)}."

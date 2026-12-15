@@ -82,10 +82,8 @@ PHRASES = {
         "[(what's|what is|what are) the] exchange rates "
         "[from (the Bank of Russia|the Central Bank of Russia|CBR)] [(today|tomorrow)]",
     ],
-    "convert": [
-        "convert {q} (to|in) " + _EN_DESTINATION,
-        "{q} (to|in) " + _EN_DESTINATION,
-    ],
+    # Слот также захватывает необязательное слово convert в начале.
+    "convert": ["{q} (to|in) " + _EN_DESTINATION],
     "convert_rub": ["how many (rubles|roubles) is {q}"],
 }
 
@@ -103,27 +101,55 @@ _EN_NUMBERS = {
 }
 _EN_SCALES = {"thousand": 1_000, "million": 1_000_000, "billion": 1_000_000_000}
 _EN_NUMBER_TOKENS = re.compile(r"[a-z]+|\d+(?:,\d{3})*(?:\.\d+)?|\.\d+")
+_AMOUNT_PREFIX = re.compile(r"^\s*(?:convert\s+)?[$€£₽]?\s*")
+_NEGATIVE = re.compile(r"^(?:[-−]|\b(?:minus|negative)\b)")
 
 
-def _english_amount(text: str) -> float:
-    total = 0.0
-    current = None
-    found = False
-    for match in _EN_NUMBER_TOKENS.finditer(text.lower()):
+def _english_amount(raw: str) -> float | None:
+    text = _AMOUNT_PREFIX.sub("", raw.lower(), count=1)
+    if _NEGATIVE.match(text):
+        return None
+
+    total = current = fraction = None
+    for match in _EN_NUMBER_TOKENS.finditer(text):
         token = match[0]
-        if token in _EN_NUMBERS:
-            current = (current or 0) + _EN_NUMBERS[token]
-        elif token[0].isdigit() or token.startswith("."):
-            current = (current or 0) + float(token.replace(",", ""))
+        value = _EN_NUMBERS.get(token)
+        numeric = token[0].isdecimal() or token.startswith(".")
+        if fraction is not None:
+            if value is not None and value < 10:
+                fraction.append(str(value))
+                continue
+            if token.isdecimal():
+                fraction.append(token)
+                continue
+            if not fraction or value is not None or numeric or token in (
+                "point", "hundred", "and"
+            ):
+                return None
+            current = (current or 0) + Decimal("0." + "".join(fraction))
+            fraction = None
+
+        if value is not None:
+            current = (current or 0) + value
+        elif numeric:
+            current = (current or 0) + Decimal(token.replace(",", ""))
+        elif token == "point":
+            if current is not None and current != int(current):
+                return None
+            fraction = []
         elif token == "hundred":
             current = (1 if current is None else current) * 100
         elif token in _EN_SCALES:
-            total += (1 if current is None else current) * _EN_SCALES[token]
+            total = (total or 0) + (1 if current is None else current) * _EN_SCALES[token]
             current = None
-        else:
-            continue
-        found = True
-    return total + (current or 0) if found else 1.0
+        elif token != "and" and not (token == "a" and current is None):
+            break
+
+    if fraction is not None:
+        if not fraction:
+            return None
+        current = (current or 0) + Decimal("0." + "".join(fraction))
+    return 1.0 if total is None and current is None else float((total or 0) + (current or 0))
 
 
 _PAIR = re.compile(r"^(.+)\s+(?:to|in|against)\s+(.+)$", re.IGNORECASE | re.DOTALL)
@@ -164,6 +190,8 @@ def parse(trigger: dict) -> CurrencyQuery | None:
     if not (base := _detect(text)):
         return None
     amount = 1 if kind == "rate" else _english_amount(text)
+    if amount is None:
+        return None
     return CurrencyQuery("rate" if kind == "rate" else "convert", base, quote, amount, when, cbr_only)
 
 
@@ -177,15 +205,15 @@ def _title(text: str) -> str:
     return text[0].upper() + text[1:]
 
 
-def _qty(x: float, code: str, *, approximate: bool = False) -> str:
+def _qty(x: float, code: str) -> str:
     n = round(x)
     i = int(x)
     p = 2 if x < 1 and round((x - i) * 100) % 10 else 1
     f = round((x - i) * 10**p)
-    if (approximate and x >= 10) or f in (0, 10**p):
+    if x >= 10 or f in (0, 10**p):
         if x and not n:
             return _precise(x, code)
-        about = "about " if approximate and abs(x - n) >= 0.05 else ""
+        about = "about " if abs(x - n) >= 0.05 else ""
         return f"{about}{n} {_name(code, n == 1)}"
     value = i + f / 10**p
     return f"{value} {_name(code, value == 1)}"
@@ -230,9 +258,13 @@ def _diff(change: float, comparison: str) -> str:
     return f", {_rub(abs(change))} {direction} than {comparison}"
 
 
-def _cbr_rate(v: dict) -> str:
+def _cbr_base(v: dict) -> str:
     code, nominal = v["base"], v["nominal"]
-    title = _title(_name(code) if nominal == 1 else f"{nominal} {_name(code, False)}")
+    return _name(code) if nominal == 1 else f"{nominal} {_name(code, False)}"
+
+
+def _cbr_rate(v: dict) -> str:
+    title = _title(_cbr_base(v))
     current = _rub(v["rub_per_nominal"])
     bank = "at the Bank of Russia rate"
     if v["when"] == "tomorrow":
@@ -267,7 +299,7 @@ def render(report: CurrencyReport) -> str:
                 else f"{_NO_TOMORROW} Current rates: " if first.get("tomorrow_available") is False
                 else "Bank of Russia rates: "
             )
-            return head + ", ".join(f"{_name(row['base'])} — {_rub(row['rub_per_nominal'])}" for row in rows) + "."
+            return head + ", ".join(f"{_cbr_base(row)} — {_rub(row['rub_per_nominal'])}" for row in rows) + "."
         rates = ", ".join(f"{_name(row['base'])} — {_precise(row['unit_rate'], row['quote'])}" for row in rows)
         return f"{_prefix(first)}Rates {_attribution(first)}: {rates}."
     if kind == "rate":
@@ -277,15 +309,12 @@ def render(report: CurrencyReport) -> str:
         return f"{_prefix(v)}1 {_name(v['base'])} — {_precise(v['unit_rate'], v['quote'])} {_attribution(v)}{time}."
     source, base, quote = v["source"], v["base"], v["quote"]
     quantity = v["amount"]
-    if source == "cbr" and base in _EN_CURRENCIES:
-        amount = _qty(quantity, base)
-    else:
-        number = format(Decimal(str(quantity)), "f").removesuffix(".0")
-        amount = f"{number} {_name(base, quantity == 1)}"
+    number = format(Decimal(str(quantity)), "f").removesuffix(".0")
+    amount = f"{number} {_name(base, quantity == 1)}"
     if source == "cbr" and quote == "RUB":
         converted = _rub(v["converted"], kopecks=False)
     elif source == "cbr" and base in _EN_CURRENCIES and quote in _EN_CURRENCIES:
-        converted = _qty(v["converted"], quote, approximate=True)
+        converted = _qty(v["converted"], quote)
     else:
         converted = _precise(v["converted"], quote)
     return f"{_prefix(v)}{amount} is {converted} {_attribution(v)}."

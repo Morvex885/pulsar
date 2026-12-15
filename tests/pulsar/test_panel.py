@@ -476,18 +476,33 @@ async def test_panel_template_sensor_example(hass, panel):
 async def test_currency_sensor_and_explicit_builtin_source(hass, panel):
     entry, client = panel
     sensor = "sensor.rates"
-    hass.states.async_set(sensor, "ok", {"Valute": {}, "Date": "today"})
-    snapshot = await get(client)
-    assert not snapshot["choices"]["rates_sensor"]
-    invalid = await save(
-        client, snapshot, "currency", rates_source="sensor", rates_sensor=sensor
-    )
-    assert invalid["errors"]["rates_sensor"] == "invalid_rates"
+    date = "2026-01-15"
+    usable = {"Value": 93.52, "Nominal": 1}
+    for attributes in (
+        {"Valute": {}, "Date": date},
+        {"Valute": {"USD": usable}, "Date": "2026-02-30"},
+        {"Valute": {"USD": {}}, "Date": date},
+        {"Valute": {"USD": {"Value": 93.52, "Nominal": 1.5}}, "Date": date},
+    ):
+        hass.states.async_set(sensor, "ok", attributes)
+        snapshot = await get(client)
+        assert not snapshot["choices"]["rates_sensor"]
+        assert await save(
+            client, snapshot, "currency", rates_source="sensor", rates_sensor=sensor
+        ) == {"errors": {"rates_sensor": "invalid_rates"}}
     assert entry.options == {}
-    hass.states.async_set(sensor, "ok", {"Valute": {"USD": {}}, "Date": "today"})
+
+    hass.states.async_set(
+        sensor, "ok", {"Valute": {"usd": usable, "EUR": {}}, "Date": date}
+    )
     hass.states.async_set("conversation.fallback", "unknown")
     snapshot = await get(client)
-    assert [item["id"] for item in snapshot["choices"]["rates_sensor"]] == [sensor]
+    choice, = snapshot["choices"]["rates_sensor"]
+    assert (choice["id"], choice["format"], choice["codes"]) == (sensor, "cbr", ["RUB", "USD"])
+    assert await save(
+        client, snapshot, "currency", rates_source="sensor", rates_sensor=sensor,
+        rates_quote="EUR",
+    ) == {"errors": {"rates_quote": "unsupported_quote"}}
     agent = "conversation.fallback"
     assert agent in {item["id"] for item in snapshot["choices"]["llm_agent"]}
     snapshot = await applied(
@@ -520,6 +535,49 @@ async def test_currency_sensor_and_explicit_builtin_source(hass, panel):
     assert snapshot["settings"]["currency"] is False
     assert snapshot["settings"]["rates_builtin"] is True
     assert entry.state is ConfigEntryState.LOADED
+
+
+async def test_late_registry_bindings_use_choice_ids_without_changing_options(
+    hass, hass_ws_client,
+):
+    options = {
+        "weather_entity": "weather.home",
+        "rates_sensor": "sensor.rates",
+        "llm_agent": "conversation.fallback",
+    }
+    entry = MockConfigEntry(domain=DOMAIN, options=options)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    client = await hass_ws_client()
+    before = await get(client)
+    assert options.items() <= before["settings"].items()
+
+    registry = er.async_get(hass)
+    bindings = {}
+    for key, entity in options.items():
+        domain, _, object_id = entity.partition(".")
+        bindings[key] = registry.async_get_or_create(
+            domain, "test", object_id, suggested_object_id=object_id,
+        )
+    hass.states.async_set(
+        "sensor.rates", "ok",
+        {"Date": "2026-01-15", "Valute": {"USD": {"Value": 93.52, "Nominal": 1}}},
+    )
+
+    after = await get(client)
+    for key, binding in bindings.items():
+        assert after["settings"][key] == binding.id
+        ids = [choice["id"] for choice in after["choices"][key]]
+        assert ids.count(binding.id) == 1
+        assert options[key] not in ids
+    assert after["choices"]["rates_sensor"][0]["codes"] == ["RUB", "USD"]
+
+    registry.async_update_entity("weather.home", disabled_by=er.RegistryEntryDisabler.USER)
+    disabled = await get(client)
+    assert disabled["settings"]["weather_entity"] == options["weather_entity"]
+    assert not disabled["choices"]["weather_entity"]
+    assert disabled["revision"] == after["revision"] == before["revision"]
+    assert entry.options == options
 
 
 async def test_city_weather_preference_survives_old_clients_and_skill_toggle(
@@ -853,7 +911,8 @@ async def test_preview_uses_localized_examples_not_house_state(hass, panel):
     assert await preview("{{ language }}: {{ sentence }}; {{ answer }}", "en") == {
         "text": "en: What's the weather like?; It is 18 degrees outside."
     }
-    assert await preview(" \n ") == {"text": "На улице 18 градусов."}
+    for source in (" \n ", "{{ '' }}", "{{ '   ' }}"):
+        assert await preview(source) == {"text": "На улице 18 градусов."}
     assert_ws_error(
         await request(
             client, f"{DOMAIN}/preview", entry_id=entry.entry_id,

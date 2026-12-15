@@ -10,11 +10,12 @@ from .speech.models import WeatherQuery, WeatherReport
 from .weather_units import convert_value
 
 _PARTS = {"morning": (6, 11), "afternoon": (12, 17), "evening": (18, 23), "night": (0, 5)}
-_RAIN = {"rainy", "pouring", "lightning-rainy", "snowy-rainy", "hail"}
+_RAIN = {"rainy", "pouring", "lightning-rainy", "snowy-rainy"}
 _SNOW = {"snowy", "snowy-rainy"}
 _STORM = {"lightning", "lightning-rainy"}
-_WET = _RAIN | _SNOW
+_WET = _RAIN | _SNOW | {"hail"}
 _PRECIP = {"rain": _RAIN, "snow": _SNOW, "storm": _STORM, "any": _WET | _STORM}
+_DRY = {"clear-night", "sunny", "partlycloudy", "cloudy", "fog", "windy", "windy-variant"}
 _PHYSICAL = {"temperature": "°C", "wind_speed": "m/s", "pressure": "mmHg", "precipitation": "mm"}
 _COMPASS = dict(zip("N NNE NE ENE E ESE SE SSE S SSW SW WSW W WNW NW NNW".split(), range(16), strict=True))
 
@@ -82,6 +83,13 @@ def _middle(rows: list[tuple[datetime, dict]], first: int, last: int) -> dict:
     return next((point for time, point in reversed(rows) if time.hour <= midpoint), rows[0][1])
 
 
+def _weekend(today: date) -> tuple[date, ...]:
+    if today.weekday() == 6:
+        return (today,)
+    saturday = today + timedelta(days=(5 - today.weekday()) % 7)
+    return saturday, saturday + timedelta(days=1)
+
+
 def build_report(
     group: str,
     query: WeatherQuery,
@@ -97,7 +105,7 @@ def build_report(
     day, label, first, last = _window(query, now)
     now_stamp = now.timestamp()
     conditions = _PRECIP[query.precipitation]
-    amount_matters = query.precipitation in ("any", "rain")
+    generic = query.precipitation == "any"
 
     def report(variant: str, **values) -> WeatherReport:
         return WeatherReport(group, {"variant": variant, "query": query, "now": now, **values})
@@ -108,8 +116,19 @@ def build_report(
     def display(value: float | None, key: str) -> float | None:
         return convert_value(value, _PHYSICAL[key], targets[key], key)
 
-    def matches(row: Mapping, states: set[str], threshold: float, use_amount: bool = True) -> bool:
-        return row.get("condition") in states or (use_amount and (physical(row, "precipitation") or 0) >= threshold)
+    def precipitation_at(row: Mapping, states: set[str], threshold: float, generic: bool) -> bool | None:
+        """Distinguish confirmed absence from missing or untyped precipitation data."""
+        condition = row.get("condition")
+        if condition in states:
+            return True
+        if condition in _PRECIP["any"]:
+            return False
+        amount = physical(row, "precipitation")
+        if amount is not None and amount >= threshold:
+            return True if generic else None
+        if condition in _DRY or amount is not None:
+            return False
+        return None
 
     def wet_name(row: Mapping) -> str:
         condition = row.get("condition")
@@ -150,36 +169,50 @@ def build_report(
     if group == "wind" and day is None:
         return wind_report("current", physical(attributes, "wind_speed"), attributes.get("wind_bearing"), False)
 
+    if group == "precip" and query.current_precipitation:
+        return report("current" if state in conditions else "not_now", condition=state)
+
     hours = sorted(
         ((time, point) for point in hourly if (time := forecast_time(point.get("datetime"), False)) is not None),
         key=lambda item: item[0].timestamp(),
     )
 
-    def first_future(states: set[str], use_amount: bool, *, wet: bool, limit: float | None = None):
+    def first_future(states: set[str], generic: bool, *, wet: bool, limit: float | None = None):
         for time, point in hours:
             distance = time.timestamp() - now_stamp
             if limit is not None and distance > limit:
                 break
-            if distance > 0 and matches(point, states, 0.3, use_amount) == wet:
+            if distance > 0 and precipitation_at(point, states, 0.3, generic) is wet:
                 return time, point
         return None
 
     if group == "start":
         if state in conditions:
             return report("already", condition=state)
-        if event := first_future(conditions, amount_matters, wet=True):
+        if event := first_future(conditions, generic, wet=True):
             return report("starts", time=event[0], condition=wet_name(event[1]))
         return report("no_point")
     if group == "end":
         if state not in conditions:
             return report("not_now")
-        if event := first_future(conditions, amount_matters, wet=False):
+        if event := first_future(conditions, generic, wet=False):
             return report("ends", time=event[0], condition=state)
         return report("no_point", condition=state)
 
     window = {"day": day, "label": label}
     if day is None:
-        rows = [(time, point) for time, point in hours if -3600 < time.timestamp() - now_stamp <= 12 * 3600]
+        active = None
+        rows = []
+        for time, point in hours:
+            distance = time.timestamp() - now_stamp
+            if distance > 12 * 3600:
+                break
+            if distance > 0:
+                rows.append((time, point))
+            elif distance > -3600:
+                active = (time, point)
+        if active is not None:
+            rows.insert(0, active)
     else:
         rows = [(time, point) for time, point in hours if time.date() == day and first <= time.hour <= last]
 
@@ -189,12 +222,16 @@ def build_report(
         speed = max((value for _, point in rows if (value := physical(point, "wind_speed")) is not None), default=None)
         if speed is None:
             return unavailable
-        gusts = speed >= 10 or any(
-            (physical(point, "wind_speed", "wind_gust_speed") or 0) >= 10 for _, point in rows
+        gusts = any(
+            (gust := physical(point, "wind_speed", "wind_gust_speed")) is not None and gust > speed
+            for _, point in rows
         )
         return wind_report("part", speed, _middle(rows, first, last).get("wind_bearing"), gusts)
 
-    wet = next(((time, point) for time, point in rows if matches(point, conditions, 0.3, amount_matters)), None)
+    wet = next(
+        ((time, point) for time, point in rows if precipitation_at(point, conditions, 0.3, generic)),
+        None,
+    )
     days = {}
     if day is not None or query.span:
         for point in daily:
@@ -202,14 +239,49 @@ def build_report(
                 days.setdefault(point_day, point)
 
     if group in ("precip", "umbrella"):
+        if query.span == "weekend":
+            weekend = _weekend(today)
+            wet_days = []
+            known = True
+            for date_ in weekend:
+                hourly_status = [
+                    precipitation_at(point, conditions, 0.3, generic)
+                    for time, point in hours if time.date() == date_ and time.timestamp() > now_stamp - 3600
+                ]
+                daily_status = (
+                    precipitation_at(point, conditions, 0.5, generic)
+                    if (point := days.get(date_)) is not None else None
+                )
+                if daily_status or any(hourly_status):
+                    wet_days.append(date_)
+                elif daily_status is None and not (
+                    hourly_status and all(status is False for status in hourly_status)
+                ):
+                    known = False
+            return report("precip_weekend", wet_days=wet_days, known=known)
         if day is None and state in conditions:
             return report("current", condition=state)
         if rows:
-            return report("window", **window, event=(wet[0], wet_name(wet[1])) if wet else None)
+            if wet:
+                time, point = wet
+                distance = time.timestamp() - now_stamp
+                if -3600 < distance <= 0:
+                    return report("ongoing", condition=wet_name(point))
+                if distance <= -3600:
+                    return report("past_period", **window, condition=wet_name(point))
+                return report("window", **window, event=(time, wet_name(point)))
+            if all(precipitation_at(point, conditions, 0.3, generic) is False for _, point in rows):
+                return report("window", **window, event=None)
+            return report("no_period")
+        if query.part:
+            return report("no_period")
         if (point := days.get(day)) is None:
             return report("no_day")
+        status = precipitation_at(point, conditions, 0.5, generic)
+        if status is None:
+            return report("no_day")
         condition = point.get("condition")
-        if not matches(point, conditions, 0.5, amount_matters):
+        if not status:
             condition = None
         elif condition not in _PRECIP["any"]:
             condition = "possible"
@@ -241,21 +313,21 @@ def build_report(
         high, low = display(hottest, "temperature"), display(coolest, "temperature")
         if high is None or low is None:
             return unavailable
+        precipitation = [(day, precipitation_at(point, _WET, 1, True)) for day, point in week]
         return report(
             "week", hottest=(hot_day, high), coolest=(cold_day, low),
-            wet_days=[day for day, point in week if matches(point, _WET, 1)], units=units,
+            wet_days=[day for day, wet in precipitation if wet],
+            dry=len(precipitation) == 7 and all(wet is False for _, wet in precipitation),
+            units=units,
         )
     if query.span == "weekend":
-        if today.weekday() == 6:
-            weekend = [today]
-        else:
-            saturday = today + timedelta(days=(5 - today.weekday()) % 7)
-            weekend = [saturday, saturday + timedelta(days=1)]
-        summaries = [day_summary(d, days[d]) if d in days else {"day": d} for d in weekend]
+        summaries = [day_summary(d, days[d]) if d in days else {"day": d} for d in _weekend(today)]
         if any("high" in summary and summary["high"] is None for summary in summaries):
             return unavailable
         return report("weekend", summaries=summaries, units=units)
-    if query.part and rows:
+    if query.part:
+        if not rows:
+            return report("no_period")
         temperatures = [value for _, point in rows if (value := physical(point, "temperature")) is not None]
         if not temperatures:
             return unavailable
@@ -307,11 +379,14 @@ def build_report(
         chosen = max(upcoming) if part == "afternoon" else min(upcoming) if part == "night" else sum(upcoming) / len(upcoming)
         if (shown := display(chosen, "temperature")) is not None:
             outlook = (part, shown)
-    if state in _WET:
-        end = first_future(_WET, True, wet=False, limit=12 * 3600)
+    if state in _PRECIP["any"]:
+        end = first_future(_PRECIP["any"], True, wet=False, limit=12 * 3600)
         precipitation = ("ends", end[0], None) if end else ("continues", None, None)
     elif wet:
-        precipitation = ("starts", wet[0], wet_name(wet[1]))
+        time, point = wet
+        precipitation = ("starts" if time.timestamp() > now_stamp else "ongoing", time, wet_name(point))
+    elif not rows or any(precipitation_at(point, conditions, 0.3, generic) is None for _, point in rows):
+        precipitation = ("unknown", None, None)
     else:
         precipitation = ("none", None, None)
     return report("current", **current, condition=state, outlook=outlook, precipitation=precipitation)

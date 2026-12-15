@@ -171,7 +171,8 @@ class Supervisor:
         del self.installed[slug]
 
     async def start(self, slug):
-        assert slug == OWN and self.installed[slug].state == AddonState.STOPPED
+        assert slug == OWN
+        assert self.installed[slug].state in {AddonState.STOPPED, AddonState.ERROR}
         self.mutations.append(("start", slug))
         if self.fault == "start":
             raise SupervisorBadRequestError("Startup refused")
@@ -380,11 +381,11 @@ def wyoming_entries(hass):
     return hass.config_entries.async_entries("wyoming", include_ignore=False)
 
 
-async def add_wyoming(hass, peer):
+async def add_wyoming(hass, peer, *, host=HOST):
     result = await hass.config_entries.flow.async_init(
         "wyoming",
         context={"source": SOURCE_USER},
-        data={"host": HOST, "port": peer.port},
+        data={"host": host, "port": peer.port},
     )
     assert result["type"] == FlowResultType.CREATE_ENTRY, result
     entry = result["result"]
@@ -652,6 +653,64 @@ async def test_app_blocks_remove_until_manual_switch(
     assert await assist.get(russian) == russian
 
 
+async def test_uppercase_wyoming_hostname_protects_manual_connection(
+    hass, assist, russian, supervisor, wyoming
+):
+    supervisor.seed_app()
+    supervisor.installed[OWN].hostname = "localhost"
+    manual = await add_wyoming(hass, wyoming)
+    hass.config_entries.async_update_entry(manual, data={**manual.data, "host": "LOCALHOST"})
+    pipeline = await assist.update(
+        russian, tts_engine=tts_entity(hass, manual), tts_language="ru"
+    )
+    status = await assist.status()
+    assert status["engine_users"] == [russian["name"]]
+    assert (await assist.remove(status["target"]))["success"]
+    await assist.finish("in_use")
+    assert supervisor.mutations == []
+
+    await assist.update(pipeline, tts_engine=None, tts_language=None)
+    assert (await assist.remove(status["target"]))["success"]
+    assert (await assist.finish())["target"] is None
+    assert supervisor.mutations == [("uninstall", OWN)]
+    assert wyoming_entries(hass) == [manual]
+
+
+async def test_assignment_during_supervisor_recheck_blocks_uninstall(
+    hass, hass_ws_client, assist, russian, supervisor, wyoming, monkeypatch
+):
+    await provision(assist)
+    status = await assist.finish()
+    (connection,) = wyoming_entries(hass)
+    addon_info = supervisor.installed_info
+    rechecking = asyncio.Event()
+    release = asyncio.Event()
+    reads = 0
+
+    async def hold_final_check(slug):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            rechecking.set()
+            await release.wait()
+        return await addon_info(slug)
+
+    monkeypatch.setattr(supervisor, "installed_info", hold_final_check)
+    admin = Panel(await hass_ws_client(), assist.entry)
+    try:
+        assert (await assist.remove(status["target"]))["success"]
+        async with asyncio.timeout(3):
+            await rechecking.wait()
+            await admin.update(russian, tts_engine=status["entity_id"], tts_language="ru")
+    finally:
+        release.set()
+
+    blocked = await assist.finish("in_use")
+    assert blocked["engine_users"] == [russian["name"]]
+    assert ("uninstall", OWN) not in supervisor.mutations
+    assert OWN in supervisor.installed and wyoming_entries(hass) == [connection]
+
+
 async def test_reconnect_and_remove_preserves_manually_added_connection(
     hass, panel, supervisor, wyoming
 ):
@@ -736,6 +795,43 @@ async def test_retry_remove_after_supervisor_failure(hass, panel, supervisor, wy
     assert (await panel.remove(pending["target"]))["success"]
     assert (await panel.finish())["target"] is None
     assert not supervisor.installed and not wyoming_entries(hass)
+
+
+@pytest.mark.parametrize("changed", [None, "replacement", "endpoint"])
+async def test_reload_can_finish_interrupted_removal(
+    hass, panel, supervisor, wyoming, monkeypatch, changed
+):
+    await provision(panel)
+    status = await panel.finish()
+    (connection,) = wyoming_entries(hass)
+    uninstall = supervisor.uninstall
+    awaiting_response = asyncio.Event()
+
+    async def lost_response(slug, options):
+        await uninstall(slug, options)
+        awaiting_response.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(supervisor, "uninstall", lost_response)
+    assert (await panel.remove(status["target"]))["success"]
+    async with asyncio.timeout(3):
+        await awaiting_response.wait()
+        assert await hass.config_entries.async_reload(panel.entry.entry_id)
+
+    entries = hass.config_entries
+    if changed == "replacement":
+        await entries.async_remove(connection.entry_id)
+        connection = await add_wyoming(hass, wyoming)
+    elif changed == "endpoint":
+        entries.async_update_entry(connection, data={**connection.data, "host": "localhost"})
+
+    pending = await panel.status()
+    assert not pending["ready"]
+    assert pending["target"] == (None if changed else status["target"])
+    assert (await panel.remove(status["target"]))["success"]
+    assert (await panel.finish("conflict" if changed else None))["target"] is None
+    assert wyoming_entries(hass) == ([connection] if changed else [])
+    assert supervisor.mutations.count(("uninstall", OWN)) == 1
 
 
 @pytest.mark.parametrize("fault", [None, "repository_timeout"])
@@ -893,7 +989,7 @@ async def test_retry_after_image_unavailable_reuses_repository(
 async def test_retry_resumes_from_installed_app_and_connection(
     hass, assist, russian, supervisor, wyoming
 ):
-    supervisor.fault = "start"
+    supervisor.fault = "startup_error"
     await provision(assist)
     await assist.finish("starting")
     supervisor.fault = None
@@ -913,6 +1009,47 @@ async def test_retry_resumes_from_installed_app_and_connection(
         ("start", OWN),
         ("start", OWN),
     ]
+
+
+async def test_reload_preserves_failed_synthesis_until_successful_repair(
+    hass, panel, supervisor, wyoming
+):
+    supervisor.seed_app()
+    pcm, wyoming.pcm = wyoming.pcm, b""
+    await provision(panel)
+    failed = await panel.finish("testing")
+    assert not failed["ready"]
+
+    assert await hass.config_entries.async_reload(panel.entry.entry_id)
+    offline = await panel.status()
+    assert offline["target"] == failed["target"]
+    assert not offline["ready"] and offline["error"] == "testing"
+
+    wyoming.pcm = pcm
+    await provision(panel)
+    assert (await panel.finish())["ready"]
+    assert await hass.config_entries.async_reload(panel.entry.entry_id)
+    assert (await panel.status())["ready"]
+    assert len(wyoming.requests) == 2 and supervisor.mutations == []
+
+
+async def test_failed_synthesis_does_not_mark_a_replacement_wyoming_entry_unready(
+    hass, panel, supervisor, wyoming
+):
+    supervisor.seed_app()
+    pcm, wyoming.pcm = wyoming.pcm, b""
+    await provision(panel)
+    failed = await panel.finish("testing")
+    (original,) = wyoming_entries(hass)
+    await hass.config_entries.async_remove(original.entry_id)
+    wyoming.pcm = pcm
+    replacement = await add_wyoming(hass, wyoming)
+    assert await hass.config_entries.async_reload(panel.entry.entry_id)
+
+    current = await panel.status()
+    assert current["error"] is None and current["ready"]
+    assert current["target"] != failed["target"]
+    assert current["entity_id"] == tts_entity(hass, replacement)
 
 
 async def test_admin_can_change_assistant_during_installation(

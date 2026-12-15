@@ -11,6 +11,7 @@ class WeatherQuery:
     precipitation: str
     tonight: bool
     day_after: bool
+    current_precipitation: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -113,6 +113,7 @@ _CLOTHING = {
     "hot": "Жарко, одевайтесь легко.",
 }
 _PRECIPITATION = {"rain": "дождя", "snow": "снега", "storm": "грозы", "any": "осадков"}
+_PRECIPITATION_NAMES = {"rain": "дождь", "snow": "снег", "storm": "гроза", "any": "осадки"}
 _DIRECTIONS = ("северный", "северо-восточный", "восточный", "юго-восточный", "южный", "юго-западный", "западный", "северо-западный")
 _STRENGTH = {"light": "слабый", "moderate": "умеренный", "strong": "сильный", "very_strong": "очень сильный"}
 _SPEED_UNITS = {
@@ -142,7 +143,8 @@ def parse(sentence: str, today: date) -> WeatherQuery:
     part = next((name for name in reversed(_PARTS) if _PARTS[name][0] in text), None)
     span = "weekend" if "выходн" in text else "week" if "недел" in text.replace("понедельн", "") else None
     precipitation = "snow" if "снег" in text else "storm" if "гроз" in text else "rain" if any(stem in text for stem in ("дожд", "ливен", "ливн")) else "any"
-    return WeatherQuery(offset, part, span, precipitation, False, day_after)
+    current = "идет" in text.split() and offset in (None, 0) and part is None and span is None
+    return WeatherQuery(offset, part, span, precipitation, False, day_after, current)
 
 
 def _head(text: str) -> str:
@@ -161,14 +163,19 @@ def _day(day: date, today: date, query: WeatherQuery) -> str:
 
 
 def _when(time: datetime, now: datetime, query: WeatherQuery) -> str:
-    hour = time.hour
-    if hour == 0:
+    hour, minute = time.hour, time.minute
+    if hour == 0 and not minute:
         clock = "в полночь"
-    elif hour == 12:
+    elif hour == 12 and not minute:
         clock = "в полдень"
     else:
-        hour12 = hour % 12
-        number = "час" if hour12 == 1 else words(hour12) + (" часа" if 2 <= hour12 <= 4 else "")
+        hour12 = hour % 12 or 12
+        number = "час" if hour12 == 1 else words(hour12) + (" часа" if 2 <= hour12 <= 4 else " часов" if minute else "")
+        if minute:
+            digits = words(minute, "f")
+            if digits.endswith("одна"):
+                digits = digits.removesuffix("одна") + "одну"
+            number += f" {digits} {plural(minute, 'минуту', 'минуты', 'минут')}"
         period = "ночи" if hour < 5 else "утра" if hour < 12 else "дня" if hour < 17 else "вечера"
         clock = f"в {number} {period}"
     if time.date() == now.date() or (time.date() == now.date() + timedelta(days=1) and hour < 5 and now.hour >= 18):
@@ -240,9 +247,9 @@ def render(report: WeatherReport) -> str:
         pressure = _pressure(values["pressure"], values["units"]["pressure"])
         level = {"low": ", это ниже нормы", "high": ", это выше нормы"}.get(values["level"], "")
         return f"Давление {pressure}{level}."
+    if variant == "no_period":
+        return "На это время прогноза пока нет."
     if group == "wind":
-        if variant == "no_period":
-            return "На это время прогноза пока нет."
         label = "Сейчас" if variant == "current" else _label(values)
         if values["strength"] == "calm":
             text = "штиль"
@@ -272,11 +279,24 @@ def render(report: WeatherReport) -> str:
             return f"Сейчас {precip} нет."
         if variant == "ends":
             return f"{_head(condition)} закончится {_when(values['time'], now, query)}."
-        return f"{_head(condition)} пока не закончится, в прогнозе осадки без перерыва."
+        return f"Прогноз пока не показывает, когда закончится {condition}."
     if group in ("precip", "umbrella"):
         umbrella = group == "umbrella"
+        if variant == "not_now":
+            return f"Сейчас {precip} нет."
         if variant == "current":
-            return f"Да, возьмите зонт, сейчас {condition}." if umbrella else f"Да, {condition} идёт уже сейчас."
+            return f"Да, возьмите зонт, сейчас {condition}." if umbrella else f"Да, сейчас {condition}."
+        if variant == "ongoing":
+            yes = "Да, возьмите зонт: " if umbrella else "Да, "
+            return f"{yes}на этот час в прогнозе {condition}."
+        if variant == "past_period":
+            return f"{_label(values)} в прогнозе {condition}."
+        if variant == "precip_weekend":
+            if wet := ", ".join(_day(day, today, query) for day in values["wet_days"]):
+                return f"Да, {wet} в прогнозе {_PRECIPITATION_NAMES[query.precipitation]}."
+            if values["known"]:
+                return f"Нет, на выходных {precip} не ожидается."
+            return "На выходные пока нет данных об осадках."
         if variant == "window":
             if event := values["event"]:
                 condition = _CONDITIONS.get(event[1], event[1])
@@ -299,7 +319,9 @@ def render(report: WeatherReport) -> str:
         cold_day, cold = values["coolest"]
         text = f"Теплее всего будет {_day(hot_day, today, query)}, днём {_degrees(hot, unit)}, холоднее всего {_day(cold_day, today, query)}, {_degrees(cold, unit)}."
         wet = ", ".join(_day(day, today, query) for day in values["wet_days"])
-        return text + (f" Осадки ожидаются {wet}." if wet else " Без осадков.")
+        if wet:
+            return f"{text} Осадки ожидаются {wet}."
+        return f"{text} Без осадков." if values["dry"] else text
     if variant == "weekend":
         return " ".join(_daily(day, today, query, unit) for day in values["summaries"])
     if variant == "day":
@@ -326,8 +348,10 @@ def render(report: WeatherReport) -> str:
     if event == "ends":
         return f"{text} Осадки закончатся {_when(time, now, query)}."
     if event == "continues":
-        return f"{text} Осадки продлятся ещё долго."
+        return f"{text} Прогноз пока не показывает, когда закончатся осадки."
     if event == "starts":
         condition = _CONDITIONS.get(code, code)
         return f"{text} {_head(condition)} {_start(condition)} {_when(time, now, query)}."
-    return f"{text} Осадков не ожидается."
+    if event == "ongoing":
+        return f"{text} На этот час в прогнозе {_CONDITIONS.get(code, code)}."
+    return f"{text} Осадков не ожидается." if event == "none" else text

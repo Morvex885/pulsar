@@ -36,7 +36,6 @@ class PulsarPanel extends HTMLElement {
     this.voiceLive.setAttribute("aria-live", "polite");
     this.musicLive.setAttribute("aria-live", "polite");
     this.attachShadow({ mode: "open" }).append(link, this.page, this.voiceLive, this.musicLive);
-    this.frames = [];
     this.layout = new ResizeObserver(([entry]) => {
       // Та же граница, что у .home .detail в panel.css.
       const wide = entry.contentRect.width >= 840;
@@ -44,7 +43,6 @@ class PulsarPanel extends HTMLElement {
       this.wide = wide;
       if (this.settings && this.view === "home") this.render();
     });
-    this.sequence = 0;
     this.epoch = 0;
     this.localeEpoch = 0;
   }
@@ -59,14 +57,17 @@ class PulsarPanel extends HTMLElement {
     window.addEventListener("location-changed", this.locationChanged);
     if (this.hass) this.update();
   }
-  disconnectedCallback() {
-    if (this.dirty && !this.skip && !this.saving) {
+  rememberDraft() {
+    if (this.dirty && !this.discarded && !this.saving) {
       drafts.set(this.hass.connection, {
         entry: this.entryId, revision: this.revision, user: this.hass.user.id,
         view: this.view, arg: this.frame.arg, draft: this.draft,
         step: this.musicSetup?.step, defaultIsUri: this.musicSetup?.defaultIsUri,
       });
     }
+  }
+  disconnectedCallback() {
+    this.rememberDraft();
     this.layout.disconnect();
     window.removeEventListener("popstate", this.pop);
     window.removeEventListener("location-changed", this.locationChanged);
@@ -128,9 +129,6 @@ class PulsarPanel extends HTMLElement {
   get host() {
     return this.closest("ha-panel-custom");
   }
-  get frame() {
-    return this.frames.at(-1);
-  }
   get view() {
     return this.frame?.view ?? "home";
   }
@@ -144,6 +142,7 @@ class PulsarPanel extends HTMLElement {
     return this.draft != null && this.baseline !== JSON.stringify(this.draft);
   }
   changed() {
+    this.discarded = false;
     if (this.dirty) window.addEventListener("beforeunload", beforeUnload);
     else window.removeEventListener("beforeunload", beforeUnload);
   }
@@ -167,30 +166,43 @@ class PulsarPanel extends HTMLElement {
     if (view !== "home") params.set("view", view);
     return panelPath + (params.size ? `?${params}` : "");
   }
+  historyFrame(params) {
+    if (params.get("config_entry") !== this.queryEntry) return;
+    const frame = history.state?.pulsarScreen;
+    if (frame?.view === (params.get("view") || "home")) return frame;
+  }
   start() {
-    this.queryEntry = new URLSearchParams(location.search).get("config_entry");
+    const params = new URLSearchParams(location.search);
+    this.queryEntry = params.get("config_entry");
     this.entryId = this.queryEntry;
-    this.frames = [{ view: "home" }];
-    this.saving = this.skip = this.restoring = this.saved = false;
+    const view = params.get("view");
+    this.frame = this.historyFrame(params);
+    if (!this.frame) {
+      const frame = { view: view === "voice" ? "voice" : "home", index: 0, branch: Math.random() };
+      this.frame = frame;
+      if (view && view !== "voice") {
+        this.host.navigate(this.path("home"), { replace: true, data: { pulsarScreen: frame } });
+      } else {
+        history.replaceState({ ...history.state, pulsarScreen: frame }, "");
+      }
+    }
+    this.positions = [];
+    this.dialog?.close();
+    this.popPrompt = null;
+    this.saving = this.returning = this.saved = false;
     this.settings = null;
     this.voice?.close();
     this.voice = null;
     this.reset();
-    const view = new URLSearchParams(location.search).get("view");
-    // При возврате из настроек Assist HA может создать панель заново.
-    if (view === "voice") {
-      this.frames.push({ view, key: history.state?.pulsarScreen });
-    } else if (view) {
-      this.host.navigate(this.path("home"), { replace: true });
-    }
     this.render();
     this.refresh();
   }
   locationChanged = () => {
-    if (location.pathname !== panelPath || history.state?.dialog) return;
-    const params = new URLSearchParams(location.search);
-    if (params.get("config_entry") !== this.queryEntry || (!params.has("view") && this.view !== "home"))
-      this.start();
+    if (location.pathname !== panelPath || history.state?.dialog || !this.frame) return;
+    const frame = this.historyFrame(new URLSearchParams(location.search));
+    if (frame?.branch === this.frame.branch) return;
+    this.rememberDraft();
+    this.start();
   };
   install(data) {
     this.entryId = data.entry_id;
@@ -208,12 +220,14 @@ class PulsarPanel extends HTMLElement {
       if (this.draft && data.revision !== this.revision) {
         this.failure = "conflict";
       } else {
+        const initial = !this.settings;
         this.install(data);
         this.failure = null;
         if (!this.voice) {
           this.voice = new VoiceSetup(this);
           this.voice.load();
         }
+        if (initial) this.enter(false);
       }
     } catch (err) {
       if (token !== this.epoch) return;
@@ -244,61 +258,91 @@ class PulsarPanel extends HTMLElement {
     dialog.showModal();
     return result;
   }
+  confirmDiscard() {
+    return this.confirm(this.t("discard_title"), this.t("discard_body"), this.t("discard"));
+  }
   async leave() {
-    return (
-      !this.saving &&
-      (!this.dirty ||
-        (await this.confirm(this.t("discard_title"), this.t("discard_body"), this.t("discard"))))
-    );
+    if (this.saving || this.returning || this.popPrompt) return false;
+    if (!this.dirty) return true;
+    const frame = this.frame;
+    if (!(await this.confirmDiscard()) || !this.isConnected || this.frame !== frame) return false;
+    // Внешние ссылки вызывают leave() до того, как HA размонтирует редактор.
+    this.discarded = true;
+    return true;
   }
   async back() {
     if (!(await this.leave())) return;
     if (this.view === "home") {
       this.host.navigate(integration);
-    } else if (!this.frame.key) {
+    } else if (!this.frame.index) {
       this.host.navigate(this.path("home"), { replace: true });
     } else {
-      this.skip = true;
       history.back();
     }
   }
-  pop = () => {
+  rememberPosition() {
+    const buttons = this.page.querySelectorAll("button");
+    this.positions[this.frame.index] = {
+      scroll: this.page.scrollTop,
+      focus: Array.prototype.indexOf.call(buttons, this.shadowRoot.activeElement),
+    };
+  }
+  pop = async () => {
     if (location.pathname !== panelPath || history.state?.dialog || !this.frame) return;
-    const key = history.state?.pulsarScreen;
-    if (this.restoring && key === this.frame.key) {
-      this.restoring = false;
-      if (!this.saving) this.back();
+    const origin = this.frame;
+    let frame = this.historyFrame(new URLSearchParams(location.search));
+    if (frame?.branch !== origin.branch) {
+      this.locationChanged();
       return;
     }
-    if (this.view === "home" && !key) return;
-    if (key && key === this.frame.key) return;
-    const previous = this.frames.findIndex((frame) => frame.key === key);
-    if (previous < 0) {
-      this.start();
+    const delta = frame.index - origin.index;
+    if (this.returning) {
+      if (!delta) {
+        this.returning = false;
+        if (this.saved) history.back();
+      }
       return;
     }
-    if (!this.skip && (this.dirty || this.saving)) {
-      this.restoring = true;
-      history.forward();
+    if (!delta || this.popPrompt) return;
+    if (this.saving) {
+      this.returning = true;
+      history.go(-delta);
       return;
     }
-    this.skip = false;
-    this.frames.length = previous + 1;
-    this.enter();
+    if (this.dirty && !this.discarded) {
+      this.popPrompt = origin;
+      const confirmed = await this.confirmDiscard();
+      if (this.popPrompt !== origin) return;
+      this.popPrompt = null;
+      if (!this.isConnected || location.pathname !== panelPath) return;
+      // Пока открыт диалог, Back/Forward может изменить выбранную запись.
+      frame = this.historyFrame(new URLSearchParams(location.search));
+      if (frame?.branch !== origin.branch || frame.index === origin.index) return;
+      if (!confirmed) {
+        this.returning = true;
+        history.go(origin.index - frame.index);
+        return;
+      }
+    }
+    this.rememberPosition();
+    this.frame = frame;
+    if (this.settings) this.enter();
     if (this.saved) this.notice = "saved";
     this.saved = false;
     this.render();
-    this.page.scrollTop = this.frame.scroll ?? 0;
-    this.page.querySelectorAll("button")[this.frame.focus]?.focus({ preventScroll: true });
+    const position = this.positions[frame.index];
+    this.page.scrollTop = position?.scroll ?? 0;
+    this.page.querySelectorAll("button")[position?.focus]?.focus({ preventScroll: true });
   };
   async open(view, arg) {
     if (!(await this.leave())) return;
-    const frame = this.frame;
-    frame.scroll = this.page.scrollTop;
-    frame.focus = [...this.page.querySelectorAll("button")].indexOf(this.shadowRoot.activeElement);
-    const key = ++this.sequence;
-    if (!(await this.host.navigate(this.path(view), { data: { pulsarScreen: key } }))) return;
-    this.frames.push({ view, arg, key });
+    this.rememberPosition();
+    const origin = this.frame;
+    const frame = { view, arg, branch: origin.branch, index: origin.index + 1 };
+    if (!(await this.host.navigate(this.path(view), { data: { pulsarScreen: frame } }))) return;
+    if (!this.isConnected || this.frame !== origin) return;
+    this.positions.length = frame.index;
+    this.frame = frame;
     this.enter();
     this.render();
     this.page.scrollTop = 0;
@@ -321,7 +365,7 @@ class PulsarPanel extends HTMLElement {
     this.draft = saved.draft;
     this.changed();
   }
-  enter() {
+  enter(refreshEditor = true) {
     this.epoch++;
     this.reset();
     const { arg, view } = this.frame;
@@ -331,7 +375,7 @@ class PulsarPanel extends HTMLElement {
         this.musicSetup = new MusicSetup(this);
         if (!s.music_setup) this.musicSetup.edit(true);
         this.restoreDraft();
-        this.refresh();
+        if (refreshEditor) this.refresh();
         this.musicSetup.load();
         return;
       case "voice":
@@ -363,7 +407,7 @@ class PulsarPanel extends HTMLElement {
     }
     this.baseline = JSON.stringify(this.draft);
     this.restoreDraft();
-    this.refresh();
+    if (refreshEditor) this.refresh();
   }
   async save(action, values) {
     if (this.saving || this.failure === "not_applied") return;
@@ -388,8 +432,7 @@ class PulsarPanel extends HTMLElement {
           this.notice = "saved";
         } else {
           this.saved = true;
-          this.skip = true;
-          history.back();
+          if (!this.returning) history.back();
           return;
         }
       }

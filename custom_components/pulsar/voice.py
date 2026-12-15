@@ -27,6 +27,8 @@ VOICE = "ru_RU-alisa-medium"
 PORT = 10200
 READY_TIMEOUT = 120
 _WYOMING_ENTRY = "voice_wyoming_entry_id"
+_PENDING_REMOVE = "voice_pending_remove"
+_UNVERIFIED = "voice_unverified"
 
 
 @dataclass(slots=True)
@@ -63,8 +65,29 @@ def _assignments(hass, entity_ids):
     return engine_users, voice_users
 
 
-def _installation(hass, app):
-    connection = _connection(hass, app.hostname) if app else None
+def _pending_connection(hass, entry, pending):
+    owned_id = entry.data.get(_WYOMING_ENTRY)
+    if not pending or pending["entry_id"] != owned_id:
+        return None
+    connection = hass.config_entries.async_get_entry(owned_id)
+    if (
+        connection
+        and connection.domain == "wyoming"
+        and _matches_endpoint(connection, pending["host"], pending["port"])
+    ):
+        return connection
+    return None
+
+
+def _installation(hass, entry, app):
+    # Не удаляем подключение, заменённое между показом диалога и подтверждением.
+    if app:
+        connection = _connection(hass, app.hostname)
+        target = f"{app.slug}:{connection.entry_id if connection else ''}"
+    else:
+        pending = entry.data.get(_PENDING_REMOVE)
+        connection = _pending_connection(hass, entry, pending)
+        target = pending["target"] if connection else None
     entities = []
     if connection:
         entities = [
@@ -74,8 +97,6 @@ def _installation(hass, app):
             )
             if item.domain == "tts" and item.platform == "wyoming"
         ]
-    # Не удаляем подключение, заменённое между показом диалога и подтверждением.
-    target = f"{app.slug}:{connection.entry_id if connection else ''}" if app else None
     entity_id = next(
         (
             entity for entity in entities
@@ -84,7 +105,8 @@ def _installation(hass, app):
         None,
     )
     ready = (
-        connection is not None
+        app is not None
+        and connection is not None
         and app.state == "started"
         and connection.state is ConfigEntryState.LOADED
         and entity_id is not None
@@ -107,7 +129,7 @@ async def async_voice_status(hass: HomeAssistant, entry: ConfigEntry) -> dict:
         return {"stage": op.stage}
     try:
         app = await async_installed_app(await async_client(hass))
-        _, status = _installation(hass, app)
+        connection, status = _installation(hass, entry, app)
     except VoiceError as err:
         return {"stage": "unavailable", "error": str(err)}
     op = entry.runtime_data.get("voice")
@@ -118,7 +140,11 @@ async def async_voice_status(hass: HomeAssistant, entry: ConfigEntry) -> dict:
         error = None
     if status["ready"]:
         try:
-            _, status["language"] = _voice_engine(hass, status["entity_id"])
+            _, language = _voice_engine(hass, status["entity_id"])
+            unverified = entry.data.get(_UNVERIFIED)
+            if unverified and unverified == _test_identity(app, connection):
+                raise VoiceError("testing")
+            status["language"] = language
         except VoiceError as err:
             status["ready"] = False
             error = error or str(err)
@@ -166,15 +192,21 @@ async def _describe(hass, host):
         raise VoiceError("missing_voice")
 
 
-def _matches_endpoint(entry, host):
-    return entry.data.get("host") == host and entry.data.get("port") == PORT
+def _matches_endpoint(entry, host, port):
+    configured_host = entry.data.get("host")
+    return (
+        entry.data.get("port") == port
+        and isinstance(configured_host, str)
+        and bool(host)
+        and configured_host.casefold() == host.casefold()
+    )
 
 
 def _connections(hass, host):
     return [
         entry
         for entry in hass.config_entries.async_entries("wyoming", include_ignore=False)
-        if _matches_endpoint(entry, host)
+        if _matches_endpoint(entry, host, PORT)
     ]
 
 
@@ -235,7 +267,7 @@ async def _connect(hass, entry, host):
                     # Assist показывает имя сущности. Смена заголовка записи перезапускает Wyoming.
                     if created:
                         registry.async_update_entity(item.entity_id, name="Pulsar Alisa")
-                    return item.entity_id
+                    return connection, item.entity_id
             await asyncio.sleep(0.5)
 
 
@@ -280,28 +312,66 @@ async def _test_voice(hass, entity_id):
             raise VoiceError("testing")
 
 
-async def _remove(hass, entry, client, target):
-    app = await async_installed_app(client)
-    connection, status = _installation(hass, app)
-    if not app or status["target"] != target:
-        raise VoiceError("conflict")
-    if status["engine_users"]:
-        raise VoiceError("in_use")
-    await async_uninstall_app(client, app.slug)
+def _test_identity(app, connection):
+    return {
+        "slug": app.slug,
+        "version": app.version,
+        "host": app.hostname.casefold(),
+        "port": PORT,
+        "entry_id": connection.entry_id,
+    }
 
-    # Совпадения адреса недостаточно: Wyoming мог быть настроен вручную.
-    entries = hass.config_entries
-    if (owned_id := entry.data.get(_WYOMING_ENTRY)) is None:
+
+def _save(hass, entry, key, value):
+    if entry.data.get(key) == value:
         return
-    if (
-        connection
-        and connection.entry_id == owned_id
-        and entries.async_get_entry(owned_id) is connection
-        and _matches_endpoint(connection, app.hostname)
-    ):
-        await entries.async_remove(owned_id)
     data = dict(entry.data)
-    del data[_WYOMING_ENTRY]
+    if value is None:
+        del data[key]
+    else:
+        data[key] = value
+    hass.config_entries.async_update_entry(entry, data=data)
+
+
+async def _remove(hass, entry, client, target):
+    def checked_connection(app):
+        connection, status = _installation(hass, entry, app)
+        if not target or status["target"] != target:
+            raise VoiceError("conflict")
+        if status["engine_users"]:
+            raise VoiceError("in_use")
+        return connection
+
+    def confirm(app):
+        # Проверяем Assist после последнего запроса Supervisor, не уступая цикл перед удалением.
+        connection = checked_connection(app)
+        pending = None
+        # Совпадения адреса недостаточно: Wyoming мог быть настроен вручную.
+        if connection and connection.entry_id == entry.data.get(_WYOMING_ENTRY):
+            pending = {
+                "target": target,
+                "entry_id": connection.entry_id,
+                "host": app.hostname,
+                "port": PORT,
+            }
+        _save(hass, entry, _PENDING_REMOVE, pending)
+
+    app = await async_installed_app(client)
+    checked_connection(app)
+    if app:
+        await async_uninstall_app(client, app.slug, confirm)
+
+    entries = hass.config_entries
+    pending = entry.data.get(_PENDING_REMOVE)
+    if (connection := _pending_connection(hass, entry, pending)) is not None:
+        # Пока шёл запрос удаления, администратор мог назначить или заменить запись.
+        checked_connection(None)
+        await entries.async_remove(connection.entry_id)
+    data = dict(entry.data)
+    if pending and data.get(_WYOMING_ENTRY) == pending["entry_id"]:
+        del data[_WYOMING_ENTRY]
+    data.pop(_PENDING_REMOVE, None)
+    data.pop(_UNVERIFIED, None)
     entries.async_update_entry(entry, data=data)
 
 
@@ -311,11 +381,15 @@ async def _run(hass, entry, op):
         if op.action == "remove":
             await _remove(hass, entry, client, op.target)
         else:
-            host = await async_ensure_app(hass, client, op.progress)
+            app = await async_ensure_app(hass, client, op.progress)
             op.progress("connecting")
-            entity_id = await _connect(hass, entry, host)
+            connection, entity_id = await _connect(hass, entry, app.hostname)
             op.progress("testing")
+            # Не считаем синтез успешным, если проверка сорвалась или была отменена при reload.
+            _save(hass, entry, _UNVERIFIED, _test_identity(app, connection))
             await _test_voice(hass, entity_id)
+            _save(hass, entry, _UNVERIFIED, None)
+            _save(hass, entry, _PENDING_REMOVE, None)
     except VoiceError as err:
         op.error = str(err)
     except Exception:

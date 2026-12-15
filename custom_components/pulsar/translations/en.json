@@ -29,7 +29,7 @@
       "name": "Weather in another city",
       "description": "Get local weather from Open-Meteo with MET Norway as a backup.",
       "fields": {
-        "city": {"name": "City", "description": "Optionally add a region or country after a comma."},
+        "city": {"name": "City", "description": "Optionally add a region or country after a comma. For multiple matches, use a value from candidate_queries."},
         "period": {"name": "Period", "description": "Current conditions, daily or hourly forecast."},
         "day": {"name": "Day", "description": "Hourly only: 0 is today in the city, up to 6."}
       }

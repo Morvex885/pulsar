@@ -8,7 +8,7 @@ from ..models import WeatherQuery, WeatherReport
 _WHEN = (
     "[now|today|tomorrow|[the] day after tomorrow|[on] "
     "(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)] "
-    "[[this] (morning|afternoon|evening|night)|tonight]"
+    "[[this|in the|at] (morning|afternoon|evening|night)|tonight]"
 )
 _WEATHER_WHEN = f"({_WHEN}|[this|the] (weekend|week))"
 _PRECIP = "(rain|snow|thunderstorm[s]|precipitation)"
@@ -153,9 +153,9 @@ def render(report: WeatherReport) -> str:
         name = _PRESSURE_UNITS[unit][number != 1]
         level = {"low": ", below normal", "high": ", above normal"}.get(values["level"], "")
         return f"The air pressure is {number:.{digits}f} {name}{level}."
+    if variant == "no_period":
+        return "There is no forecast for that period yet."
     if group == "wind":
-        if variant == "no_period":
-            return "There is no forecast for that period yet."
         label = "Right now" if variant == "current" else _label(values)
         if values["strength"] == "calm":
             text = "calm"
@@ -187,8 +187,20 @@ def render(report: WeatherReport) -> str:
     if group in ("precip", "umbrella"):
         umbrella = group == "umbrella"
         yes = "Yes, take an umbrella: " if umbrella else "Yes, "
+        if variant == "not_now":
+            return f"No {precip} right now."
         if variant == "current":
             return f"{yes}{condition} has already started."
+        if variant == "ongoing":
+            return f"{yes}the forecast shows {condition} for the current hour."
+        if variant == "past_period":
+            return f"{_label(values)}: the forecast shows {condition}."
+        if variant == "precip_weekend":
+            if wet := ", ".join(_day(day, today, query) for day in values["wet_days"]):
+                return f"Yes, the forecast shows {precip} {wet}."
+            if values["known"]:
+                return f"No, the weekend forecast shows no {precip}."
+            return f"There is no weekend forecast for {precip} yet."
         if variant == "window":
             if event := values["event"]:
                 return f"{yes}{_CONDITIONS.get(event[1], event[1])} will start {_when(event[0], now, query)}."
@@ -210,7 +222,9 @@ def render(report: WeatherReport) -> str:
         cold_day, cold = values["coolest"]
         text = f"It will be warmest {_day(hot_day, today, query)} at {_degrees(hot, unit)}, and coolest {_day(cold_day, today, query)} at {_degrees(cold, unit)}."
         wet = ", ".join(_day(day, today, query) for day in values["wet_days"])
-        return text + (f" Precipitation is expected {wet}." if wet else " No precipitation is expected.")
+        if wet:
+            return f"{text} Precipitation is expected {wet}."
+        return f"{text} No precipitation is expected." if values["dry"] else text
     if variant == "weekend":
         return " ".join(_daily(day, today, query, unit) for day in values["summaries"])
     if variant == "day":
@@ -238,7 +252,9 @@ def render(report: WeatherReport) -> str:
     if event == "ends":
         return f"{text} Precipitation will stop {_when(time, now, query)}."
     if event == "continues":
-        return f"{text} Precipitation will continue for a while."
+        return f"{text} The forecast does not show when precipitation will stop yet."
     if event == "starts":
         return f"{text} {_head(_CONDITIONS.get(code, code))} will start {_when(time, now, query)}."
-    return f"{text} No precipitation is expected."
+    if event == "ongoing":
+        return f"{text} The forecast shows {_CONDITIONS.get(code, code)} for the current hour."
+    return f"{text} No precipitation is expected." if event == "none" else text

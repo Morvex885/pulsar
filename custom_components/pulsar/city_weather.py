@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -24,6 +25,8 @@ from .language import language_code
 _LOGGER = logging.getLogger(__name__)
 
 _GEOCODING = "https://geocoding-api.open-meteo.com/v1/search"
+_GEOCODING_ID = "https://geocoding-api.open-meteo.com/v1/get"
+_CITY_ID = re.compile(r"geonames:([1-9][0-9]{0,9})")
 _OPEN_METEO = "https://api.open-meteo.com/v1/forecast"
 _MET = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
 _USER_AGENT = "Pulsar https://github.com/Morvex885/pulsar"
@@ -36,6 +39,7 @@ _MET_MAX_LOCATIONS = 32
 _MET_DEFAULT_TTL = timedelta(minutes=10)
 _MET_REQUESTS_PER_SECOND = 19
 _MIN_UTC = datetime.min.replace(tzinfo=UTC)
+_HOUR = timedelta(hours=1)
 _UNITS = {
     "temperature": "°C",
     "wind_speed": "m/s",
@@ -50,7 +54,7 @@ _OPEN_CURRENT = {
     "apparent_temperature": "apparent_temperature",
     "weather_code": "condition",
     "relative_humidity_2m": "humidity",
-    "surface_pressure": "pressure",
+    "pressure_msl": "pressure",
     "wind_speed_10m": "wind_speed",
     "wind_direction_10m": "wind_bearing",
     "precipitation": "precipitation",
@@ -67,6 +71,9 @@ _OPEN_FIELDS = {
         "wind_speed_10m_max": "wind_speed",
     },
 }
+_OPEN_DAILY_HOURLY = (
+    "temperature_2m", "weather_code", "wind_speed_10m", "precipitation_probability", "precipitation",
+)
 _WMO = {
     0: "clear sky",
     1: "mainly clear",
@@ -109,10 +116,12 @@ _NAME_PUNCTUATION = str.maketrans("’‐‑", "'--")
 
 
 def valid_city(city: str) -> bool:
-    """Проверить, что запрос содержит одно название с необязательным регионом."""
+    """Проверить название с необязательным регионом или идентификатор варианта."""
     if not isinstance(city, str):
         return False
     city = city.strip()
+    if _CITY_ID.fullmatch(city):
+        return True
     if not 1 <= len(city) <= 100 or city.count(",") > 1:
         return False
     for part in city.split(","):
@@ -173,6 +182,11 @@ def _location(record: dict) -> dict:
     }
 
 
+def _is_city(record: dict) -> bool:
+    feature = record.get("feature_code")
+    return not isinstance(feature, str) or feature.startswith("PPL")
+
+
 def _select_city(body: object, city: str) -> tuple[dict | None, dict | None]:
     if not isinstance(body, dict) or body.get("error"):
         return None, {"error": "unavailable"}
@@ -187,8 +201,7 @@ def _select_city(body: object, city: str) -> tuple[dict | None, dict | None]:
         if not isinstance(record, dict):
             malformed = True
             continue
-        feature = record.get("feature_code")
-        if isinstance(feature, str) and not feature.startswith("PPL"):
+        if not _is_city(record):
             continue
         location = _location(record)
         if not location.get("name"):
@@ -214,28 +227,41 @@ def _select_city(body: object, city: str) -> tuple[dict | None, dict | None]:
         return None, {"error": "unavailable" if malformed else "city_not_found"}
     if len(matches) == 1:
         return next(iter(matches.values())), None
-    locations = [_location(record) for record in matches.values()]
-    labels = [", ".join(dict.fromkeys(location.values())) for location in locations]
-    candidates = []
-    for record, location, label in zip(matches.values(), locations, labels, strict=True):
-        if labels.count(label) > 1 and (county := _label(record.get("admin2"))):
-            label = ", ".join(dict.fromkeys((location["name"], county, *location.values())))
-        if label not in candidates:
-            candidates.append(label)
-        if len(candidates) == 3:
+    choices = []
+    for ident, record in matches.items():
+        if type(ident) is int and 0 < ident < 10**10:
+            location = _location(record)
+            choices.append((location, ", ".join(dict.fromkeys(location.values())), record, ident))
+    base_labels = [label for _, label, _, _ in choices]
+    labels = [
+        ", ".join(dict.fromkeys((location["name"], county, *location.values())))
+        if base_labels.count(label) > 1 and (county := _label(record.get("admin2"))) else label
+        for location, label, record, _ in choices
+    ]
+    queries = {}
+    for (_, _, _, ident), label in zip(choices, labels, strict=True):
+        if labels.count(label) > 1:
+            label = f"{label} (GeoNames {ident})"
+        queries[label] = f"geonames:{ident}"
+        if len(queries) == 3:
             break
-    return None, {"error": "ambiguous_city", "candidates": candidates}
+    if not queries:
+        return None, {"error": "unavailable"}
+    return None, {"error": "ambiguous_city", "candidates": list(queries), "candidate_queries": queries}
+
+
+def _open_hour_value(column: object, index: int) -> int | float | None:
+    if isinstance(column, list) and index < len(column):
+        return _number(column[index])
+    return None
 
 
 def _open_values(section: dict, fields: dict, index: int | None = None) -> dict:
     row = {}
     for source, target in fields.items():
-        value = section.get(source)
-        if index is not None:
-            if not isinstance(value, list) or index >= len(value):
-                continue
-            value = value[index]
-        if (value := _number(value)) is not None:
+        column = section.get(source)
+        value = _number(column) if index is None else _open_hour_value(column, index)
+        if value is not None:
             if target == "condition":
                 if (condition := _WMO.get(value)) is not None:
                     row[target] = condition
@@ -292,6 +318,75 @@ def _open_rows(body: object, period: str, day: int, now: datetime) -> list[dict]
                 continue
         rows.setdefault(instant, {"time": local.isoformat(), **values})
     return [rows[instant] for instant in sorted(rows)[:25]] if valid else None
+
+
+def _day_start(day: date, zone: tzinfo) -> datetime:
+    return datetime.combine(day, time.min, zone).astimezone(UTC)
+
+
+def _open_dst_daily(body: object, now: datetime) -> list[dict] | None:
+    section = _object(_object(body).get("hourly"))
+    times = section.get("time")
+    if _object(body).get("error") or not isinstance(times, list):
+        return None
+    samples = {}
+    groups = defaultdict(list)
+    today = now.date()
+    last = today + timedelta(days=6)
+    for index, value in enumerate(times):
+        instant = _open_time(value, False)
+        if instant is None or instant in samples:
+            continue
+        samples[instant] = index
+        local_day = instant.astimezone(now.tzinfo).date()
+        if today <= local_day <= last:
+            groups[local_day].append(instant)
+
+    rows = []
+    for day, instants in sorted(groups.items()):
+        row = {"time": day.isoformat()}
+        for variable, high, low in (
+            ("temperature_2m", "temperature", "templow"),
+            ("wind_speed_10m", "wind_speed", None),
+            ("precipitation_probability", "precipitation_probability", None),
+            ("weather_code", "condition", None),
+        ):
+            column = section.get(variable)
+            values = [
+                value for instant in instants
+                if (value := _open_hour_value(column, samples[instant])) is not None
+                and (high != "condition" or value in _WMO)
+            ]
+            if values:
+                maximum = max(values)
+                row[high] = _WMO[maximum] if high == "condition" else maximum
+                if low is not None:
+                    row[low] = min(values)
+
+        start = _day_start(day, now.tzinfo)
+        end = _day_start(day + timedelta(days=1), now.tzinfo)
+        hours, remainder = divmod(end - start, _HOUR)
+        if remainder or len(instants) != hours or any(
+            start + i * _HOUR not in samples for i in range(hours)
+        ):
+            row["partial"] = True
+        else:
+            column = section.get("precipitation")
+            total = 0
+            # Open-Meteo отмечает осадки концом часа, включая полночь следующих суток.
+            for i in range(1, hours + 1):
+                index = samples.get(start + i * _HOUR)
+                rain = None if index is None else _open_hour_value(column, index)
+                if rain is None or rain < 0:
+                    break
+                total += rain
+            else:
+                if _number(total) is not None:
+                    row["precipitation"] = total
+
+        if len(row) > 1 + ("partial" in row):
+            rows.append(row)
+    return rows or None
 
 
 @dataclass(slots=True)
@@ -380,8 +475,8 @@ def _coverage(points: list[_Point]) -> list[tuple[datetime, datetime]]:
 def _daily_met_row(
     day: date, zone: tzinfo, points: list[_Point], coverage: list[tuple[datetime, datetime]]
 ) -> dict:
-    start = datetime.combine(day, time.min, zone).astimezone(UTC)
-    end = datetime.combine(day + timedelta(days=1), time.min, zone).astimezone(UTC)
+    start = _day_start(day, zone)
+    end = _day_start(day + timedelta(days=1), zone)
     noon = datetime.combine(day, time(12), zone).astimezone(UTC)
     row = {"time": day.isoformat()}
     temperatures = [point.values["temperature"] for point in points if "temperature" in point.values]
@@ -453,14 +548,15 @@ def _retry_at(value: str | None, now: datetime) -> datetime:
 
 
 class _OpenMeteoLimit:
-    def __init__(self, url: str) -> None:
-        self._url = url
+    def __init__(self) -> None:
         self._active = 0
         self._attempts: deque[float] = deque(maxlen=_OPEN_METEO_REQUESTS_PER_MINUTE)
         self._retry_at = _MIN_UTC
 
     @asynccontextmanager
-    async def request(self, client: ClientSession, params: dict) -> AsyncIterator[ClientResponse | None]:
+    async def request(
+        self, client: ClientSession, url: str, params: dict
+    ) -> AsyncIterator[ClientResponse | None]:
         if self._active == _OPEN_METEO_CONCURRENT_REQUESTS or dt_util.utcnow() < self._retry_at:
             yield None
             return
@@ -471,7 +567,7 @@ class _OpenMeteoLimit:
         self._attempts.append(tick)
         self._active += 1
         try:
-            async with client.get(self._url, params=params, timeout=_TIMEOUT, allow_redirects=False) as response:
+            async with client.get(url, params=params, timeout=_TIMEOUT, allow_redirects=False) as response:
                 if response.status == 429:
                     self._retry_at = max(
                         self._retry_at, _retry_at(response.headers.get("Retry-After"), dt_util.utcnow())
@@ -502,8 +598,8 @@ class CityWeather:
     def __init__(self, hass: HomeAssistant) -> None:
         self._hass = hass
         # При перегрузке прогноза геокодирование должно работать для резерва MET Norway.
-        self._open_geocoding = _OpenMeteoLimit(_GEOCODING)
-        self._open_forecast = _OpenMeteoLimit(_OPEN_METEO)
+        self._open_geocoding = _OpenMeteoLimit()
+        self._open_forecast = _OpenMeteoLimit()
         self._met_cache: dict[tuple[str, str], _MetCache] = {}
         self._met_retry_at = _MIN_UTC
         self._met_attempts = deque(maxlen=_MET_REQUESTS_PER_SECOND)
@@ -522,20 +618,34 @@ class CityWeather:
 
     async def _async_weather(self, city: str, period: str, day: int, language: str) -> dict:
         client = async_get_clientsession(self._hass)
+        language = language_code(language)
+        selected = _CITY_ID.fullmatch(city)
+        if selected:
+            ident = int(selected[1])
+            url, params = _GEOCODING_ID, {"id": ident, "language": language}
+        else:
+            url, params = _GEOCODING, {"name": city, "language": language, "count": 10, "format": "json"}
         try:
-            async with self._open_geocoding.request(client, {
-                "name": city,
-                "language": language_code(language),
-                "count": 10,
-                "format": "json",
-            }) as response:
+            async with self._open_geocoding.request(client, url, params) as response:
+                if selected and response is not None and response.status == 400:
+                    return {"error": "city_not_found"}
                 if response is None or response.status != 200:
                     return {"error": "unavailable"}
-                record, error = _select_city(await read_json(response), city)
+                body = await read_json(response)
+                if selected:
+                    record = _object(body)
+                    if record.get("id") != ident or record.get("error"):
+                        return {"error": "unavailable"}
+                    if not _is_city(record):
+                        return {"error": "city_not_found"}
+                    if not _label(record.get("name")):
+                        return {"error": "unavailable"}
+                else:
+                    record, error = _select_city(body, city)
+                    if error is not None:
+                        return error
         except _HTTP_ERRORS:
             return {"error": "unavailable"}
-        if error is not None:
-            return error
         latitude = _number(record.get("latitude"))
         longitude = _number(record.get("longitude"))
         timezone = record.get("timezone")
@@ -549,25 +659,36 @@ class CityWeather:
         ):
             return {"error": "unavailable"}
 
+        now = dt_util.utcnow().astimezone(zone)
+        today = now.date()
+        # Open-Meteo использует текущее смещение на всём диапазоне.
+        dst_daily = period == "daily" and any(
+            datetime.combine(today + timedelta(days=i), time.min, zone).utcoffset() != now.utcoffset()
+            for i in range(8)
+        )
+        section = "hourly" if dst_daily else period
+        fields = _OPEN_DAILY_HOURLY if dst_daily else _OPEN_FIELDS[period]
         params = {
             "latitude": latitude,
             "longitude": longitude,
             "timezone": timezone,
             "forecast_days": 7,
             "wind_speed_unit": "ms",
-            "timeformat": "iso8601" if period == "daily" else "unixtime",
-            period: ",".join(_OPEN_FIELDS[period]),
+            "timeformat": "iso8601" if section == "daily" else "unixtime",
+            section: ",".join(fields),
         }
+        if section == "hourly":
+            params["past_days"] = 1
+            params["forecast_days"] = 8 if dst_daily else day + 2
         rows = None
         try:
-            async with self._open_forecast.request(client, params) as response:
+            async with self._open_forecast.request(client, _OPEN_METEO, params) as response:
                 if response is not None:
                     if 400 <= response.status < 500:
                         return {"error": "unavailable"}
                     if response.status == 200:
                         body = await read_json(response)
-                        now = dt_util.utcnow().astimezone(zone)
-                        rows = _open_rows(body, period, day, now)
+                        rows = _open_dst_daily(body, now) if dst_daily else _open_rows(body, period, day, now)
         except (*_HTTP_ERRORS, OverflowError):
             pass
         source = "open_meteo"
@@ -576,7 +697,6 @@ class CityWeather:
             if not points:
                 return {"error": "unavailable"}
             source = "met_no"
-            now = dt_util.utcnow().astimezone(zone)
             rows = _met_rows(points, period, day, now)
         if not rows:
             return {"error": "no_forecast"}

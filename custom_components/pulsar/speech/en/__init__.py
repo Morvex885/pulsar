@@ -37,7 +37,7 @@ PROMPTS = {
     "music_ask": 'No Music Assistant player is known at the microphone. If no target is named, ask for a room or player; do not guess.',
     "music_confirm": 'Do not report success without a tool result.',
     "home_weather": 'weather at home',
-    "city_weather": 'only for an explicitly named city. If ambiguous, ask for a region or country',
+    "city_weather": 'only for an explicitly named city. If ambiguous, ask which of the candidates the user meant and pass its candidate_queries value as city',
     "exchange_rate": (
         "exchange rates and conversions, not retail quotes. Omit quote unless the target "
         "currency was explicitly named. Respect source and published_for. If asked about "

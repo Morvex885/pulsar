@@ -25,11 +25,12 @@ SKILLS = {
 
 
 def render_response(template: Template, answer: str, sentence: str, language: str) -> str:
-    return template.async_render(
+    rendered = template.async_render(
         {"answer": answer, "sentence": sentence, "language": language},
         limited=True,
         parse_result=False,
     ).strip()
+    return rendered or answer
 
 
 def with_response(handler: Handler, template: Template) -> Handler:
@@ -41,7 +42,7 @@ def with_response(handler: Handler, template: Template) -> Handler:
         try:
             return render_response(
                 template, answer, trigger["sentence"], trigger.get("language", "ru")
-            ) or answer
+            )
         except TemplateError:
             return answer
 

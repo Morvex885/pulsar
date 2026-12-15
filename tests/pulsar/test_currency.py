@@ -10,6 +10,7 @@ from aiohttp import ClientError, ClientTimeout
 from homeassistant.auth.permissions.const import CAT_ENTITIES, POLICY_READ
 from homeassistant.auth.permissions.entities import ENTITY_ENTITY_IDS
 from homeassistant.components.conversation import async_converse
+from homeassistant.components.conversation.agent_manager import get_agent_manager
 from homeassistant.core import Context, SupportsResponse
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt
@@ -103,6 +104,11 @@ def sensor_source(hass, sensor):
         ),
         (CONVERT_RUB, TOMORROW, "Двести иен — это сто двадцать рублей по курсу ЦБ."),
         (CONVERT_RUB, TODAY, "Двести иен — это сто двадцать три рубля по курсу ЦБ."),
+        (
+            request("convert", "1,04 доллара в рублях"),
+            TODAY,
+            "1,04 доллара — это девяносто семь рублей двадцать шесть копеек по курсу ЦБ.",
+        ),
         (
             RATE_TOMORROW,
             TOMORROW,
@@ -202,6 +208,21 @@ async def test_original_answers_after_entity_rename(
             english_request("convert", "Convert 1.5 yen to rubles"),
             TODAY,
             "1.5 yen is 92 kopecks at the Bank of Russia rate.",
+        ),
+        (
+            english_request("convert", "Convert one point five yen to rubles"),
+            TODAY,
+            "1.5 yen is 92 kopecks at the Bank of Russia rate.",
+        ),
+        (
+            english_request("convert", "Convert one point zero four US dollars to rubles"),
+            TODAY,
+            "1.04 US dollars is 97 rubles and 26 kopecks at the Bank of Russia rate.",
+        ),
+        (
+            english_request("convert", "Convert point zero five yen to rubles"),
+            TODAY,
+            "0.05 yen is 3 kopecks at the Bank of Russia rate.",
         ),
         (
             english_request("convert_rub", "How many rubles is a dollar?"),
@@ -331,6 +352,123 @@ async def test_english_currency_routes_through_assist(hass, sensor):
             expected
         )
     assert (await say("Put the books in the cupboard", "en"))["response_type"] == "error"
+
+
+@pytest.mark.parametrize(
+    ("sentence", "language", "expected"),
+    [
+        ("курс иены в рублях", "ru", RATE_CURRENT),
+        (
+            "двести иен в рублях",
+            "ru",
+            "Двести иен — это сто двадцать три рубля по курсу ЦБ.",
+        ),
+        (
+            "двести иен это сколько рублей",
+            "ru",
+            "Двести иен — это сто двадцать три рубля по курсу ЦБ.",
+        ),
+        (
+            "Exchange rate for yen in rubles",
+            "en",
+            "100 yen at the Bank of Russia rate — 61 rubles and 25 kopecks, "
+            "1 ruble and 25 kopecks more than the previous rate.",
+        ),
+    ],
+)
+async def test_currency_does_not_skip_matching_automation(
+    hass, sensor, sentence, language, expected
+):
+    hass.states.async_set(sensor.entity_id, "on", {"Date": TODAY, "Valute": VALUTE})
+    entry = MockConfigEntry(
+        domain=DOMAIN, options={"currency": True, "rates_sensor": sensor.id}
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+
+    automation = AsyncMock(return_value=None)
+    unsubscribe = get_agent_manager(hass).register_trigger([sentence], automation)
+    try:
+        result = await async_converse(hass, sentence, None, Context(), language=language)
+        assert result.as_dict()["response"]["speech"]["plain"]["speech"] == expected
+        automation.assert_awaited_once()
+    finally:
+        unsubscribe()
+
+
+async def test_russian_conversion_requires_czech_qualifier_for_crowns(hass, sensor):
+    rates = {**VALUTE, "CZK": {"Value": 18.704, "Previous": 18.704, "Nominal": 1}}
+    hass.states.async_set(sensor.entity_id, "on", {"Date": TODAY, "Valute": rates})
+    entry = MockConfigEntry(
+        domain=DOMAIN, options={"currency": True, "rates_sensor": sensor.id}
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+
+    result = await async_converse(
+        hass, "один доллар в чешских кронах", None, Context(), language="ru"
+    )
+    assert result.as_dict()["response"]["speech"]["plain"]["speech"] == (
+        "Один доллар — это пять чешских крон по курсу ЦБ."
+    )
+    for sentence in (
+        "один доллар в кронах",
+        "Хватит ли ста тысяч рублей на покупку за тысячу долларов?",
+    ):
+        result = await async_converse(hass, sentence, None, Context(), language="ru")
+        assert result.as_dict()["response"]["response_type"] == "error"
+
+
+@pytest.mark.parametrize(
+    ("trigger", "expected"),
+    [
+        (request("convert", "минус пять долларов в евро"), UNKNOWN),
+        (request("convert", "−5 долларов в евро"), UNKNOWN),
+        (request("convert_rub", "-0,5 доллара это сколько рублей"), UNKNOWN),
+        (english_request("convert", "Convert minus five dollars to euros"), UNKNOWN_EN),
+        (english_request("convert", "Convert -5 dollars to euros"), UNKNOWN_EN),
+        (english_request("convert_rub", "How many rubles is −.5 dollars?"), UNKNOWN_EN),
+        (english_request("convert", "Convert one point dollars to euros"), UNKNOWN_EN),
+        (english_request("convert", "Convert one point twenty dollars to euros"), UNKNOWN_EN),
+        (english_request("convert", "Convert one point five point two dollars to euros"), UNKNOWN_EN),
+        (
+            request("convert", "пять долларов в евро"),
+            "Пять долларов — это четыре целых семь десятых евро по курсу ЦБ.",
+        ),
+        (
+            english_request("convert", "Convert five dollars to euros"),
+            "5 US dollars is 4.7 euros at the Bank of Russia rate.",
+        ),
+    ],
+)
+async def test_conversion_rejects_negative_and_malformed_amounts(hass, sensor, trigger, expected):
+    hass.states.async_set(sensor.entity_id, "on", {"Date": TODAY, "Valute": VALUTE})
+    handler = await load_currency(
+        hass, MockConfigEntry(domain=DOMAIN, options={"rates_sensor": sensor.id})
+    )
+    assert await handler(trigger, Context()) == expected
+
+
+@pytest.mark.parametrize(
+    ("trigger", "expected"),
+    [
+        (
+            ALL_TODAY,
+            "По курсу ЦБ два доллара — сто восемьдесят семь рублей четыре копейки.",
+        ),
+        (
+            english_request("all", "Exchange rates today"),
+            "Bank of Russia rates: 2 US dollars — 187 rubles and 4 kopecks.",
+        ),
+    ],
+)
+async def test_cbr_summary_names_nominal(hass, sensor, trigger, expected):
+    rates = {"USD": {"Value": 187.04, "Previous": 187.04, "Nominal": 2}}
+    hass.states.async_set(sensor.entity_id, "on", {"Date": TODAY, "Valute": rates})
+    handler = await load_currency(
+        hass, MockConfigEntry(domain=DOMAIN, options={"rates_sensor": sensor.id})
+    )
+    assert await handler(trigger, Context()) == expected
 
 
 async def test_local_currency_requires_read_access_to_sensor(hass, sensor):
@@ -951,6 +1089,22 @@ async def test_table_selected_sensor_rename_and_unavailability(hass, sensor, mon
         (
             request("convert", "1,5 тысячи долларов в евро", "1,5 тысячи долларов"),
             "Тысяча пятьсот долларов — это тысяча двести евро по данным сенсора.",
+        ),
+        (
+            request("convert", "1 миллион 200 тысяч долларов в евро"),
+            "Миллион двести тысяч долларов — это девятьсот шестьдесят тысяч евро по данным сенсора.",
+        ),
+        (
+            request("convert", "1 млн двести тыс. долларов в евро"),
+            "Миллион двести тысяч долларов — это девятьсот шестьдесят тысяч евро по данным сенсора.",
+        ),
+        (
+            request("convert", "1\u202f500 долларов в евро"),
+            "Тысяча пятьсот долларов — это тысяча двести евро по данным сенсора.",
+        ),
+        (
+            request("convert", "Ноль тысяч долларов в евро"),
+            "Ноль долларов — это ноль евро по данным сенсора.",
         ),
         (
             english_request("convert", "Convert zero euros to US dollars"),

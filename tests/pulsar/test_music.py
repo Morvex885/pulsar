@@ -16,6 +16,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.util.dt import utcnow
 from pytest_homeassistant.common import MockConfigEntry
 
+from custom_components.pulsar import ratings
 from custom_components.pulsar.const import DOMAIN
 from custom_components.pulsar.music_setup import resolve_player, speakers
 from custom_components.pulsar.settings import music_setup_defaults
@@ -399,7 +400,11 @@ def rating_effects(actions):
     return [(action, data) for _, action, data in actions.calls if action != "get_queue"]
 
 
-async def test_music_setup_like_rechecks_renamed_event_and_ignores_duplicates(hass, music_setup_ratings):
+async def test_music_setup_like_rechecks_renamed_event_and_ignores_duplicates(
+    hass, music_setup_ratings, monkeypatch
+):
+    tick = 100.0
+    monkeypatch.setattr(ratings, "monotonic", lambda: tick)
     entry, actions, (pa, pb, _), (event, unsupported) = music_setup_ratings
     registry = er.async_get(hass)
     registry.async_update_entity(event, new_entity_id="event.renamed_rating")
@@ -425,6 +430,16 @@ async def test_music_setup_like_rechecks_renamed_event_and_ignores_duplicates(ha
         ("den_speaker_led_show", {"effect": "", "color": "#00FF44", "seconds": 2}),
         ("den_speaker_clock_show_face", {"face": "Love", "seconds": 2}),
     ]
+    effects = rating_effects(actions)
+    actions.calls.clear()
+    tick += ratings.DEDUP_SECONDS - 0.1
+    setup_emit(hass, renamed, stamp=stamp + timedelta(seconds=1))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert not actions.calls
+    tick += 0.2
+    setup_emit(hass, renamed, stamp=stamp + timedelta(seconds=3))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert rating_effects(actions) == effects
     last = hass.states.get(renamed).state
     actions.calls.clear()
     assert await hass.config_entries.async_reload(entry.entry_id)

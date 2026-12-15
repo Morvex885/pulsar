@@ -11,6 +11,7 @@ from homeassistant.components.persistent_notification.helpers import (
     _async_get_or_create_notifications,
 )
 from homeassistant.config_entries import SOURCE_USER, SOURCE_ZEROCONF, ConfigEntryState
+from homeassistant.core import Context
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.service import async_get_all_descriptions
@@ -19,6 +20,7 @@ from homeassistant.helpers.translation import async_get_translations
 from homeassistant.loader import async_get_integration
 from pytest_homeassistant.common import MockConfigEntry
 
+from custom_components.pulsar import currency
 from custom_components.pulsar.const import DOMAIN, NAME, NOTIFIED_VERSION
 from custom_components.pulsar.settings import (
     SettingsError,
@@ -184,6 +186,71 @@ async def test_actions_during_source_change(hass):
         )
         assert result == {"error": "not_available"}
         read.assert_not_called()
+
+
+async def test_builtin_rates_recover_immediately_after_invalid_publication_date(
+    hass, aioclient_mock,
+):
+    entry = MockConfigEntry(domain=DOMAIN, options={"currency": True, "rates_builtin": True})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    url = "https://www.cbr-xml-daily.ru/daily_json.js"
+    valute = {"USD": {"Value": 93.52, "Nominal": 1}}
+
+    async def query():
+        return await hass.services.async_call(
+            DOMAIN, "exchange_rate", {"base": "USD"}, blocking=True, return_response=True,
+        )
+
+    aioclient_mock.get(url, json={"Date": "2026-02-30", "Valute": valute})
+    assert await query() == {"error": "unavailable"}
+    assert aioclient_mock.call_count == 1
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(url, json={"Date": "2026-02-28T11:30:00+03:00", "Valute": valute})
+    result = await query()
+    assert result["converted"] == 93.52
+    assert result["published_for"] == "2026-02-28"
+    assert aioclient_mock.call_count == 1
+
+
+@pytest.mark.parametrize("change", ["while_reading", "reload", "while_processing", None])
+async def test_currency_fallback_uses_only_current_configuration(hass, change):
+    entry = MockConfigEntry(domain=DOMAIN, options={
+        "currency": True, "rates_builtin": True, "llm_agent": "conversation.fallback",
+    })
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    handler = await currency.async_load(hass, entry)
+    rates = currency.sensor_rates({"base": "USD", "rates": {"RUB": 93.52}})
+    trigger = {
+        "sentence": "Convert two pesos to RUB!",
+        "id": "convert",
+        "phrase_language": "en",
+        "language": "en",
+    }
+
+    def disable_fallback():
+        hass.config_entries.async_update_entry(entry, options={**entry.options, "llm_agent": None})
+
+    async def read(_context):
+        if change == "while_reading":
+            disable_fallback()
+        elif change == "reload":
+            assert await hass.config_entries.async_reload(entry.entry_id)
+        return rates
+
+    async def process(*args, **kwargs):
+        if change == "while_processing":
+            disable_fallback()
+        return {"response": {"speech": {"plain": {"speech": "Which peso?"}}}}
+
+    with (
+        patch.object(entry.runtime_data["rates"], "async_rates", side_effect=read),
+        patch.object(currency, "async_action", side_effect=process) as action,
+    ):
+        answer = await handler(trigger, Context())
+    assert answer == ("Which peso?" if change is None else "I couldn't identify the currency.")
+    assert action.await_count == int(change not in ("while_reading", "reload"))
 
 
 async def test_native_translations(hass):

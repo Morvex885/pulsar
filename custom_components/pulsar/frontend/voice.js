@@ -88,6 +88,7 @@ export class VoiceSetup {
 
   stopAudio() {
     if (!this.audio) return;
+    clearTimeout(this.audio.timer);
     this.audio.controller.abort();
     this.audio.context.close();
     this.audio = null;
@@ -105,18 +106,23 @@ export class VoiceSetup {
     try {
       // Для мобильных браузеров разблокируем звук прямо в обработчике нажатия.
       const context = new AudioContext();
-      this.audio = { context, controller, playing: false };
+      const timer = setTimeout(() => {
+        this.stopAudio();
+        this.audioError = true;
+        this.panel.render();
+      }, 60000);
+      this.audio = { context, controller, timer, playing: false };
       const resumed = context.resume();
       this.panel.render();
       await resumed;
       if (controller.signal.aborted) return;
-      const { path } = await this.panel.hass.callApi("POST", "tts_get_url", {
+      const post = await this.panel.hass.callApiRaw("POST", "tts_get_url", {
         engine_id: status.entity_id, language: status.language, options: { voice: status.model },
         message: "Привет! Я Алиса. Вот так звучит мой голос.", cache: false,
-      });
-      const response = await fetch(path, {
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(60000)]),
-      });
+      }, undefined, controller.signal);
+      if (!post.ok) throw Error();
+      const { path } = await post.json();
+      const response = await fetch(path, { signal: controller.signal });
       if (!response.ok) throw Error();
       const buffer = await context.decodeAudioData(await response.arrayBuffer());
       if (controller.signal.aborted) return;
@@ -129,6 +135,7 @@ export class VoiceSetup {
         this.panel.render();
       };
       source.start();
+      clearTimeout(timer);
       this.audio.playing = true;
     } catch {
       if (controller.signal.aborted) return;

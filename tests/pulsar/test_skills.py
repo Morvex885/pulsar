@@ -89,7 +89,7 @@ async def test_weather_and_rates_toggle_independently(hass):
     humidity = "Влажность на улице шестьдесят четыре процента."
     conversion = "Двести иен — это сто двадцать три рубля по курсу ЦБ."
     assert await say("какая влажность на улице") == humidity
-    assert calls == ["daily", "hourly"]
+    assert not calls
     english, russian = await asyncio.gather(
         say("What's the humidity outside?", "en"),
         say("What's the humidity outside?", "ru"),
@@ -105,7 +105,7 @@ async def test_weather_and_rates_toggle_independently(hass):
     assert await say("двести иен это сколько рублей") == conversion
     assert (await say("курс иены в рублях")).startswith("Сто иен по курсу ЦБ — ")
     assert await say("какая влажность на улице") != humidity
-    assert calls.count("daily") == calls.count("hourly") == 4
+    assert not calls
 
 
 async def test_custom_response_and_reset(hass, hass_ws_client):
@@ -136,9 +136,8 @@ async def test_custom_response_and_reset(hass, hass_ws_client):
     client = await hass_ws_client()
 
     async def say(text=question, language="ru"):
-        start = len(calls)
         result = await async_converse(hass, text, None, Context(), language=language)
-        assert calls[start:] == ["daily", "hourly"]
+        assert not calls
         return result.as_dict()["response"]["speech"]["plain"]["speech"]
 
     await client.send_json_auto_id(
@@ -550,6 +549,37 @@ async def test_assist_discards_an_in_flight_result_after_access_changes(hass, sk
         assert not (await _tool(api, _HOME, period="hourly", day=1)).error
 
 
+@pytest.mark.parametrize("change", ["reload", "unload"])
+async def test_local_response_is_discarded_after_unload(hass, skill_sources, change):
+    entry = await _load_skills(hass, skill_sources, responses={"weather": "Старый прогноз"})
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(call):
+        started.set()
+        await release.wait()
+        return await skill_sources.forecasts(call)
+
+    hass.services.async_register(
+        "weather", "get_forecasts", delayed, supports_response=SupportsResponse.ONLY
+    )
+
+    async def ask():
+        result = await async_converse(hass, "прогноз погоды на завтра", None, Context(), language="ru")
+        return result.as_dict()["response"]["speech"]["plain"]["speech"]
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        result = tasks.create_task(ask())
+        await started.wait()
+        if change == "reload":
+            assert await hass.config_entries.async_reload(entry.entry_id)
+        else:
+            assert await hass.config_entries.async_unload(entry.entry_id)
+        release.set()
+    assert result.result() != "Старый прогноз"
+    if change == "reload":
+        assert await ask() == "Старый прогноз"
+
+
 class _PipelineAgent(conversation.AbstractConversationAgent):
     supported_languages = ["ru", "en"]
 
@@ -633,13 +663,13 @@ async def test_skills_through_text_assist_pipeline(
             True, "Влажность на улице шестьдесят четыре процента."
         )
         assert not agent.calls
-        assert [period for period, _ in skill_sources.calls] == ["daily", "hourly"]
+        assert not skill_sources.calls
 
         assert await run(_PURCHASE) == (False, "Хватит: 93520 RUB.")
         assert agent.calls == [(_RATES, {"base": "USD", "quote": "RUB", "amount": 1000, "when": "today"})]
         assert await run(_RUN) == (False, "Сухой час: 2026-12-16T11:00:00+00:00.")
         assert agent.calls[1:] == [(_HOME, {"period": "hourly", "day": 1})]
-        assert [period for period, _ in skill_sources.calls] == ["daily", "hourly", "hourly"]
+        assert [period for period, _ in skill_sources.calls] == ["hourly"]
     finally:
         conversation.async_unset_agent(hass, agent_entry)
 

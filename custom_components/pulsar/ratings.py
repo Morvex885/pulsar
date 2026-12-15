@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntry, ConfigEntryState
@@ -72,7 +73,7 @@ class Ratings:
             last[binding] = stamp
             if state.attributes.get("event_type") != "like":
                 return
-            now = asyncio.get_running_loop().time()
+            now = monotonic()
             if self.busy or now < self.until:
                 return
             stations = self.music.rating_stations()

@@ -17,6 +17,7 @@ from custom_components.pulsar.city_weather import CityWeather, valid_city
 from custom_components.pulsar.weather_units import convert_weather, display_units
 
 _GEOCODING = "https://geocoding-api.open-meteo.com/v1/search"
+_GEOCODING_ID = "https://geocoding-api.open-meteo.com/v1/get"
 _OPEN = "https://api.open-meteo.com/v1/forecast"
 _MET = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
 
@@ -107,7 +108,10 @@ class _HTTP:
         assert timeout.total == 4
         self.calls.append((url, params, headers))
         assert self.responses[url], f"Unexpected request: {url}"
-        return self.responses[url].popleft()
+        response = self.responses[url].popleft()
+        if callable(response.body):
+            response.body = response.body(params)
+        return response
 
     def fallback(self, place=None):
         self.reply(_GEOCODING, {"results": [place or _place()]})
@@ -137,7 +141,8 @@ def test_valid_city(name):
     "name",
     [None, "", "   ", "A" * 101, "47.1, 15.2", "Paris, 75001", "7 Main Street",
      "https://example.com", "www.example.invalid", "example.com", "example.ru", "Paris/France", "Paris,",
-     "Paris, France, Europe", "---", "... , City", "New\nYork", "A@B"],
+     "Paris, France, Europe", "---", "... , City", "New\nYork", "A@B",
+     "geonames:0", "geonames:0123", "geonames:１２３", "geonames:12345678901"],
 )
 async def test_invalid_city_never_contacts_provider(hass, http, name):
     service = CityWeather(hass)
@@ -191,18 +196,65 @@ async def test_ambiguity_labels_are_limited_and_distinct(hass, http, exact):
         _place(id=5, name="Paris Hill", admin1="Maine", country="United States"),
     ]
     http.reply(_GEOCODING, {"results": records})
-    assert await CityWeather(hass).async_weather("Paris", "hourly", 0, "en") == {
-        "error": "ambiguous_city",
-        "candidates": [f"{name}, Île-de-France, France", f"{name}, Texas, United States", f"{name}, Ontario, Canada"],
+    first = await CityWeather(hass).async_weather("Paris", "hourly", 0, "en")
+    queries = {
+        f"{name}, Île-de-France, France": "geonames:1",
+        f"{name}, Texas, United States": "geonames:2",
+        f"{name}, Ontario, Canada": "geonames:3",
     }
+    assert first == {"error": "ambiguous_city", "candidates": list(queries), "candidate_queries": queries}
     assert [url for url, *_ in http.calls] == [_GEOCODING]
+
+
+@pytest.mark.parametrize("same_county", [False, True])
+async def test_city_choices_round_trip_when_region_cannot_disambiguate(hass, http, clock, same_county):
+    first = _place(id=101, admin1="Texas", admin2="Lamar", country="United States", latitude=33.66)
+    second = _place(
+        id=102, admin1="Texas", admin2="Lamar" if same_county else "Collin", country="United States",
+        latitude=33.18,
+    )
+    service = CityWeather(hass)
+    http.reply(_GEOCODING, {"results": [first, second]})
+    choices = await service.async_weather("Paris", "current", 0, "en")
+    labels = (
+        ["Paris, Lamar, Texas, United States (GeoNames 101)", "Paris, Lamar, Texas, United States (GeoNames 102)"]
+        if same_county else ["Paris, Lamar, Texas, United States", "Paris, Collin, Texas, United States"]
+    )
+    assert choices["error"] == "ambiguous_city"
+    assert choices["candidates"] == labels
+    assert [url for url, *_ in http.calls] == [_GEOCODING]
+
+    for label, place in zip(labels, (first, second), strict=True):
+        query = choices["candidate_queries"][label]
+        assert valid_city(query)
+        http.reply(_GEOCODING_ID, place)
+        http.reply(_OPEN, {"current": {"time": int(clock[0].timestamp()), "temperature_2m": 14}})
+        result = await service.async_weather(query, "current", 0, "ru-RU")
+        assert result["rows"][0]["temperature"] == 14
+        assert http.calls[-2] == (_GEOCODING_ID, {"id": place["id"], "language": "ru"}, None)
+        assert http.calls[-1][1]["latitude"] == place["latitude"]
+
+
+@pytest.mark.parametrize(
+    "body,status,error",
+    [
+        ({"error": True, "reason": "not found"}, 400, "city_not_found"),
+        (_place(id=101, feature_code="PCLI"), 200, "city_not_found"),
+        (_place(id=102), 200, "unavailable"),
+        (None, 503, "unavailable"),
+    ],
+)
+async def test_invalid_city_choices_do_not_call_forecast(hass, http, body, status, error):
+    http.reply(_GEOCODING_ID, body, status=status)
+    assert await CityWeather(hass).async_weather("geonames:101", "current", 0, "en") == {"error": error}
+    assert [url for url, *_ in http.calls] == [_GEOCODING_ID]
 
 
 async def test_current_city_prefers_normalized_exact_match_and_only_allowed_fields(hass, http, clock):
     http.reply(_GEOCODING, {"results": [_place(name="Санкт-Петербург Южный"), _place(name="Санкт-Петербург")]})
     http.reply(_OPEN, {"current": {
         "time": _epoch("2026-03-28T23:30:00"), "temperature_2m": 7, "apparent_temperature": 5,
-        "relative_humidity_2m": 0, "surface_pressure": 1014, "weather_code": 0,
+        "relative_humidity_2m": 0, "pressure_msl": 1014, "surface_pressure": 840, "weather_code": 0,
         "wind_speed_10m": 2.5, "wind_direction_10m": 175, "precipitation": 0,
         "private": "ignored",
     }})
@@ -219,7 +271,7 @@ async def test_current_city_prefers_normalized_exact_match_and_only_allowed_fiel
         (_GEOCODING, {"name": "санкт‑петербург, France", "language": "ru", "count": 10, "format": "json"}, None),
         (_OPEN, {"latitude": 48.856612, "longitude": -2.352298, "timezone": "Europe/Paris",
                  "forecast_days": 7, "wind_speed_unit": "ms", "timeformat": "unixtime",
-                 "current": "temperature_2m,apparent_temperature,weather_code,relative_humidity_2m,surface_pressure,"
+                 "current": "temperature_2m,apparent_temperature,weather_code,relative_humidity_2m,pressure_msl,"
                             "wind_speed_10m,wind_direction_10m,precipitation"}, None),
     ]
 
@@ -233,9 +285,10 @@ async def test_full_city_name_without_accents_beats_prefix_matches(hass, http, c
 
 
 async def test_daily_iso_dates_stay_on_calendar_days(hass, http, clock):
+    clock[0] = _time("2026-03-29T22:30:00")
     http.reply(_GEOCODING, {"results": [_place()]})
     http.reply(_OPEN, {"daily": {
-        "time": ["2026-03-28", "2026-03-29", "invalid", "2026-04-04", "2026-04-05"],
+        "time": ["2026-03-29", "2026-03-30", "invalid", "2026-04-05", "2026-04-06"],
         "temperature_2m_max": [17, 15, 20, 10, 30],
         "temperature_2m_min": [8, 2, 10, 0, 10],
         "precipitation_sum": [None, 0.9], "precipitation_probability_max": [7, 45],
@@ -243,9 +296,9 @@ async def test_daily_iso_dates_stay_on_calendar_days(hass, http, clock):
     }})
     result = await CityWeather(hass).async_weather("Paris", "daily", 0, "en")
     assert result["rows"] == [
-        {"time": "2026-03-29", "temperature": 15, "templow": 2, "condition": "thunderstorm",
+        {"time": "2026-03-30", "temperature": 15, "templow": 2, "condition": "thunderstorm",
          "precipitation": 0.9, "precipitation_probability": 45, "wind_speed": 5},
-        {"time": "2026-04-04", "temperature": 10, "templow": 0, "condition": "freezing fog"},
+        {"time": "2026-04-05", "temperature": 10, "templow": 0, "condition": "freezing fog"},
     ]
     _, params, _ = http.calls[-1]
     assert params["timeformat"] == "iso8601"
@@ -254,6 +307,87 @@ async def test_daily_iso_dates_stay_on_calendar_days(hass, http, clock):
         "weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,"
         "precipitation_probability_max,wind_speed_10m_max"
     )
+
+
+def _fixed_offset_hours(params, utc_midnight):
+    """Диапазон, который API строит от полуночи с фиксированным смещением."""
+    first = -24 * params.get("past_days", 0)
+    return [utc_midnight + timedelta(hours=i) for i in range(first, 24 * params["forecast_days"])]
+
+
+@pytest.mark.parametrize(
+    "now,midnight,day,expected_date,start_offset,end_offset,length",
+    [
+        ("2026-10-24T11:00:00", "2026-10-23T22:00:00", 6, "2026-10-30", "+01:00", "+01:00", 24),
+        ("2026-10-25T05:00:00", "2026-10-24T23:00:00", 0, "2026-10-25", "+02:00", "+01:00", 25),
+    ],
+)
+async def test_hourly_fetches_both_ends_of_fixed_offset_window(
+    hass, http, clock, now, midnight, day, expected_date, start_offset, end_offset, length,
+):
+    clock[0] = _time(now)
+    http.reply(_GEOCODING, {"results": [_place()]})
+
+    def forecast(params):
+        instants = _fixed_offset_hours(params, _time(midnight))
+        return {"hourly": {
+            "time": [int(instant.timestamp()) for instant in instants],
+            "pressure_msl": [1013] * len(instants),
+            "surface_pressure": [840] * len(instants),
+        }}
+
+    http.reply(_OPEN, forecast)
+    result = await CityWeather(hass).async_weather("Paris", "hourly", day, "en")
+    rows = result["rows"]
+    assert len(rows) == length
+    assert rows[0]["time"] == f"{expected_date}T00:00:00{start_offset}"
+    assert rows[-1]["time"] == f"{expected_date}T23:00:00{end_offset}"
+    assert {row["pressure"] for row in rows} == {1013}
+    assert "pressure_msl" in http.calls[-1][1]["hourly"].split(",")
+    assert "surface_pressure" not in http.calls[-1][1]["hourly"].split(",")
+
+
+@pytest.mark.parametrize(
+    "date,utc_start,length,fixed_midnight,gap",
+    [
+        ("2026-03-29", "2026-03-28T23:00:00", 23, "2026-03-28T22:00:00", False),
+        ("2026-10-25", "2026-10-24T22:00:00", 25, "2026-10-24T23:00:00", False),
+        ("2026-10-25", "2026-10-24T22:00:00", 25, "2026-10-24T23:00:00", True),
+    ],
+)
+async def test_daily_reaggregates_dst_from_local_hours_with_exact_rain_boundary(
+    hass, http, clock, date, utc_start, length, fixed_midnight, gap,
+):
+    start = _time(utc_start)
+    hour = timedelta(hours=1)
+    end = start + length * hour
+    clock[0] = start + 5 * hour
+    http.reply(_GEOCODING, {"results": [_place()]})
+
+    def forecast(params):
+        assert "daily" not in params
+        instants = [
+            instant for instant in _fixed_offset_hours(params, _time(fixed_midnight))
+            if not gap or instant != start + 10 * hour
+        ]
+        return {"hourly": {
+            "time": [int(instant.timestamp()) for instant in instants],
+            "temperature_2m": [-9 if t == start else 32 if t == end - hour else
+                               7 if start < t < end else 99 for t in instants],
+            "weather_code": [95 if t == end - hour else 0 for t in instants],
+            "wind_speed_10m": [3] * len(instants),
+            "precipitation_probability": [45] * len(instants),
+            "precipitation": [1 if start < t <= end else 99 for t in instants],
+        }}
+
+    http.reply(_OPEN, forecast)
+    result = await CityWeather(hass).async_weather("Paris", "daily", 0, "en")
+    assert len(result["rows"]) == 7
+    assert result["rows"][0] == {
+        "time": date, "temperature": 32, "templow": -9, "condition": "thunderstorm",
+        "wind_speed": 3, "precipitation_probability": 45,
+        **({"partial": True} if gap else {"precipitation": length}),
+    }
 
 
 @pytest.mark.parametrize(
@@ -511,6 +645,38 @@ async def test_both_forecasts_unavailable_without_retry(hass, http, status, body
     http.reply(_MET, body, status=status)
     assert await CityWeather(hass).async_weather("Paris", "current", 0, "en") == {"error": "unavailable"}
     assert [url for url, *_ in http.calls] == [_GEOCODING, _OPEN, _MET]
+
+
+async def test_met_coalesces_failed_in_flight_refresh_but_retries_next_request(hass, http, clock, monkeypatch):
+    service = CityWeather(hass)
+    entered, release, waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    http.fallback()
+    http.reply(_MET, status=503, entered=entered, release=release)
+    tasks = [asyncio.create_task(service.async_weather("Paris", "current", 0, "en"))]
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        (cache,) = service._met_cache.values()
+        acquire = cache.lock.acquire
+
+        async def signal_waiter():
+            waiting.set()
+            return await acquire()
+
+        monkeypatch.setattr(cache.lock, "acquire", signal_waiter)
+        http.fallback(_place(latitude=48.856699, longitude=-2.35225))
+        tasks.append(asyncio.create_task(service.async_weather("Paris", "current", 0, "en")))
+        await asyncio.wait_for(waiting.wait(), timeout=2)
+    finally:
+        release.set()
+        results = await asyncio.gather(*tasks)
+
+    assert results == [{"error": "unavailable"}, {"error": "unavailable"}]
+    assert [url for url, *_ in http.calls].count(_MET) == 1
+    http.fallback()
+    http.reply(_MET, _series(_point(clock[0], 11)))
+    result = await service.async_weather("Paris", "current", 0, "en")
+    assert result["rows"][0]["temperature"] == 11
+    assert [url for url, *_ in http.calls].count(_MET) == 2
 
 
 async def test_met_coalesces_in_flight_requests_and_revalidates_expired_body(hass, http, clock):

@@ -82,7 +82,10 @@ TOOLS = {
         SkillTool("home_weather", "weather", "Weather at home only, in local time.", _WEATHER_FIELDS),
         SkillTool(
             "city_weather", "weather", "Weather in an explicitly named city, in city time.",
-            {p.Required("city", description="City name, optionally followed by comma and region or country"): str,
+            {p.Required("city", description=(
+                "City name, optionally followed by comma and region or country. "
+                "After clarification, use the selected value from candidate_queries."
+            )): str,
              **_WEATHER_FIELDS},
         ),
         SkillTool(
