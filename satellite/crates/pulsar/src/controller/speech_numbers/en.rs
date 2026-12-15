@@ -1,4 +1,4 @@
-use super::{Clock, Grammar, Kind, Token, combine_tens, word_at};
+use super::{Clock, Grammar, Kind, Literal, Token, combine_tens, word_at};
 
 pub(super) const GRAMMAR: Grammar = Grammar {
     kind,
@@ -145,7 +145,49 @@ fn minutes(tokens: &[Token<'_>], i: usize) -> Option<(i32, usize)> {
     Some((minute, len))
 }
 
+fn meridiem(hour: u8, suffix: &str) -> Option<u8> {
+    if !(1..=12).contains(&hour) {
+        return None;
+    }
+    match suffix {
+        "am" | "a.m" => Some(hour % 12),
+        "pm" | "p.m" => Some(hour % 12 + 12),
+        _ => None,
+    }
+}
+
+fn duration_unit(word: &str) -> bool {
+    matches!(
+        word.strip_suffix('s').unwrap_or(word),
+        "second" | "minute" | "hour" | "day" | "week" | "month" | "year"
+    )
+}
+
+fn continues_duration(tokens: &[Token<'_>], i: usize) -> bool {
+    // «two and a half hours», «two and three quarter hours», но не «two and it's sunny».
+    for token in tokens.iter().skip(i).take(4) {
+        let word = token.word.as_ref();
+        if duration_unit(word) {
+            return true;
+        }
+        if token.boundary()
+            || !(matches!(word, "a" | "half" | "quarter" | "quarters" | "more")
+                || super::kind(token) == Kind::Number)
+        {
+            break;
+        }
+    }
+    false
+}
+
 fn clock(tokens: &[Token<'_>], i: usize) -> Option<(Clock, usize)> {
+    let token = tokens.get(i)?;
+    if let Some(Literal::Clock(Clock(hour, minute))) = token.literal() {
+        if token.boundary() {
+            return None;
+        }
+        return Some((Clock(meridiem(hour, word_at(tokens, i + 1))?, minute), 2));
+    }
     let (hour @ 0..=23, hour_len) = cardinal(tokens, i)? else {
         return None;
     };
@@ -169,15 +211,11 @@ fn clock(tokens: &[Token<'_>], i: usize) -> Option<(Clock, usize)> {
     };
     if matches!(suffix, "am" | "pm" | "a.m" | "p.m") {
         // Не начинать новые часы с минут неподдерживаемой фразы «thirteen oh five AM».
-        if !(1..=12).contains(&hour) || kind(previous) == Kind::Number {
+        if i > 0 && !tokens[i - 1].boundary() && super::kind(&tokens[i - 1]) == Kind::Number {
             return None;
         }
-        let afternoon = matches!(suffix, "pm" | "p.m");
         return Some((
-            Clock(
-                (hour % 12 + if afternoon { 12 } else { 0 }) as u8,
-                minute as u8,
-            ),
+            Clock(meridiem(hour as u8, suffix)?, minute as u8),
             end + 1 - i,
         ));
     }
@@ -187,10 +225,8 @@ fn clock(tokens: &[Token<'_>], i: usize) -> Option<(Clock, usize)> {
         matches!(previous, "it's" | "it’s") || pair && word_at(tokens, i - 2) == "it";
     if !(exact_time || conversational && minute_len > 0)
         || hour == 1 && ignored_one(tokens, i)
-        || matches!(
-            suffix.trim_end_matches('s'),
-            "second" | "minute" | "hour" | "day" | "week" | "month" | "year"
-        )
+        || duration_unit(suffix)
+        || suffix == "and" && !tokens[end].boundary() && continues_duration(tokens, end + 1)
         || !matches!(kind(suffix), Kind::Other | Kind::Bridge)
         || before_boundary && tokens.get(end).is_some_and(|t| t.literal().is_some())
     {

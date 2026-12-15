@@ -329,14 +329,12 @@ impl Grammar {
     fn recognize<'a>(&self, tokens: &[Token<'a>], i: usize) -> Option<(Value<'a>, usize)> {
         let (negative, start) = match (self.kind)(word_at(tokens, i)) {
             Kind::Sign { negative } if !tokens[i].boundary() => (negative, i + 1),
-            _ => {
-                if let Some((clock, len)) = (self.clock)(tokens, i) {
-                    return Some((Value::Time(clock), len));
-                }
-                (false, i)
-            }
+            _ => (false, i),
         };
         let prefix = start - i;
+        if !negative && let Some((clock, len)) = (self.clock)(tokens, start) {
+            return Some((Value::Time(clock), prefix + len));
+        }
         if let Some((value, len)) = (self.cardinal)(tokens, start) {
             let value = if value == 1 && len == 1 && (self.ignored_one)(tokens, start) {
                 Value::Ignore
@@ -488,6 +486,9 @@ mod tests {
             ("двадцать одну минуту", vec!["21"]),
             ("Сейчас двадцать один час ноль пять минут", vec!["21:05"]),
             ("Сейчас 21 час 5 минут.", vec!["21:05"]),
+            ("Сейчас плюс девять часов пять минут", vec!["09:05"]),
+            ("Сейчас минус девять часов пять минут", vec!["-9", "5"]),
+            ("плюс", vec![]),
             ("Время 9:05.", vec!["09:05"]),
             ("Температура -12,5, потом 7.5.", vec!["-12.5", "7.5"]),
             ("плюс два градуса, минус двадцать три", vec!["2", "-23"]),
@@ -511,6 +512,15 @@ mod tests {
             ("двадцать one and twenty два", vec!["20", "1", "20", "2"]),
             ("twenty. Five one-off one-10", vec!["20", "5"]),
             ("It is nine oh five PM", vec!["21:05"]),
+            ("The time is 9:05 PM", vec!["21:05"]),
+            ("9:05", vec!["09:05"]),
+            ("12:05 a.m., 12:05 p.m.", vec!["00:05", "12:05"]),
+            ("9:05. PM", vec!["09:05"]),
+            ("13 five PM", vec!["13", "5"]),
+            ("13, five PM", vec!["13", "17:00"]),
+            ("The wait time is two and a half hours", vec!["2"]),
+            ("The time is two.", vec!["02:00"]),
+            ("The time is two and it's sunny", vec!["02:00"]),
             ("It’s twenty-one zero five", vec!["21:05"]),
             ("The time is nine fifty-nine", vec!["09:59"]),
             ("It's zero o'clock", vec!["00:00"]),
