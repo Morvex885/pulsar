@@ -19,8 +19,12 @@ use std::process::{Command, ExitCode};
 use std::sync::Mutex;
 
 use pulsar_core::Timers;
+use pulsar_core::i18n::{init_from_env, language};
 use pulsar_media::{Channel, Mixer, PlayId, PlayState, PlayerEvent, spawn};
 use tokio::signal::unix::{SignalKind, signal};
+
+#[path = "messages/player_probe.rs"]
+mod messages;
 
 #[allow(unsafe_code)]
 mod sys {
@@ -46,10 +50,10 @@ fn restore() {
     };
     if let Some((ctl, raw)) = g.take() {
         match ctl.write_integers(MASTER, &raw) {
-            Ok(()) => println!("mixer restored raw={raw:?}"),
+            Ok(()) => println!("{}", messages::restored(language(), raw)),
             Err(rc) => println!(
-                "mixer restore raw={raw:?} failed: {}",
-                pulsar_alsa::strerror(rc)
+                "{}",
+                messages::restore_failed(language(), raw, pulsar_alsa::strerror(rc))
             ),
         }
     }
@@ -82,7 +86,7 @@ fn amixer() {
         .arg(format!("amixer -c0 cget name='{MASTER}' | grep ': values'"))
         .status();
     if let Err(e) = rc {
-        println!("amixer: {e}");
+        println!("{}", messages::amixer_error(language(), e));
     }
 }
 
@@ -155,10 +159,8 @@ impl Probe {
         match key {
             Key::Announce => {
                 println!(
-                    "[{:6.2}] == ANNOUNCE [{}, {}/announce.flac], duck music",
-                    self.ts(),
-                    self.announce,
-                    self.http
+                    "{}",
+                    messages::announce(language(), self.ts(), &self.announce, &self.http)
                 );
                 self.player.set_channel_gain(Channel::Music, self.duck);
                 let urls = vec![
@@ -168,30 +170,36 @@ impl Probe {
                 self.announce_id = Some(self.player.play(Channel::Announce, urls));
             }
             Key::Pause => {
-                println!("[{:6.2}] == pause MUSIC", self.ts());
+                println!("{}", messages::pause(language(), self.ts()));
                 self.player.pause(Channel::Music);
                 self.timers.set(Key::Resume, 1000);
             }
             Key::Resume => {
                 println!(
-                    "[{:6.2}] == resume MUSIC (state {})",
-                    self.ts(),
-                    sname(self.player.state(Channel::Music))
+                    "{}",
+                    messages::resume(
+                        language(),
+                        self.ts(),
+                        sname(self.player.state(Channel::Music))
+                    )
                 );
                 self.player.resume(Channel::Music);
             }
             Key::HttpsStop => {
                 println!(
-                    "[{:6.2}] https state after 5 s: {} -> stop()",
-                    self.ts(),
-                    sname(self.player.state(Channel::Music))
+                    "{}",
+                    messages::https_stop(
+                        language(),
+                        self.ts(),
+                        sname(self.player.state(Channel::Music))
+                    )
                 );
                 self.player.stop(Channel::Music);
                 self.timers.set(Key::ExitAfterStop, 500);
             }
             Key::ExitAfterDone | Key::ExitAfterStop => return Step::Exit,
             Key::Timeout => {
-                println!("[{:6.2}] TIMEOUT", self.ts());
+                println!("{}", messages::timeout(language(), self.ts()));
                 return Step::Exit;
             }
         }
@@ -207,15 +215,14 @@ impl Probe {
                 } else {
                     "ANNOUNCE"
                 };
-                println!("[{:6.2}] state {name} -> {}", self.ts(), sname(s));
+                println!("{}", messages::state(language(), self.ts(), name, sname(s)));
                 return Step::Continue;
             }
             PlayerEvent::MusicStarted { .. } => {
                 self.saw_state = true;
                 println!(
-                    "[{:6.2}] state MUSIC -> {}",
-                    self.ts(),
-                    sname(PlayState::Playing)
+                    "{}",
+                    messages::state(language(), self.ts(), "MUSIC", sname(PlayState::Playing))
                 );
                 return Step::Continue;
             }
@@ -226,25 +233,25 @@ impl Probe {
             // A working player reports LOADING before any list ends; the degraded one (dlopen or
             // gst_init failed, logged) fails every play() at once.
             if !self.saw_state {
-                println!("player init failed");
+                println!("{}", messages::player_init_failed(language()));
                 return Step::InitFailed;
             }
-            println!("[{:6.2}] music done ok={ok}", self.ts());
+            println!("{}", messages::music_done(language(), self.ts(), ok));
             self.phase_http();
         } else if id == self.announce_id {
-            println!("[{:6.2}] announce done ok={ok}, unduck", self.ts());
+            println!("{}", messages::announce_done(language(), self.ts(), ok));
             self.player.set_channel_gain(Channel::Music, self.gain);
             self.timers.set(Key::Pause, 500);
         } else if id == self.tone_id {
-            println!("[{:6.2}] http mp3 done ok={ok}", self.ts());
+            println!("{}", messages::http_tone_done(language(), self.ts(), ok));
             println!("[{:6.2}] == HTTP 404 {}/missing.flac", self.ts(), self.http);
             let url = format!("{}/missing.flac", self.http);
             self.missing_id = Some(self.player.play(Channel::Music, vec![url]));
         } else if id == self.missing_id {
-            println!("[{:6.2}] missing done ok={ok} (expect 0)", self.ts());
+            println!("{}", messages::missing_done(language(), self.ts(), ok));
             self.phase_https();
         } else if id == self.https_id {
-            println!("[{:6.2}] https done ok={ok}", self.ts());
+            println!("{}", messages::https_done(language(), self.ts(), ok));
             self.timers.set(Key::ExitAfterDone, 300);
         }
         Step::Continue
@@ -252,12 +259,10 @@ impl Probe {
 }
 
 fn main() -> ExitCode {
+    init_from_env();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 4 {
-        eprintln!(
-            "usage: {} <music_uri> <announce_file> <http_base> [https_url]",
-            args[0]
-        );
+        eprintln!("{}", messages::usage(language(), &args[0]));
         return ExitCode::from(2);
     }
     sys::init_media_env();
@@ -278,16 +283,15 @@ fn main() -> ExitCode {
         .flatten();
     let orig_raw = ctl.as_ref().and_then(read_raw);
     if !mx.available() || (!software && (ctl.is_none() || orig_raw.is_none())) {
-        println!("mixer unavailable: no volume cap, not playing");
+        println!("{}", messages::no_cap(language()));
         return ExitCode::FAILURE;
     }
     println!(
-        "[{:6.2}] mixer volume {:.3} raw={orig_raw:?}",
-        ts(),
-        mx.volume()
+        "{}",
+        messages::volume(language(), ts(), mx.volume(), orig_raw)
     );
     if orig_raw.is_some_and(|raw| raw.contains(&0)) {
-        println!("master muted (raw 0): not playing");
+        println!("{}", messages::master_muted(language()));
         return ExitCode::SUCCESS;
     }
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -296,7 +300,7 @@ fn main() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(e) => {
-            println!("runtime: {e}");
+            println!("{}", messages::runtime(language(), e));
             return ExitCode::FAILURE;
         }
     };
@@ -311,7 +315,7 @@ fn main() -> ExitCode {
         .map(signal)
     };
     let [Ok(mut sigint), Ok(mut sigterm), Ok(mut sighup)] = signals else {
-        println!("cannot install signal handlers, not playing");
+        println!("{}", messages::signal_handlers_failed(language()));
         return ExitCode::FAILURE;
     };
     if let (Some(ctl), Some(raw)) = (ctl, orig_raw) {
@@ -333,23 +337,17 @@ fn main() -> ExitCode {
     let cap = pulsar_core::volume::to_raw(model, MAX_TEST_VOLUME);
     let want = pulsar_core::volume::to_raw(model, volume);
     mx.set_volume(volume);
-    println!(
-        "[{:6.2}] set_volume({volume:.3}): expect values={want},{want}",
-        ts()
-    );
+    println!("{}", messages::set_volume(language(), ts(), volume, want));
     if !software {
         amixer();
     }
     mx.set_muted(true);
-    println!("[{:6.2}] set_muted(true): expect values=0,0", ts());
+    println!("{}", messages::set_muted(language(), ts()));
     if !software {
         amixer();
     }
     mx.set_muted(false);
-    println!(
-        "[{:6.2}] set_muted(false): expect values={want},{want}",
-        ts()
-    );
+    println!("{}", messages::set_unmuted(language(), ts(), want));
     if !software {
         amixer();
     }
@@ -362,13 +360,16 @@ fn main() -> ExitCode {
         match now_raw {
             Some(raw) if raw.iter().all(|&r| r <= cap) => {}
             raw => {
-                println!("volume above the test cap ({raw:?} > {cap}), not playing");
+                println!("{}", messages::hardware_cap_exceeded(language(), raw, cap));
                 restore();
                 return ExitCode::FAILURE;
             }
         }
     } else if volume > MAX_TEST_VOLUME {
-        println!("volume {volume} above the test cap ({MAX_TEST_VOLUME}), not playing");
+        println!(
+            "{}",
+            messages::software_cap_exceeded(language(), volume, MAX_TEST_VOLUME)
+        );
         return ExitCode::FAILURE;
     }
 
@@ -428,11 +429,11 @@ fn main() -> ExitCode {
     match step {
         Step::InitFailed => ExitCode::FAILURE,
         Step::Signal => {
-            println!("[{:6.2}] signal: exit", ts());
+            println!("{}", messages::signal_exit(language(), ts()));
             ExitCode::FAILURE
         }
         _ => {
-            println!("[{:6.2}] exit", ts());
+            println!("{}", messages::exit(language(), ts()));
             ExitCode::SUCCESS
         }
     }

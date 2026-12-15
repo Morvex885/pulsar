@@ -14,6 +14,7 @@ from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
 
 from custom_components.pulsar import city_weather
 from custom_components.pulsar.city_weather import CityWeather, valid_city
+from custom_components.pulsar.language import async_load_messages
 from custom_components.pulsar.weather_units import convert_weather, display_units
 
 _GEOCODING = "https://geocoding-api.open-meteo.com/v1/search"
@@ -461,6 +462,28 @@ async def test_hourly_keeps_actual_dst_hours_and_unshifted_sparse_columns(hass, 
     _, params, _ = http.calls[-1]
     assert params.keys() & {"daily", "hourly", "current"} == {"hourly"}
     assert params["hourly"].endswith(",precipitation_probability")
+
+
+@pytest.mark.parametrize(
+    ("home_language", "warning"),
+    [
+        ("RU_ru", "MET Norway предупреждает об устаревшей версии API прогноза"),
+        ("en-GB", "MET Norway warns that the forecast API version is deprecated"),
+    ],
+)
+async def test_met_deprecation_warning_uses_home_language(
+    hass, http, clock, caplog, home_language, warning
+):
+    await async_load_messages(hass)
+    hass.config.language = home_language
+    http.fallback()
+    http.reply(
+        _MET, _series(_point(_time("2026-03-28T23:00:00"), 2, hourly=1)), status=203,
+    )
+    request_language = "en" if home_language == "RU_ru" else "ru"
+    result = await CityWeather(hass).async_weather("Paris", "hourly", 0, request_language)
+    assert result["source"] == "met_no"
+    assert warning in caplog.messages
 
 
 async def test_missing_open_meteo_day_does_not_trigger_met(hass, http, clock):

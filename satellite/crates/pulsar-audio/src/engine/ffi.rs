@@ -18,7 +18,10 @@ use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::LazyLock;
 
+use pulsar_core::i18n::language;
+
 use super::SPOTTER_TYPES;
+use crate::messages as msg;
 
 use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_NOW};
 
@@ -243,7 +246,8 @@ unsafe fn text(p: *const c_char) -> String {
 }
 
 fn path_cstr(p: &Path) -> Result<CString, String> {
-    CString::new(p.as_os_str().as_bytes()).map_err(|_| format!("{}: NUL in path", p.display()))
+    CString::new(p.as_os_str().as_bytes())
+        .map_err(|_| msg::nul_path(language(), p.display()).to_string())
 }
 
 /// The step of [`Vqe::new`] that failed.
@@ -285,13 +289,17 @@ impl Vqe {
         nmic: usize,
         nspk: usize,
     ) -> Result<Vqe, (VqeStep, String)> {
-        let preset = CString::new(preset)
-            .map_err(|_| (VqeStep::Config, format!("{preset}: NUL in preset name")))?;
+        let preset = CString::new(preset).map_err(|_| {
+            (
+                VqeStep::Config,
+                msg::nul_preset(language(), preset).to_string(),
+            )
+        })?;
         let models = path_cstr(models).map_err(|e| (VqeStep::Create, e))?;
         if nmic == 0 || nspk == 0 {
             return Err((
                 VqeStep::Config,
-                format!("{nmic} mic, {nspk} speaker channels"),
+                msg::vqe_channel_counts(language(), nmic, nspk).to_string(),
             ));
         }
         let mut v = Vqe {
@@ -309,7 +317,7 @@ impl Vqe {
         let err = unsafe { (lib.cfg_create)(preset.as_ptr(), &mut v.cfg) };
         lib.vqe_result(err).map_err(|e| (VqeStep::Config, e))?;
         if v.cfg.is_null() {
-            return Err((VqeStep::Config, "no config".into()));
+            return Err((VqeStep::Config, msg::no_config(language()).into()));
         }
         // SAFETY: valid config.
         v.chunk = unsafe { (lib.cfg_chunk)(v.cfg) };
@@ -323,7 +331,7 @@ impl Vqe {
         let err = unsafe { (lib.vqe_create)(v.cfg, models.as_ptr(), 0, ptr::null(), &mut v.vqe) };
         lib.vqe_result(err).map_err(|e| (VqeStep::Create, e))?;
         if v.vqe.is_null() {
-            return Err((VqeStep::Create, "no instance".into()));
+            return Err((VqeStep::Create, msg::no_instance(language()).into()));
         }
         Ok(v)
     }
@@ -355,7 +363,7 @@ impl Vqe {
             });
             match result {
                 Ok(()) => return Ok(mask),
-                Err(e) => log::warn!("VQE config output count: {e}; probing a silent chunk"),
+                Err(e) => log::warn!("{}", msg::probe_vqe_outputs(language(), e)),
             }
         }
         let silence = vec![0.0; self.mic_samples.max(self.spk_samples)];
@@ -373,13 +381,14 @@ impl Vqe {
     /// channels; other lengths are refused without calling the library.
     pub fn process(&mut self, mics: &[f32], spk: &[f32]) -> Result<(), String> {
         if mics.len() != self.mic_samples || spk.len() != self.spk_samples || mics.is_empty() {
-            return Err(format!(
-                "{} mic / {} speaker samples, need {} / {}",
+            return Err(msg::vqe_sample_counts(
+                language(),
                 mics.len(),
                 spk.len(),
                 self.mic_samples,
-                self.spk_samples
-            ));
+                self.spk_samples,
+            )
+            .to_string());
         }
         // SAFETY: valid instance; both buffers are live for the call and hold exactly one chunk
         // of the preset's channels (checked above), the counts the library is given.
@@ -470,7 +479,7 @@ impl SpotterConf {
     /// spotter_conf_get_required_channel_count(conf, ty).
     pub fn channel_count(&self, ty: i64) -> Result<i64, String> {
         if !(0..SPOTTER_TYPES as i64).contains(&ty) {
-            return Err(format!("type {ty} out of range"));
+            return Err(msg::channel_type_out_of_range(language(), ty).to_string());
         }
         // Lossless: 0..SPOTTER_TYPES fits any C long.
         let ty = ty as c_long;
@@ -525,10 +534,16 @@ impl Spotter {
             .iter()
             .find(|&&t| !(0..SPOTTER_TYPES as i32).contains(&t))
         {
-            return (None, Some(format!("type {t} out of range")));
+            return (
+                None,
+                Some(msg::channel_type_out_of_range(language(), t).to_string()),
+            );
         }
         let Ok(n) = c_int::try_from(types.len()) else {
-            return (None, Some(format!("{} channels", types.len())));
+            return (
+                None,
+                Some(msg::spotter_channels(language(), types.len()).to_string()),
+            );
         };
         let mut err = ptr::null_mut();
         // SAFETY: valid config; `types` holds `n` ints and outlives the call; out-pointer to a

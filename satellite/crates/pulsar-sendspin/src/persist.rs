@@ -10,6 +10,9 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use log::{error, warn};
+use pulsar_core::i18n::language;
+
+use crate::messages;
 
 /// File whose first non-blank character `0` turns unpaired access off (pairing required).
 const UNPAIRED_ACCESS: &str = "unpaired_access";
@@ -24,11 +27,11 @@ fn path(dir: &Path, key: &OsStr) -> PathBuf {
 
 /// The C library's message for an OS error, without std's " (os error N)" suffix.
 fn errstr(e: &io::Error) -> String {
-    let s = e.to_string();
-    match s.find(" (os error") {
-        Some(i) => s[..i].to_owned(),
-        None => s,
+    let mut text = e.to_string();
+    if let Some(i) = text.find(" (os error") {
+        text.truncate(i);
     }
+    text
 }
 
 /// mkdir 0700, not recursive; an existing entry counts as success.
@@ -37,7 +40,10 @@ pub(crate) fn ensure_dir(dir: &Path) -> bool {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => true,
         Err(e) => {
-            error!("sendspin: cannot create {}: {}", dir.display(), errstr(&e));
+            error!(
+                "{}",
+                messages::persist_create(language(), dir.display(), errstr(&e))
+            );
             false
         }
     }
@@ -63,7 +69,10 @@ pub(crate) fn save_blob(dir: &Path, key: &OsStr, data: &[u8]) -> bool {
     {
         Ok(f) => f,
         Err(e) => {
-            warn!("sendspin: cannot write {}: {}", tmp.display(), errstr(&e));
+            warn!(
+                "{}",
+                messages::persist_write(language(), tmp.display(), errstr(&e))
+            );
             return false;
         }
     };
@@ -71,9 +80,8 @@ pub(crate) fn save_blob(dir: &Path, key: &OsStr, data: &[u8]) -> bool {
     drop(f);
     if let Err(e) = written.and_then(|()| fs::rename(&tmp, &p)) {
         warn!(
-            "sendspin: cannot store {}: {}",
-            key.to_string_lossy(),
-            errstr(&e)
+            "{}",
+            messages::persist_store(language(), key.to_string_lossy(), errstr(&e))
         );
         let _ = fs::remove_file(&tmp);
         return false;

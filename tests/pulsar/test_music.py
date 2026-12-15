@@ -162,6 +162,13 @@ async def test_music_setup_assist_shortcuts_are_exact(hass, music_setup_house, l
             })
         ]
         actions.calls.clear()
+    other_phrase = "play my wave" if language == "ru" else "включи мою волну"
+    reply_tag = "RU_ru" if language == "ru" else "en-GB"
+    assert await speak(hass, other_phrase, a, language=reply_tag) == success
+    assert actions.played() == [
+        {"entity_id": pa, "media_id": wave, "enqueue": "replace"}
+    ]
+    actions.calls.clear()
     if language == "en":
         assert await speak(hass, "play my favourites", b, language="en-GB") == success
         assert actions.played() == [

@@ -14,7 +14,7 @@ from homeassistant.exceptions import HomeAssistantError, TemplateError
 from homeassistant.helpers.template import Template
 
 from .const import DOMAIN
-from .language import PACKS
+from .language import PACKS, message, translation_errors
 from .music import MA
 from .music_panel import async_music_playlists, async_music_status
 from .settings import SettingsError, apply_change, revision, snapshot, validate_template
@@ -56,7 +56,10 @@ async def async_register_panel(hass: HomeAssistant) -> None:
         hass,
         frontend_url_path=DOMAIN,
         config_panel_domain=DOMAIN,
-        config={"languages": list(PACKS)},
+        config={
+            "languages": list(PACKS),
+            "translation_errors": translation_errors(hass),
+        },
         webcomponent_name="pulsar-panel",
         module_url=f"{url}/panel.js",
         embed_iframe=False,
@@ -67,18 +70,19 @@ async def async_register_panel(hass: HomeAssistant) -> None:
 def _entry(hass: HomeAssistant, connection, msg: dict) -> ConfigEntry | None:
     entries = hass.config_entries.async_entries(DOMAIN, include_ignore=False)
     if not entries:
-        connection.send_error(msg["id"], "not_found", "No Pulsar entry")
+        connection.send_error(msg["id"], "not_found", message(hass, "entry_missing"))
     elif len(entries) != 1:
-        connection.send_error(msg["id"], "conflict", "Ambiguous entry")
+        connection.send_error(msg["id"], "conflict", message(hass, "entry_ambiguous"))
     else:
         entry = entries[0]
         if msg.get("entry_id", entry.entry_id) != entry.entry_id:
             foreign = hass.config_entries.async_get_entry(msg["entry_id"])
             connection.send_error(
-                msg["id"], "not_found" if foreign else "conflict", "Entry mismatch"
+                msg["id"], "not_found" if foreign else "conflict",
+                message(hass, "entry_mismatch"),
             )
         elif entry.disabled_by or entry.state is not ConfigEntryState.LOADED:
-            connection.send_error(msg["id"], "not_ready", "Entry is not loaded")
+            connection.send_error(msg["id"], "not_ready", message(hass, "entry_not_loaded"))
         else:
             return entry
     return None
@@ -134,15 +138,11 @@ async def _music_status(hass, connection, msg):
         return
     status = await async_music_status(hass, msg.get("pipeline_id"), connection.context(msg))
     if status is None:
-        connection.send_error(msg["id"], "pipeline_not_found", "Pipeline not found")
+        connection.send_error(
+            msg["id"], "pipeline_not_found", message(hass, "pipeline_missing")
+        )
     else:
         connection.send_result(msg["id"], status)
-
-
-def _playlist_offset(value):
-    if type(value) is not int or value < 0:
-        raise p.Invalid("Expected a non-negative integer")
-    return value
 
 
 @websocket_api.websocket_command(
@@ -151,12 +151,16 @@ def _playlist_offset(value):
         p.Required("entry_id"): str,
         p.Required("server"): str,
         p.Required("search"): p.All(str, p.Length(max=128)),
-        p.Required("offset"): _playlist_offset,
+        p.Required("offset"): object,
     }
 )
 @websocket_api.require_admin
 @websocket_api.async_response
 async def _music_playlists(hass, connection, msg):
+    offset = msg["offset"]
+    if type(offset) is not int or offset < 0:
+        connection.send_error(msg["id"], "invalid_format", message(hass, "playlist_offset"))
+        return
     if not _entry(hass, connection, msg):
         return
     server = hass.config_entries.async_get_entry(msg["server"])
@@ -165,7 +169,7 @@ async def _music_playlists(hass, connection, msg):
         or server.state is not ConfigEntryState.LOADED
     ):
         connection.send_error(
-            msg["id"], "server_unavailable", "Music Assistant is not loaded"
+            msg["id"], "server_unavailable", message(hass, "music_server_unavailable")
         )
         return
 
@@ -173,10 +177,10 @@ async def _music_playlists(hass, connection, msg):
 
     try:
         playlists = await async_music_playlists(
-            hass, server.entry_id, msg["search"], msg["offset"], connection.context(msg)
+            hass, server.entry_id, msg["search"], offset, connection.context(msg)
         )
     except (HomeAssistantError, MusicAssistantError, ClientError, OSError):
-        connection.send_error(msg["id"], "playlist_failed", "Cannot read playlists")
+        connection.send_error(msg["id"], "playlist_failed", message(hass, "playlist_failed"))
     else:
         connection.send_result(msg["id"], playlists)
 
@@ -210,12 +214,12 @@ async def _voice_action(hass, connection, msg, action):
     if not (entry := _entry(hass, connection, msg)):
         return
     if _SAVING in hass.data:
-        connection.send_error(msg["id"], "conflict", "Settings are being applied")
+        connection.send_error(msg["id"], "conflict", message(hass, "settings_applying"))
         return
     try:
         status = await async_start_voice(hass, entry, action, msg.get("target"))
     except VoiceError as err:
-        connection.send_error(msg["id"], str(err), "Cannot manage voice")
+        connection.send_error(msg["id"], str(err), message(hass, "voice_failed"))
         return
     connection.send_result(msg["id"], status)
 
@@ -236,11 +240,11 @@ async def _save(hass, connection, msg):
         return
     voice = entry.runtime_data.get("voice")
     if _SAVING in hass.data or (voice and voice.task):
-        connection.send_error(msg["id"], "conflict", "Another panel operation is active")
+        connection.send_error(msg["id"], "conflict", message(hass, "operation_active"))
         return
     # До записи не отдаём управление циклу HA: другая вкладка не вклинится.
     if revision(entry) != msg["revision"]:
-        connection.send_error(msg["id"], "conflict", "Settings changed")
+        connection.send_error(msg["id"], "conflict", message(hass, "settings_changed"))
         return
     try:
         options = apply_change(hass, entry, msg["action"], msg["values"])
@@ -254,15 +258,13 @@ async def _save(hass, connection, msg):
         try:
             applied = await hass.config_entries.async_reload(entry.entry_id)
         except Exception:  # Перезагрузка сторонних платформ не отменяет запись options.
-            _LOGGER.exception(
-                "Не удалось применить сохранённые настройки Pulsar"
-            )
+            _LOGGER.exception("%s", message(hass, "settings_apply_failed"))
             applied = False
         finally:
             del hass.data[_SAVING]
         applied = applied and entry.state is ConfigEntryState.LOADED
         if hass.config_entries.async_get_entry(entry.entry_id) is not entry:
-            connection.send_error(msg["id"], "conflict", "Entry replaced")
+            connection.send_error(msg["id"], "conflict", message(hass, "entry_replaced"))
             return
     connection.send_result(
         msg["id"], {"applied": applied, "snapshot": snapshot(hass, entry)}

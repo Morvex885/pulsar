@@ -348,7 +348,8 @@ class MusicSetup(Music):
         return stations
 
     async def async_shortcut(self, trigger: dict, context: Context) -> str:
-        replies = PACKS[language_code(trigger.get("language"), trigger.get("phrase_language", "ru"))].MUSIC_REPLIES
+        phrase_language = language_code(trigger.get("phrase_language"), "ru")
+        replies = PACKS[language_code(trigger.get("language"), phrase_language)].MUSIC_REPLIES
         group = trigger["id"]
         target = self.options.get("default" if group == "everywhere" else group)
         if group in ("default", "everywhere") and target in ("wave", "favorites"):

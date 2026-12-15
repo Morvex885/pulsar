@@ -807,8 +807,12 @@ pub fn detect_model() -> Option<&'static Model> {
             let dt = std::fs::read("/proc/device-tree/amlogic-dt-id").unwrap_or_default();
             let dt = String::from_utf8_lossy(&dt);
             log::error!(
-                "unsupported device (devicetree compatible: {shown}, amlogic-dt-id: '{}')",
-                dt.trim_end_matches('\0')
+                "{}",
+                crate::messages::unsupported_device(
+                    crate::i18n::language(),
+                    &shown,
+                    dt.trim_end_matches('\0')
+                )
             );
         }
         model

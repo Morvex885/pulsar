@@ -6,14 +6,15 @@
 
 pub mod arbiter;
 pub mod mdns;
+mod messages;
 #[allow(unsafe_code)]
 mod sys;
 
 /// strerror text of an OS error, as the C++ daemon logged it (without " (os error N)").
 fn errstr(e: &std::io::Error) -> String {
-    let s = e.to_string();
-    match s.find(" (os error ") {
-        Some(i) => s[..i].to_owned(),
-        None => s,
+    let mut text = e.to_string();
+    if let Some(i) = text.find(" (os error ") {
+        text.truncate(i);
     }
+    text
 }

@@ -5,8 +5,11 @@
 use std::path::{Path, PathBuf};
 
 use log::info;
+use pulsar_core::i18n::{Language, language};
 use pulsar_core::{Timers, actors, sysfs};
 use tokio::sync::mpsc;
+
+use crate::messages as msg;
 
 const IIO_DIR: &str = "/sys/bus/iio/devices/";
 const SENSOR_NAME: &str = "ltr308als01";
@@ -78,17 +81,21 @@ fn find(iio_dir: &Path) -> Option<PathBuf> {
 /// this returns. The poller stops once the receiver is dropped. Err when the sensor is missing
 /// or unreadable; the caller logs it (a missing sensor is normal on some stations).
 pub fn spawn_light_sensor(period_ms: u64) -> Result<mpsc::UnboundedReceiver<f32>, String> {
-    spawn_in(Path::new(IIO_DIR), period_ms)
+    spawn_in(Path::new(IIO_DIR), period_ms, language())
 }
 
-fn spawn_in(iio_dir: &Path, period_ms: u64) -> Result<mpsc::UnboundedReceiver<f32>, String> {
+fn spawn_in(
+    iio_dir: &Path,
+    period_ms: u64,
+    lang: Language,
+) -> Result<mpsc::UnboundedReceiver<f32>, String> {
     let Some(dir) = find(iio_dir) else {
-        return Err(format!("light: iio device {SENSOR_NAME} not found"));
+        return Err(msg::light_missing(lang, SENSOR_NAME).to_string());
     };
     let Some(lux) = read_lux(&dir) else {
-        return Err(format!("light: cannot read {}/", dir.display()));
+        return Err(msg::light_unreadable(lang, dir.display()).to_string());
     };
-    info!("light: {}/ ({lux:.2} lx)", dir.display());
+    info!("{}", msg::light_open(lang, dir.display(), lux));
     let (tx, rx) = mpsc::unbounded_channel();
     if let Some(lux) = read_lux(&dir) {
         let _ = tx.send(lux);
@@ -202,16 +209,26 @@ mod tests {
     fn missing_or_unreadable_sensor_is_an_error() {
         let t = TempDir::new();
         t.device("iio:device0", &[("name", "other\n")]);
-        assert_eq!(
-            spawn_in(&t.0, 1000).unwrap_err(),
-            "light: iio device ltr308als01 not found"
-        );
+        for (lang, expected) in [
+            (Language::En, "light: iio device ltr308als01 not found"),
+            (
+                Language::Ru,
+                "датчик освещённости: устройство IIO ltr308als01 не найдено",
+            ),
+        ] {
+            assert_eq!(spawn_in(&t.0, 1000, lang).unwrap_err(), expected);
+        }
         let d = t.device("iio:device1", &[("name", "ltr308als01\n")]);
-        assert_eq!(
-            spawn_in(&t.0, 1000).unwrap_err(),
-            format!("light: cannot read {}/", d.display())
-        );
-        assert!(spawn_in(&t.0.join("nope"), 1000).is_err());
+        for (lang, prefix) in [
+            (Language::En, "light: cannot read"),
+            (Language::Ru, "датчик освещённости: не удалось прочитать"),
+        ] {
+            assert_eq!(
+                spawn_in(&t.0, 1000, lang).unwrap_err(),
+                format!("{prefix} {}/", d.display())
+            );
+        }
+        assert!(spawn_in(&t.0.join("nope"), 1000, Language::En).is_err());
     }
 
     #[tokio::test(start_paused = true)]
@@ -225,7 +242,7 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                let mut rx = spawn_in(&t.0, 2000).unwrap();
+                let mut rx = spawn_in(&t.0, 2000, Language::En).unwrap();
                 assert_eq!(rx.try_recv(), Ok(5.0));
                 std::fs::write(d.join("in_intensity_input"), "9.5\n").unwrap();
                 let start = tokio::time::Instant::now();

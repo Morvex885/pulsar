@@ -58,7 +58,7 @@ func defaultIPv4() (net.IP, error) {
 	defer c.Close()
 	ip := c.LocalAddr().(*net.UDPAddr).IP.To4()
 	if ip == nil || ip.IsLoopback() {
-		return nil, fmt.Errorf("no IPv4 default route")
+		return nil, &diagnostic{key: "no_default_route"}
 	}
 	return ip, nil
 }
@@ -66,7 +66,7 @@ func defaultIPv4() (net.IP, error) {
 func localIPv4() net.IP {
 	ip, err := defaultIPv4()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "no default-route IPv4 interface found: pass the station's address (pulsar-install <ip>)")
+		fmt.Fprintln(os.Stderr, tr("pass_station_address"))
 		return nil
 	}
 	return ip
@@ -115,7 +115,7 @@ func scan() []string {
 		return nil
 	}
 	prefix := fmt.Sprintf("%d.%d.%d", ip[0], ip[1], ip[2])
-	fmt.Fprintf(os.Stderr, "scanning %s.0/24 for adb...\n", prefix)
+	fmt.Fprintln(os.Stderr, tr("scanning_adb", prefix))
 	return scanNet(prefix, 5555)
 }
 
@@ -132,14 +132,14 @@ func mdnsQuery(service string) []byte {
 // Android devices on the network are left alone. Queries are sent from an ephemeral port (mDNS
 // "legacy unicast"): responders answer to that port directly, so port 5353 need not be free.
 func mdns() []string {
-	fmt.Fprintln(os.Stderr, "looking for stations via mDNS...")
+	fmt.Fprintln(os.Stderr, tr("looking_via_mdns"))
 	local := localIPv4()
 	if local == nil {
 		return nil
 	}
 	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: local})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "mDNS: %v\n", err)
+		fmt.Fprintln(os.Stderr, tr("mdns_error", err))
 		return nil
 	}
 	defer c.Close()

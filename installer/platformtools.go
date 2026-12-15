@@ -42,7 +42,7 @@ func fetchPlatformTools(url string, size int64, sha1hex, dest string) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %s", resp.Status)
+		return &diagnostic{key: "http_status", args: []any{resp.Status}}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, size+1))
 	if err != nil {
@@ -50,7 +50,7 @@ func fetchPlatformTools(url string, size int64, sha1hex, dest string) error {
 	}
 	sum := sha1.Sum(data)
 	if got := hex.EncodeToString(sum[:]); int64(len(data)) != size || got != sha1hex {
-		return fmt.Errorf("checksum mismatch (got %s)", got)
+		return &diagnostic{key: "checksum_mismatch", args: []any{got}}
 	}
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
@@ -78,7 +78,7 @@ func unpack(zr *zip.Reader, dir string) error {
 	for _, f := range zr.File {
 		rest, ok := strings.CutPrefix(f.Name, "platform-tools/")
 		if !ok || (rest != "" && !filepath.IsLocal(rest)) {
-			return fmt.Errorf("unexpected entry %s", f.Name)
+			return &diagnostic{key: "unexpected_archive_entry", args: []any{f.Name}}
 		}
 		p := filepath.Join(dir, filepath.FromSlash(rest))
 		mode := f.Mode()
@@ -93,7 +93,7 @@ func unpack(zr *zip.Reader, dir string) error {
 				return err
 			}
 			if !filepath.IsLocal(filepath.Join(filepath.Dir(rest), target)) || filepath.IsAbs(target) {
-				return fmt.Errorf("unexpected entry %s -> %s", f.Name, target)
+				return &diagnostic{key: "unexpected_archive_link", args: []any{f.Name, target}}
 			}
 			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 				return err
@@ -103,13 +103,13 @@ func unpack(zr *zip.Reader, dir string) error {
 			}
 		case mode.IsRegular():
 			if rest == "" {
-				return fmt.Errorf("unexpected entry %s", f.Name)
+				return &diagnostic{key: "unexpected_archive_entry", args: []any{f.Name}}
 			}
 			if err := writeEntry(f, p, mode.Perm()|0o600); err != nil {
 				return err
 			}
 		default:
-			return fmt.Errorf("unexpected entry %s", f.Name)
+			return &diagnostic{key: "unexpected_archive_entry", args: []any{f.Name}}
 		}
 	}
 	return nil

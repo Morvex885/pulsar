@@ -22,6 +22,9 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::errstr;
+use pulsar_core::i18n::language;
+
+use crate::messages;
 use crate::sys::{self, MreqOpt};
 use dns::{Dest, GROUP, MAX_SERVICES, MDNS_PORT, Records, Service};
 
@@ -132,10 +135,7 @@ fn start(host: String, trace: Option<UnboundedSender<Answered>>) -> Result<MdnsH
     let netlink = match sys::open_netlink(groups) {
         Ok(fd) => Some(fd),
         Err(e) => {
-            warn!(
-                "mdns: rtnetlink unavailable ({}); relying on the 30 s poll",
-                errstr(&e)
-            );
+            warn!("{}", messages::mdns_no_netlink(language(), errstr(&e)));
             None
         }
     };
@@ -144,15 +144,21 @@ fn start(host: String, trace: Option<UnboundedSender<Answered>>) -> Result<MdnsH
     Ok(MdnsHandle { cmds: tx, ip })
 }
 
-fn fail(what: &str, e: &io::Error) -> String {
-    let msg = format!("mdns: {what}: {}", errstr(e));
+fn fail(binding: bool, e: &io::Error) -> String {
+    let lang = language();
+    let what = if binding {
+        messages::socket_bind(lang)
+    } else {
+        messages::socket_create(lang)
+    };
+    let msg = messages::mdns_socket_failure(lang, what, errstr(e)).to_string();
     error!("{msg}");
     msg
 }
 
 fn open_socket() -> Result<UdpSocket, String> {
-    let sock = Socket::new(Domain::IPV4, Type::DGRAM.nonblocking(), None)
-        .map_err(|e| fail("socket", &e))?;
+    let sock =
+        Socket::new(Domain::IPV4, Type::DGRAM.nonblocking(), None).map_err(|e| fail(false, &e))?;
     // Shared with any other responder on the station (and lan_probe next to the daemon).
     let _ = sock.set_reuse_address(true);
     let _ = sock.set_reuse_port(true);
@@ -160,10 +166,10 @@ fn open_socket() -> Result<UdpSocket, String> {
     let _ = sock.set_multicast_loop_v4(true);
     let any = |port| SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into();
     if let Err(e) = sock.bind(&any(MDNS_PORT)) {
-        warn!("mdns: bind :5353 failed ({}); announcing only", errstr(&e));
-        sock.bind(&any(0)).map_err(|e| fail("bind", &e))?;
+        warn!("{}", messages::mdns_announce_only(language(), errstr(&e)));
+        sock.bind(&any(0)).map_err(|e| fail(true, &e))?;
     }
-    UdpSocket::from_std(sock.into()).map_err(|e| fail("socket", &e))
+    UdpSocket::from_std(sock.into()).map_err(|e| fail(false, &e))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,7 +214,10 @@ impl Responder {
         self.schedule_announcements();
         self.timers.set_repeating(Timer::Poll, POLL_MS, POLL_MS);
         for s in &self.records.services {
-            info!("mdns: advertising {} port {}", s.instance_fqdn, s.port);
+            info!(
+                "{}",
+                messages::mdns_advertise(language(), &s.instance_fqdn, s.port)
+            );
         }
         let mut buf = vec![0u8; RX_BUF];
         let mut nl_buf = vec![0u8; NETLINK_BUF];
@@ -235,12 +244,15 @@ impl Responder {
         match cmd {
             Cmd::AddService(s) => {
                 if self.records.services.len() >= MAX_SERVICES {
-                    error!("mdns: too many services, {} not advertised", s.service);
+                    error!("{}", messages::mdns_too_many(language(), &s.service));
                     return;
                 }
                 let svc = Service::new(&s.service, &s.instance, s.port, s.txt);
                 if started {
-                    info!("mdns: advertising {} port {}", svc.instance_fqdn, svc.port);
+                    info!(
+                        "{}",
+                        messages::mdns_advertise(language(), &svc.instance_fqdn, svc.port)
+                    );
                 }
                 self.records.services.push(svc);
                 if started {
@@ -290,7 +302,7 @@ impl Responder {
         // A plain sendto: tokio's try_send_to drops datagrams until the reactor has first seen
         // the socket writable, which would lose the start announcement.
         if let Err(e) = SockRef::from(&self.sock).send_to(pkt, &to.into()) {
-            debug!("mdns: sendto: {}", errstr(&e));
+            debug!("{}", messages::mdns_send(language(), errstr(&e)));
         }
     }
 
@@ -299,7 +311,7 @@ impl Responder {
             Ok(v) => v,
             Err(e) => {
                 if e.kind() != io::ErrorKind::Interrupted {
-                    debug!("mdns: recv: {}", errstr(&e));
+                    debug!("{}", messages::mdns_receive(language(), errstr(&e)));
                 }
                 return;
             }
@@ -336,7 +348,10 @@ impl Responder {
             Some(best) => {
                 changed = best.addr != self.records.ip || best.index != self.ifindex;
                 if changed {
-                    info!("mdns: using {} {}", best.name, best.addr);
+                    info!(
+                        "{}",
+                        messages::mdns_interface(language(), &best.name, best.addr)
+                    );
                 }
                 self.records.ip = best.addr;
                 self.ifindex = best.index;
@@ -345,7 +360,7 @@ impl Responder {
             None => {
                 changed = !self.records.ip.is_unspecified();
                 if changed {
-                    info!("mdns: no usable IPv4 address");
+                    info!("{}", messages::mdns_no_address(language()));
                 }
                 self.records.ip = Ipv4Addr::UNSPECIFIED;
                 self.ifindex = 0;
@@ -370,17 +385,23 @@ impl Responder {
             Err(e) if e.kind() == io::ErrorKind::AddrInUse => false,
             Err(e) => {
                 if !self.join_failed {
-                    warn!("mdns: IP_ADD_MEMBERSHIP on {}: {}", self.ifname, errstr(&e));
+                    warn!(
+                        "{}",
+                        messages::mdns_join_failed(language(), &self.ifname, errstr(&e))
+                    );
                 }
                 true
             }
         };
         if !failed && self.join_failed {
-            info!("mdns: joined the multicast group on {}", self.ifname);
+            info!("{}", messages::mdns_joined(language(), &self.ifname));
         }
         self.join_failed = failed;
         if let Err(e) = sys::set_mreqn(fd, MreqOpt::MulticastIf, GROUP, ip, idx) {
-            debug!("mdns: IP_MULTICAST_IF: {}", errstr(&e));
+            debug!(
+                "{}",
+                messages::mdns_select_interface_failed(language(), errstr(&e))
+            );
         }
     }
 
