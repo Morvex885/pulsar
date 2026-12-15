@@ -453,7 +453,9 @@ pub(super) fn manual_update(
     true
 }
 
-/// Restarting cuts off whatever plays: automatic installs wait for silence.
+/// Restarting cuts off whatever plays: automatic installs wait for silence. Перезапуск сбросил бы
+/// и идущую запись голоса: принятые фразы хранятся только в памяти.
+#[allow(clippy::too_many_arguments)]
 pub fn idle_for_update(
     phase: Phase,
     announcing: bool,
@@ -462,8 +464,10 @@ pub fn idle_for_update(
     sendspin_streaming: bool,
     bluetooth_playing: bool,
     zigbee_flashing: bool,
+    enrolling: bool,
 ) -> bool {
     phase == Phase::Idle
+        && !enrolling
         && !announcing
         && !timer_ringing
         && music != PlayState::Playing
