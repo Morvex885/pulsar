@@ -273,6 +273,8 @@ def render(report: WeatherReport) -> str:
             return f"{_head(condition)} уже идёт."
         if variant == "starts":
             return f"{_head(condition)} {_start(condition)} {_when(values['time'], now, query)}."
+        if variant == "unknown_start":
+            return f"Прогноз пока не показывает, когда ждать {precip}."
         return f"В ближайшие дни {precip} не ожидается."
     if group == "end":
         if variant == "not_now":

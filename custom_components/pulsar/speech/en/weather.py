@@ -177,6 +177,8 @@ def render(report: WeatherReport) -> str:
             return f"{_head(condition)} has already started."
         if variant == "starts":
             return f"{_head(condition)} will start {_when(values['time'], now, query)}."
+        if variant == "unknown_start":
+            return f"The forecast does not show when to expect {precip}."
         return f"The forecast shows no {precip} in the next few days."
     if group == "end":
         if variant == "not_now":

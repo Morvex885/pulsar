@@ -58,7 +58,7 @@ class PulsarPanel extends HTMLElement {
     if (this.hass) this.update();
   }
   rememberDraft() {
-    if (this.dirty && !this.discarded && !this.saving) {
+    if (this.dirty && !this.discarded) {
       drafts.set(this.hass.connection, {
         entry: this.entryId, revision: this.revision, user: this.hass.user.id,
         view: this.view, arg: this.frame.arg, draft: this.draft,
@@ -201,6 +201,15 @@ class PulsarPanel extends HTMLElement {
     if (location.pathname !== panelPath || history.state?.dialog || !this.frame) return;
     const frame = this.historyFrame(new URLSearchParams(location.search));
     if (frame?.branch === this.frame.branch) return;
+    if (this.saving) {
+      // Боковое меню HA уже сменило запись истории. Оставляем редактор до
+      // ответа сервера: при ошибке пользователь увидит её рядом со своей формой.
+      this.frame = { ...this.frame, branch: Math.random(), index: 0 };
+      this.returning = false;
+      this.positions = [];
+      history.replaceState({ ...history.state, pulsarScreen: this.frame }, "", this.path(this.view));
+      return;
+    }
     this.rememberDraft();
     this.start();
   };
@@ -287,6 +296,23 @@ class PulsarPanel extends HTMLElement {
       focus: Array.prototype.indexOf.call(buttons, this.shadowRoot.activeElement),
     };
   }
+  returnToEditor() {
+    this.returning = true;
+    // Несколько Back могут прийти раньше компенсирующего перехода.
+    // Считаем расстояние по последней записи, а не по первому popstate.
+    cancelAnimationFrame(this.returnFrame);
+    this.returnFrame = requestAnimationFrame(() => {
+      if (!this.isConnected || !this.returning || location.pathname !== panelPath) return;
+      const frame = this.historyFrame(new URLSearchParams(location.search));
+      if (frame?.branch !== this.frame.branch) return;
+      const delta = this.frame.index - frame.index;
+      if (delta) history.go(delta);
+      else {
+        this.returning = false;
+        if (this.saved) history.back();
+      }
+    });
+  }
   pop = async () => {
     if (location.pathname !== panelPath || history.state?.dialog || !this.frame) return;
     const origin = this.frame;
@@ -295,20 +321,11 @@ class PulsarPanel extends HTMLElement {
       this.locationChanged();
       return;
     }
-    const delta = frame.index - origin.index;
-    if (this.returning) {
-      if (!delta) {
-        this.returning = false;
-        if (this.saved) history.back();
-      }
+    if (this.returning || this.saving) {
+      this.returnToEditor();
       return;
     }
-    if (!delta || this.popPrompt) return;
-    if (this.saving) {
-      this.returning = true;
-      history.go(-delta);
-      return;
-    }
+    if (frame.index === origin.index || this.popPrompt) return;
     if (this.dirty && !this.discarded) {
       this.popPrompt = origin;
       const confirmed = await this.confirmDiscard();
@@ -319,8 +336,7 @@ class PulsarPanel extends HTMLElement {
       frame = this.historyFrame(new URLSearchParams(location.search));
       if (frame?.branch !== origin.branch || frame.index === origin.index) return;
       if (!confirmed) {
-        this.returning = true;
-        history.go(origin.index - frame.index);
+        this.returnToEditor();
         return;
       }
     }
@@ -432,7 +448,10 @@ class PulsarPanel extends HTMLElement {
           this.notice = "saved";
         } else {
           this.saved = true;
-          if (!this.returning) history.back();
+          if (!this.frame.index) {
+            this.saving = false;
+            this.host.navigate(this.path("home"), { replace: true });
+          } else if (!this.returning) history.back();
           return;
         }
       }

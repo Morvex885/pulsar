@@ -221,11 +221,10 @@ async def test_weather_responses(
 ):
     handler, weather_entity = weather
     hass.states.async_set(weather_entity, state, CURRENT)
-    context, calls = forecast_service
+    context, _ = forecast_service
 
     assert_phrase("ru", sentence, group)
     assert await handler({"id": group, "sentence": sentence}, context) == expected
-    assert calls == ([] if group in ("humidity", "pressure", "temp") else ["daily", "hourly"])
 
 
 @pytest.mark.parametrize("weather", [{"wind_speed_unit": "m/s", "pressure_unit": "mmHg"}], indirect=True)
@@ -302,13 +301,11 @@ async def test_english_weather_responses(
 ):
     handler, weather_entity = weather
     hass.states.async_set(weather_entity, state, CURRENT)
-    context, calls = forecast_service
+    context, _ = forecast_service
 
     assert_phrase("en", sentence, group)
     trigger = {"id": group, "sentence": sentence, "phrase_language": "en", "language": "en"}
     assert await handler(trigger, context) == expected
-    needs_forecast = group not in ("humidity", "pressure") and sentence != "What's the temperature outside?"
-    assert calls == (["daily", "hourly"] if needs_forecast else [])
 
 
 @pytest.mark.parametrize(
@@ -370,7 +367,7 @@ async def test_weather_through_assist(
 ):
     entity = "weather.test_assist"
     hass.states.async_set(entity, "cloudy", CURRENT)
-    context, calls = forecast_service
+    context, _ = forecast_service
     entry = MockConfigEntry(
         domain=DOMAIN, options={"weather": True, "weather_entity": entity}
     )
@@ -379,7 +376,6 @@ async def test_weather_through_assist(
 
     result = await async_converse(hass, sentence, None, context, language=language)
     assert result.as_dict()["response"]["speech"]["plain"]["speech"] == expected
-    assert calls == ["daily", "hourly"]
 
 
 async def test_local_weather_checks_read_access_before_and_after_forecast(hass, fixed_time):
@@ -416,7 +412,7 @@ async def test_local_weather_checks_read_access_before_and_after_forecast(hass, 
 
     user.mock_policy(policy)
     assert await say() == UNAVAILABLE
-    assert calls == ["daily", "hourly"]
+    assert calls == ["hourly"]
 
 
 @pytest.mark.parametrize("state", [None, "unknown", "unavailable"])
@@ -441,6 +437,30 @@ async def test_weather_unavailable(hass, weather, state):
         await async_home_weather(hass, weather_entity, "hourly", 0, Context())
         == {"error": "unavailable"}
     )
+
+
+@pytest.mark.parametrize(
+    "group,sentence,period,expected",
+    [
+        ("temp", "температура завтра", "daily", "Завтра днём плюс восемь, ночью минус один, дождь."),
+        ("wind", "какой ветер завтра утром", "hourly",
+         "Завтра утром сильный восточный ветер, тридцать шесть километров в час."),
+    ],
+)
+async def test_weather_only_requests_the_needed_forecast(
+    hass, weather, fixed_time, group, sentence, period, expected
+):
+    handler, entity = weather
+    hass.states.async_set(entity, "cloudy", CURRENT)
+
+    async def get_forecasts(call):
+        assert call.data["type"] == period
+        return {entity: {"forecast": FORECASTS[period]}}
+
+    hass.services.async_register(
+        "weather", "get_forecasts", get_forecasts, supports_response=SupportsResponse.ONLY
+    )
+    assert await handler({"id": group, "sentence": sentence}, Context()) == expected
 
 
 @pytest.mark.parametrize(
@@ -770,26 +790,27 @@ async def test_weather_measurements_without_forecast(
 
 
 @pytest.mark.parametrize(
-    "unit,amount,expected",
+    "unit,amount,expected,unknown_type",
     [
-        ("in", 0.02, "Да, возьмите зонт: дождь начнётся в полдень."),
-        ("mm", 0.508, "Да, возьмите зонт: дождь начнётся в полдень."),
-        ("in", 0.01, "Зонт не понадобится, осадков не ожидается."),
+        ("in", 0.02, "Да, возьмите зонт: дождь начнётся в полдень.", True),
+        ("mm", 0.508, "Да, возьмите зонт: дождь начнётся в полдень.", True),
+        ("in", 0.01, "Зонт не понадобится, осадков не ожидается.", False),
     ],
 )
 async def test_weather_hourly_rain_threshold_uses_millimeters(
-    hass, weather, fixed_time, forecast_service, forecasts, unit, amount, expected
+    hass, weather, fixed_time, forecast_service, forecasts, unit, amount, expected, unknown_type
 ):
     handler, entity = weather
     context, _ = forecast_service
     hass.states.async_set(entity, "cloudy", {**CURRENT, "precipitation_unit": unit})
     forecasts["hourly"] = [forecast(13, 12, 7, "cloudy", precipitation=amount)]
     assert await handler({"id": "umbrella", "sentence": "нужен ли зонт"}, context) == expected
-    # Amount alone is not evidence that snow or thunderstorms have started.
-    for sentence, expected in (
-        ("когда начнётся снег", "В ближайшие дни снега не ожидается."),
-        ("когда начнётся гроза", "В ближайшие дни грозы не ожидается."),
-    ):
+    # Количество осадков не позволяет определить их вид.
+    for sentence, precip in (("когда начнётся снег", "снега"), ("когда начнётся гроза", "грозы")):
+        expected = (
+            f"Прогноз пока не показывает, когда ждать {precip}."
+            if unknown_type else f"В ближайшие дни {precip} не ожидается."
+        )
         assert await handler({"id": "start", "sentence": sentence}, context) == expected
 
 
@@ -967,7 +988,7 @@ async def test_weather_rechecks_state_after_forecast(hass, weather, fixed_time):
         "weather", "get_forecasts", get_forecasts, supports_response=SupportsResponse.ONLY
     )
     assert await handler({"id": "weather", "sentence": "погода"}, Context()) == UNAVAILABLE
-    assert calls == ["daily", "hourly"]
+    assert calls == ["hourly"]
 
 
 @pytest.mark.parametrize("period", ["daily", "hourly"])
@@ -990,7 +1011,7 @@ async def test_forecast_does_not_mix_values_and_units(hass, weather, fixed_time,
     )
 
     hass.states.async_set(entity, "cloudy", {**CURRENT, "temperature_unit": "°C"})
-    assert await handler({"id": "temp", "sentence": "температура завтра"}, Context()) == UNAVAILABLE
+    assert await handler({"id": "precip", "sentence": "будет ли дождь завтра"}, Context()) == UNAVAILABLE
     assert calls == (["daily"] if period == "daily" else ["daily", "hourly"])
 
     hass.states.async_set(entity, "cloudy", {**CURRENT, "temperature_unit": "°C"})
@@ -1018,6 +1039,31 @@ async def test_rain_questions_do_not_treat_snowfall_as_rain(
     assert await handler({"id": "end", "sentence": "когда закончится дождь"}, context) == (
         "Дождь закончится в одиннадцать утра."
     )
+
+
+@pytest.mark.parametrize(
+    "language,sentence,unknown,start",
+    [
+        ("ru", "Когда начнётся дождь?",
+         "Прогноз пока не показывает, когда ждать дождя.", "Дождь начнётся в полдень."),
+        ("en", "When will the rain start?",
+         "The forecast does not show when to expect rain.", "Rain will start at noon."),
+    ],
+)
+async def test_rain_start_can_be_unknown_until_a_later_wet_point(
+    hass, weather, fixed_time, forecast_service, forecasts, language, sentence, unknown, start
+):
+    handler, entity = weather
+    context, _ = forecast_service
+    hass.states.async_set(entity, "cloudy", CURRENT)
+    forecasts["hourly"] = [
+        {"datetime": "2026-12-13T10:30:00Z", "temperature": 6},
+        forecast(13, 11, 6, "cloudy"),
+    ]
+    trigger = {"id": "start", "sentence": sentence, "phrase_language": language}
+    assert await handler(trigger, context) == unknown
+    forecasts["hourly"].append(forecast(13, 12, 7, "rainy"))
+    assert await handler(trigger, context) == start
 
 
 @pytest.mark.parametrize("dry", [{"condition": "cloudy"}, {"precipitation": 0}])
@@ -1072,6 +1118,29 @@ async def test_precipitation_start_distinguishes_current_hour_from_future(
     )
 
 
+@pytest.mark.parametrize(
+    "hour,expected",
+    [
+        (None, "Сегодня вечером в прогнозе дождь."),
+        (21, "Да, возьмите зонт: на этот час в прогнозе дождь."),
+        (22, "Да, возьмите зонт: дождь начнётся в десять вечера."),
+    ],
+)
+async def test_umbrella_prioritizes_ongoing_or_future_rain(
+    hass, weather, fixed_zoned_time, forecast_service, forecasts, hour, expected
+):
+    fixed_zoned_time("UTC", datetime(2026, 12, 13, 21, tzinfo=UTC))
+    handler, entity = weather
+    context, _ = forecast_service
+    hass.states.async_set(entity, "cloudy", CURRENT)
+    forecasts["hourly"] = [forecast(13, 19, 7, "rainy")]
+    if hour is not None:
+        forecasts["hourly"].append(forecast(13, hour, 7, "rainy"))
+    sentence = "Нужен ли зонт сегодня вечером?"
+    assert_phrase("ru", sentence, "umbrella")
+    assert await handler({"id": "umbrella", "sentence": sentence}, context) == expected
+
+
 @pytest.mark.parametrize("gust,clause", [(None, ""), (39.6, ""), (43.2, ", with stronger gusts")])
 async def test_wind_only_mentions_stronger_observed_gusts(
     hass, weather, fixed_time, forecast_service, forecasts, gust, clause
@@ -1115,7 +1184,7 @@ async def test_russian_precipitation_time_preserves_minutes(
     [
         ("cloudy", "Идёт ли дождь?", "Сейчас дождя нет.", []),
         ("rainy", "Идет ли дождь?", "Да, сейчас дождь.", []),
-        ("cloudy", "Будет ли дождь?", "Да, дождь начнётся в полдень.", ["daily", "hourly"]),
+        ("cloudy", "Будет ли дождь?", "Да, дождь начнётся в полдень.", ["hourly"]),
     ],
 )
 async def test_current_rain_question_uses_entity_not_forecast(
@@ -1130,12 +1199,54 @@ async def test_current_rain_question_uses_entity_not_forecast(
 
 
 @pytest.mark.parametrize(
+    "hourly,daily,expected",
+    [
+        ("cloudy", "rainy", "Да, завтра дождь."),
+        ("cloudy", None, "На этот день прогноза пока нет."),
+        ("rainy", "cloudy", "Да, дождь начнётся завтра в полдень."),
+        (None, "rainy", "Да, завтра дождь."),
+    ],
+)
+async def test_rain_tomorrow_uses_both_sources_without_assuming_missing_hours_are_dry(
+    hass, weather, fixed_time, forecast_service, forecasts, hourly, daily, expected
+):
+    handler, entity = weather
+    context, _ = forecast_service
+    hass.states.async_set(entity, "cloudy", CURRENT)
+    forecasts["hourly"] = [forecast(14, 12, 7, hourly)] if hourly else []
+    forecasts["daily"] = [forecast(14, 0, 7, daily)] if daily else []
+    assert await handler({"id": "precip", "sentence": "будет ли дождь завтра"}, context) == expected
+
+
+@pytest.mark.parametrize(
+    "missing_hour,expected",
+    [(None, "Нет, завтра дождя не ожидается."), (12, "На этот день прогноза пока нет.")],
+)
+async def test_rain_tomorrow_uses_hourly_coverage_across_dst(
+    hass, weather, fixed_zoned_time, forecast_service, forecasts, missing_hour, expected
+):
+    fixed_zoned_time("Europe/Berlin", datetime(2026, 3, 28, 12, tzinfo=UTC))
+    handler, entity = weather
+    context, _ = forecast_service
+    hass.states.async_set(entity, "cloudy", CURRENT)
+    midnight = datetime(2026, 3, 28, 23, tzinfo=UTC)
+    forecasts["hourly"] = [
+        {"datetime": (midnight + timedelta(hours=hour)).isoformat(), "condition": "cloudy"}
+        for hour in range(23) if hour != missing_hour
+    ]
+    forecasts["daily"] = []
+    assert await handler({"id": "precip", "sentence": "будет ли дождь завтра"}, context) == expected
+
+
+@pytest.mark.parametrize(
     "weekend_hourly,sunday,expected",
     [
         ([], "cloudy", "Нет, на выходных дождя не ожидается."),
         ([forecast(12, 12, 6, "rainy")], "cloudy", "Да, завтра в прогнозе дождь."),
         ([], "rainy", "Да, в воскресенье в прогнозе дождь."),
-        ([], None, "На выходные пока нет данных об осадках."),
+        ([forecast(13, 12, 6, "cloudy")], None, "На выходные пока нет данных об осадках."),
+        ([forecast(13, hour, 6, "cloudy") for hour in range(24)], None,
+         "Нет, на выходных дождя не ожидается."),
     ],
 )
 async def test_weekend_rain_excludes_friday(

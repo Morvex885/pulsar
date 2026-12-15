@@ -10,7 +10,7 @@ from typing import Any, TypeIs
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Context, Event, EventStateChangedData, HomeAssistant, State, callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.util import dt as dt_util
@@ -185,29 +185,45 @@ async def async_load(
         now = dt_util.now()
         query = PACKS[phrase_language].weather.parse(trigger["sentence"], now.date())
         group = trigger["id"]
-        daily, hourly = [], []
-        current_only = (
+        if (
             group in ("humidity", "pressure")
             or group in ("temp", "wind") and not (query.offset or query.part)
             or group == "precip" and query.current_precipitation
-        )
-        if not current_only:
+        ):
+            periods = ()
+        elif group in ("precip", "umbrella") and (
+            query.span == "weekend" or query.offset and not query.part
+        ):
+            periods = ("daily", "hourly")
+        elif group not in ("precip", "umbrella", "start", "end", "wind") and (
+            query.span or query.offset and not query.part
+        ):
+            periods = ("daily",)
+        else:
+            periods = ("hourly",)
+
+        daily, hourly = [], []
+        if periods:
             with _stable_forecast_units(hass, state) as valid_units:
-                try:
-                    for period in ("daily", "hourly"):
+                for period in periods:
+                    try:
                         forecast = await async_forecast(hass, weather_entity, period, context)
-                        if not forecast or not await async_can_read(hass, context, weather_entity):
-                            return speech.UNAVAILABLE
-                        updated = hass.states.get(weather_entity)
-                        if not valid_units(updated):
-                            return speech.UNAVAILABLE
-                        state = updated
-                        if period == "daily":
-                            daily = forecast
-                        else:
-                            hourly = forecast
-                except (HomeAssistantError, TimeoutError):
-                    return speech.UNAVAILABLE
+                    except Unauthorized:
+                        return speech.UNAVAILABLE
+                    except (HomeAssistantError, TimeoutError):
+                        forecast = []
+                    if not await async_can_read(hass, context, weather_entity):
+                        return speech.UNAVAILABLE
+                    updated = hass.states.get(weather_entity)
+                    if not valid_units(updated):
+                        return speech.UNAVAILABLE
+                    state = updated
+                    if period == "daily":
+                        daily = forecast
+                    else:
+                        hourly = forecast
+            if not (daily or hourly):
+                return speech.UNAVAILABLE
         defaults = {
             f"{key}_unit": unit
             for key, unit in system_units(hass).items()

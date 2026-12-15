@@ -348,15 +348,15 @@ async def test_hourly_fetches_both_ends_of_fixed_offset_window(
 
 
 @pytest.mark.parametrize(
-    "date,utc_start,length,fixed_midnight,gap",
+    "date,utc_start,length,gap",
     [
-        ("2026-03-29", "2026-03-28T23:00:00", 23, "2026-03-28T22:00:00", False),
-        ("2026-10-25", "2026-10-24T22:00:00", 25, "2026-10-24T23:00:00", False),
-        ("2026-10-25", "2026-10-24T22:00:00", 25, "2026-10-24T23:00:00", True),
+        ("2026-03-29", "2026-03-28T23:00:00", 23, False),
+        ("2026-10-25", "2026-10-24T22:00:00", 25, False),
+        ("2026-10-25", "2026-10-24T22:00:00", 25, True),
     ],
 )
 async def test_daily_reaggregates_dst_from_local_hours_with_exact_rain_boundary(
-    hass, http, clock, date, utc_start, length, fixed_midnight, gap,
+    hass, http, clock, date, utc_start, length, gap,
 ):
     start = _time(utc_start)
     hour = timedelta(hours=1)
@@ -366,8 +366,10 @@ async def test_daily_reaggregates_dst_from_local_hours_with_exact_rain_boundary(
 
     def forecast(params):
         assert "daily" not in params
+        assert params["timezone"] == "GMT"
+        midnight = clock[0].replace(hour=0, minute=0)
         instants = [
-            instant for instant in _fixed_offset_hours(params, _time(fixed_midnight))
+            instant for instant in _fixed_offset_hours(params, midnight)
             if not gap or instant != start + 10 * hour
         ]
         return {"hourly": {
@@ -376,8 +378,8 @@ async def test_daily_reaggregates_dst_from_local_hours_with_exact_rain_boundary(
                                7 if start < t < end else 99 for t in instants],
             "weather_code": [95 if t == end - hour else 0 for t in instants],
             "wind_speed_10m": [3] * len(instants),
-            "precipitation_probability": [45] * len(instants),
-            "precipitation": [1 if start < t <= end else 99 for t in instants],
+            "precipitation_probability": [100 if t == start else 80 if t == end else 0 for t in instants],
+            "precipitation": [1 if t == end else 0 for t in instants],
         }}
 
     http.reply(_OPEN, forecast)
@@ -385,9 +387,40 @@ async def test_daily_reaggregates_dst_from_local_hours_with_exact_rain_boundary(
     assert len(result["rows"]) == 7
     assert result["rows"][0] == {
         "time": date, "temperature": 32, "templow": -9, "condition": "thunderstorm",
-        "wind_speed": 3, "precipitation_probability": 45,
-        **({"partial": True} if gap else {"precipitation": length}),
+        "wind_speed": 3, "precipitation_probability": 80,
+        **({"partial": True} if gap else {"precipitation": 1}),
     }
+    assert result["rows"][1]["precipitation_probability"] == 0
+
+
+async def test_daily_half_hour_dst_keeps_full_days_and_omits_uncertain_rain(hass, http, clock):
+    clock[0] = _time("2026-10-02T00:15:00")
+    http.reply(_GEOCODING, {"results": [_place(
+        name="Lord Howe", timezone="Australia/Lord_Howe", country="Australia",
+        latitude=-31.55, longitude=159.08,
+    )]})
+
+    def forecast(params):
+        assert params["timezone"] == "GMT"
+        instants = _fixed_offset_hours(params, _time("2026-10-02T00:00:00"))
+        rain = {_time("2026-10-03T14:00:00"): 6, _time("2026-10-05T13:00:00"): 3}
+        return {"hourly": {
+            "time": [int(t.timestamp()) for t in instants],
+            "temperature_2m": [5 if t == _time("2026-10-01T14:00:00") else 10 for t in instants],
+            "precipitation": [rain.get(t, 0) for t in instants],
+        }}
+
+    http.reply(_OPEN, forecast)
+    result = await CityWeather(hass).async_weather("Lord Howe", "daily", 0, "en")
+    assert result["rows"] == [
+        {"time": "2026-10-02", "temperature": 10, "templow": 5, "precipitation": 0},
+        {"time": "2026-10-03", "temperature": 10, "templow": 10},
+        {"time": "2026-10-04", "temperature": 10, "templow": 10, "partial": True},
+        {"time": "2026-10-05", "temperature": 10, "templow": 10, "precipitation": 3},
+        {"time": "2026-10-06", "temperature": 10, "templow": 10, "precipitation": 0},
+        {"time": "2026-10-07", "temperature": 10, "templow": 10, "precipitation": 0},
+        {"time": "2026-10-08", "temperature": 10, "templow": 10, "precipitation": 0},
+    ]
 
 
 @pytest.mark.parametrize(

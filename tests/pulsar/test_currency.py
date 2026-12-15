@@ -431,6 +431,14 @@ async def test_russian_conversion_requires_czech_qualifier_for_crowns(hass, sens
         (english_request("convert", "Convert one point dollars to euros"), UNKNOWN_EN),
         (english_request("convert", "Convert one point twenty dollars to euros"), UNKNOWN_EN),
         (english_request("convert", "Convert one point five point two dollars to euros"), UNKNOWN_EN),
+        (english_request("convert", "Convert about umpteen dollars to euros"), UNKNOWN_EN),
+        (english_request("convert", "Convert about one blarg dollars to euros"), UNKNOWN_EN),
+        (english_request("convert", "Convert about dollars to euros"), UNKNOWN_EN),
+        (english_request("convert", "Convert about . dollars to euros"), UNKNOWN_EN),
+        (request("convert", "Сколько будет несколько долларов в евро"), UNKNOWN),
+        (request("convert", "Сколько будет двадцать с лишним долларов в евро"), UNKNOWN),
+        (request("convert", "Сколько будет примерно −200 долларов в евро"), UNKNOWN),
+        (request("convert", "Сколько будет , долларов в евро"), UNKNOWN),
         (
             request("convert", "пять долларов в евро"),
             "Пять долларов — это четыре целых семь десятых евро по курсу ЦБ.",
@@ -1081,6 +1089,34 @@ async def test_table_selected_sensor_rename_and_unavailability(hass, sensor, mon
         (
             english_request("all", "Exchange rates today"),
             "Rates according to the sensor: euro — 1.25 US dollars, British pound — 1.562 US dollars.",
+        ),
+        (
+            english_request("convert", "Convert about 200 dollars to euros"),
+            "200 US dollars is 160 euros according to the sensor.",
+        ),
+        (
+            english_request("convert", "Convert about one point five euros to US dollars"),
+            "1.5 euros is 1.875 US dollars according to the sensor.",
+        ),
+        (
+            english_request("convert", "Convert dollars to euros"),
+            "1 US dollar is 0.8 euros according to the sensor.",
+        ),
+        (
+            request("convert", "Сколько будет 200 долларов в евро"),
+            "Двести долларов — это сто шестьдесят евро по данным сенсора.",
+        ),
+        (
+            request("convert", "Сколько будет примерно сто двадцать пять долларов в евро"),
+            "Сто двадцать пять долларов — это сто евро по данным сенсора.",
+        ),
+        (
+            request("convert", "Переведи примерно $200 в евро"),
+            "Двести долларов — это сто шестьдесят евро по данным сенсора.",
+        ),
+        (
+            request("convert", "Доллар в евро"),
+            "Один доллар — это 0,8 евро по данным сенсора.",
         ),
         (
             request("convert", "Полторы тысячи долларов в евро", "Полторы тысячи долларов"),

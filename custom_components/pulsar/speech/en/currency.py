@@ -100,21 +100,34 @@ _EN_NUMBERS = {
     )
 }
 _EN_SCALES = {"thousand": 1_000, "million": 1_000_000, "billion": 1_000_000_000}
-_EN_NUMBER_TOKENS = re.compile(r"[a-z]+|\d+(?:,\d{3})*(?:\.\d+)?|\.\d+")
-_AMOUNT_PREFIX = re.compile(r"^\s*(?:convert\s+)?[$€£₽]?\s*")
+_EN_NUMBER_TOKENS = re.compile(
+    r"[a-z]+|\d+(?:,\d{3})*(?:\.\d+)?|\.\d+|((?<=[a-z])-(?=[a-z]))|\S"
+)
+_AMOUNT_PREFIX = re.compile(
+    r"^\s*(?:please\s+)?(?:convert\s+|how much is\s+|what(?: is|'s)\s+)?"
+    r"(?:(about|around|approximately|roughly)\s+)?[$€£₽]?\s*",
+    re.IGNORECASE,
+)
 _NEGATIVE = re.compile(r"^(?:[-−]|\b(?:minus|negative)\b)")
 
 
-def _english_amount(raw: str) -> float | None:
-    text = _AMOUNT_PREFIX.sub("", raw.lower(), count=1)
+def _english_amount(text: str, *, approximate: bool) -> float | None:
+    text = text.strip()
+    if not text:
+        return None if approximate else 1.0
+    if text == "a":
+        return 1.0
     if _NEGATIVE.match(text):
         return None
 
     total = current = fraction = None
+    token = ""
     for match in _EN_NUMBER_TOKENS.finditer(text):
+        if match[1]:
+            continue  # Дефис в составном числительном.
         token = match[0]
         value = _EN_NUMBERS.get(token)
-        numeric = token[0].isdecimal() or token.startswith(".")
+        numeric = token[0].isdecimal() or (token[0] == "." and len(token) > 1)
         if fraction is not None:
             if value is not None and value < 10:
                 fraction.append(str(value))
@@ -143,13 +156,15 @@ def _english_amount(raw: str) -> float | None:
             total = (total or 0) + (1 if current is None else current) * _EN_SCALES[token]
             current = None
         elif token != "and" and not (token == "a" and current is None):
-            break
+            return None
 
     if fraction is not None:
         if not fraction:
             return None
         current = (current or 0) + Decimal("0." + "".join(fraction))
-    return 1.0 if total is None and current is None else float((total or 0) + (current or 0))
+    if (total is None and current is None) or token in ("and", "a"):
+        return None
+    return float((total or 0) + (current or 0))
 
 
 _PAIR = re.compile(r"^(.+)\s+(?:to|in|against)\s+(.+)$", re.IGNORECASE | re.DOTALL)
@@ -157,14 +172,18 @@ _EXPLICIT_CBR = re.compile(r"\b(?:bank of russia|central bank of russia|cbr)\b",
 _CODE = re.compile(r"\b([A-Z]{3})(?:\s+(?i:today|tomorrow|now))?[.?!]*\s*$")
 
 
-def _detect(text: str) -> str | None:
+def _find_currency(text: str) -> tuple[str, int] | None:
     lowered = text.lower()
     for code, pattern in _EN_PATTERNS.items():
-        if re.search(pattern, lowered):
-            return code
-    if match := _CODE.search(_EXPLICIT_CBR.sub("", text)):
-        return match[1]
+        if match := re.search(pattern, lowered):
+            return code, match.start()
+    if match := _CODE.search(_EXPLICIT_CBR.sub(lambda explicit: " " * len(explicit[0]), text)):
+        return match[1], match.start()
     return None
+
+
+def _detect(text: str) -> str | None:
+    return found[0] if (found := _find_currency(text)) else None
 
 
 def parse(trigger: dict) -> CurrencyQuery | None:
@@ -187,11 +206,19 @@ def parse(trigger: dict) -> CurrencyQuery | None:
             return None
     elif kind == "convert":
         return None
-    if not (base := _detect(text)):
-        return None
-    amount = 1 if kind == "rate" else _english_amount(text)
-    if amount is None:
-        return None
+    amount = 1
+    if kind == "rate":
+        if not (base := _detect(text)):
+            return None
+    else:
+        prefix = _AMOUNT_PREFIX.match(text)
+        text = text[prefix.end():]
+        if not (found := _find_currency(text)):
+            return None
+        base, start = found
+        amount = _english_amount(text[:start].lower(), approximate=bool(prefix[1]))
+        if amount is None:
+            return None
     return CurrencyQuery("rate" if kind == "rate" else "convert", base, quote, amount, when, cbr_only)
 
 

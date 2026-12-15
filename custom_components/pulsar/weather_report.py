@@ -117,7 +117,7 @@ def build_report(
         return convert_value(value, _PHYSICAL[key], targets[key], key)
 
     def precipitation_at(row: Mapping, states: set[str], threshold: float, generic: bool) -> bool | None:
-        """Distinguish confirmed absence from missing or untyped precipitation data."""
+        """Отличает отсутствие осадков от неизвестного количества или вида."""
         condition = row.get("condition")
         if condition in states:
             return True
@@ -177,26 +177,34 @@ def build_report(
         key=lambda item: item[0].timestamp(),
     )
 
-    def first_future(states: set[str], generic: bool, *, wet: bool, limit: float | None = None):
+    def first_clear(states: set[str], generic: bool, *, limit: float | None = None) -> datetime | None:
         for time, point in hours:
             distance = time.timestamp() - now_stamp
             if limit is not None and distance > limit:
                 break
-            if distance > 0 and precipitation_at(point, states, 0.3, generic) is wet:
-                return time, point
+            if distance > 0 and precipitation_at(point, states, 0.3, generic) is False:
+                return time
         return None
 
     if group == "start":
         if state in conditions:
             return report("already", condition=state)
-        if event := first_future(conditions, generic, wet=True):
-            return report("starts", time=event[0], condition=wet_name(event[1]))
-        return report("no_point")
+        seen, unknown = False, False
+        for time, point in hours:
+            if time.timestamp() <= now_stamp:
+                continue
+            seen = True
+            status = precipitation_at(point, conditions, 0.3, generic)
+            if status is True:
+                return report("starts", time=time, condition=wet_name(point))
+            if status is None:
+                unknown = True
+        return report("no_point" if seen and not unknown else "unknown_start")
     if group == "end":
         if state not in conditions:
             return report("not_now")
-        if event := first_future(conditions, generic, wet=False):
-            return report("ends", time=event[0], condition=state)
+        if time := first_clear(conditions, generic):
+            return report("ends", time=time, condition=state)
         return report("no_point", condition=state)
 
     window = {"day": day, "label": label}
@@ -228,10 +236,6 @@ def build_report(
         )
         return wind_report("part", speed, _middle(rows, first, last).get("wind_bearing"), gusts)
 
-    wet = next(
-        ((time, point) for time, point in rows if precipitation_at(point, conditions, 0.3, generic)),
-        None,
-    )
     days = {}
     if day is not None or query.span:
         for point in daily:
@@ -239,54 +243,78 @@ def build_report(
                 days.setdefault(point_day, point)
 
     if group in ("precip", "umbrella"):
+        def dry_day(day: date, rows: list[tuple[datetime, dict]]) -> bool:
+            # Считаем непрерывное покрытие до местной полуночи, включая дни перевода часов.
+            midnight = datetime.combine(day, datetime.min.time(), now.tzinfo)
+            end = (midnight + timedelta(days=1)).timestamp()
+            covered_until = max(midnight.timestamp(), now_stamp)
+            for time, point in rows:
+                stamp = time.timestamp()
+                if stamp + 3600 <= covered_until:
+                    continue
+                if stamp > covered_until or precipitation_at(point, conditions, 0.3, generic) is not False:
+                    return False
+                covered_until = stamp + 3600
+                if covered_until >= end:
+                    return True
+            return False
+
         if query.span == "weekend":
-            weekend = _weekend(today)
             wet_days = []
             known = True
-            for date_ in weekend:
-                hourly_status = [
-                    precipitation_at(point, conditions, 0.3, generic)
-                    for time, point in hours if time.date() == date_ and time.timestamp() > now_stamp - 3600
+            for date_ in _weekend(today):
+                weekend_rows = [
+                    (time, point) for time, point in hours
+                    if time.date() == date_ and time.timestamp() > now_stamp - 3600
                 ]
                 daily_status = (
                     precipitation_at(point, conditions, 0.5, generic)
                     if (point := days.get(date_)) is not None else None
                 )
-                if daily_status or any(hourly_status):
-                    wet_days.append(date_)
-                elif daily_status is None and not (
-                    hourly_status and all(status is False for status in hourly_status)
+                if daily_status or any(
+                    precipitation_at(point, conditions, 0.3, generic) for _, point in weekend_rows
                 ):
-                    known = False
+                    wet_days.append(date_)
+                elif daily_status is None and known:
+                    known = dry_day(date_, weekend_rows)
             return report("precip_weekend", wet_days=wet_days, known=known)
         if day is None and state in conditions:
             return report("current", condition=state)
-        if rows:
-            if wet:
-                time, point = wet
-                distance = time.timestamp() - now_stamp
-                if -3600 < distance <= 0:
-                    return report("ongoing", condition=wet_name(point))
-                if distance <= -3600:
-                    return report("past_period", **window, condition=wet_name(point))
+        past = None
+        dry = bool(rows)
+        for time, point in rows:
+            status = precipitation_at(point, conditions, 0.3, generic)
+            if status is not True:
+                if status is None:
+                    dry = False
+                continue
+            distance = time.timestamp() - now_stamp
+            if distance > 0:
                 return report("window", **window, event=(time, wet_name(point)))
-            if all(precipitation_at(point, conditions, 0.3, generic) is False for _, point in rows):
-                return report("window", **window, event=None)
-            return report("no_period")
-        if query.part:
-            return report("no_period")
-        if (point := days.get(day)) is None:
-            return report("no_day")
-        status = precipitation_at(point, conditions, 0.5, generic)
+            if distance > -3600:
+                return report("ongoing", condition=wet_name(point))
+            if past is None:
+                past = point
+        if past is not None:
+            return report("past_period", **window, condition=wet_name(past))
+        if query.part or rows and day is None:
+            return report("window", **window, event=None) if dry else report("no_period")
+
+        point = days.get(day)
+        status = precipitation_at(point, conditions, 0.5, generic) if point is not None else None
+        if status is not True and day is not None and dry and dry_day(day, rows):
+            return report("window", **window, event=None)
         if status is None:
             return report("no_day")
-        condition = point.get("condition")
-        if not status:
-            condition = None
-        elif condition not in _PRECIP["any"]:
+        condition = point.get("condition") if status else None
+        if status and condition not in _PRECIP["any"]:
             condition = "possible"
         return report("day", day=day, condition=condition)
 
+    wet = next(
+        ((time, point) for time, point in rows if precipitation_at(point, conditions, 0.3, generic)),
+        None,
+    )
     units = {"temperature": targets["temperature"]}
 
     def day_summary(day: date, point: Mapping) -> dict:
@@ -380,8 +408,8 @@ def build_report(
         if (shown := display(chosen, "temperature")) is not None:
             outlook = (part, shown)
     if state in _PRECIP["any"]:
-        end = first_future(_PRECIP["any"], True, wet=False, limit=12 * 3600)
-        precipitation = ("ends", end[0], None) if end else ("continues", None, None)
+        end = first_clear(_PRECIP["any"], True, limit=12 * 3600)
+        precipitation = ("ends", end, None) if end else ("continues", None, None)
     elif wet:
         time, point = wet
         precipitation = ("starts" if time.timestamp() > now_stamp else "ongoing", time, wet_name(point))

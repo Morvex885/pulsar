@@ -348,7 +348,6 @@ def _open_dst_daily(body: object, now: datetime) -> list[dict] | None:
         for variable, high, low in (
             ("temperature_2m", "temperature", "templow"),
             ("wind_speed_10m", "wind_speed", None),
-            ("precipitation_probability", "precipitation_probability", None),
             ("weather_code", "condition", None),
         ):
             column = section.get(variable)
@@ -365,24 +364,48 @@ def _open_dst_daily(body: object, now: datetime) -> list[dict] | None:
 
         start = _day_start(day, now.tzinfo)
         end = _day_start(day + timedelta(days=1), now.tzinfo)
-        hours, remainder = divmod(end - start, _HOUR)
-        if remainder or len(instants) != hours or any(
-            start + i * _HOUR not in samples for i in range(hours)
-        ):
+        first = start.replace(minute=0, second=0, microsecond=0)
+        if first < start:
+            first += _HOUR
+        last_hour = end.replace(minute=0, second=0, microsecond=0)
+        hours = (last_hour - first) // _HOUR
+        calendar_hours = hours + (last_hour < end)
+        complete = len(instants) == calendar_hours and all(
+            first + i * _HOUR in samples for i in range(calendar_hours)
+        )
+
+        rain_column = section.get("precipitation")
+        probability_column = section.get("precipitation_probability")
+        total: int | float | None = 0 if complete else None
+        probability = None
+        aligned = first == start and last_hour == end
+        # Осадки и их вероятность относятся к часу до отметки, включая следующую полночь.
+        # При дробной границе вероятность для части часа неизвестна.
+        for i in range(1, hours + 1):
+            index = samples.get(first + i * _HOUR)
+            if index is None:
+                total = None
+                continue
+            if total is not None:
+                rain = _open_hour_value(rain_column, index)
+                total = None if rain is None or rain < 0 else total + rain
+            if aligned and (value := _open_hour_value(probability_column, index)) is not None:
+                probability = value if probability is None else max(probability, value)
+        if probability is not None:
+            row["precipitation_probability"] = probability
+
+        # Если полночь разрезает час, его вклад известен только при нулевых осадках.
+        if total is not None and not aligned:
+            for split, hour_end in ((first > start, first), (last_hour < end, last_hour + _HOUR)):
+                if split:
+                    index = samples.get(hour_end)
+                    if index is None or _open_hour_value(rain_column, index) != 0:
+                        total = None
+                        break
+        if not complete or (total is None and (end - start) % _HOUR):
             row["partial"] = True
-        else:
-            column = section.get("precipitation")
-            total = 0
-            # Open-Meteo отмечает осадки концом часа, включая полночь следующих суток.
-            for i in range(1, hours + 1):
-                index = samples.get(start + i * _HOUR)
-                rain = None if index is None else _open_hour_value(column, index)
-                if rain is None or rain < 0:
-                    break
-                total += rain
-            else:
-                if _number(total) is not None:
-                    row["precipitation"] = total
+        if _number(total) is not None:
+            row["precipitation"] = total
 
         if len(row) > 1 + ("partial" in row):
             rows.append(row)
@@ -671,15 +694,22 @@ class CityWeather:
         params = {
             "latitude": latitude,
             "longitude": longitude,
-            "timezone": timezone,
+            # При дробном смещении Open-Meteo сдвигает метки, но не часовые данные.
+            "timezone": "GMT" if dst_daily else timezone,
             "forecast_days": 7,
             "wind_speed_unit": "ms",
             "timeformat": "iso8601" if section == "daily" else "unixtime",
             section: ",".join(fields),
         }
-        if section == "hourly":
+        if dst_daily:
+            utc_today = now.astimezone(UTC).date()
+            start = _day_start(today, zone)
+            end = _day_start(today + timedelta(days=7), zone)
+            params["past_days"] = (utc_today - start.date()).days
+            params["forecast_days"] = ((end + _HOUR).date() - utc_today).days + 1
+        elif section == "hourly":
             params["past_days"] = 1
-            params["forecast_days"] = 8 if dst_daily else day + 2
+            params["forecast_days"] = day + 2
         rows = None
         try:
             async with self._open_forecast.request(client, _OPEN_METEO, params) as response:

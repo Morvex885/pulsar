@@ -132,44 +132,68 @@ _RATE_PREFIX = re.compile(
     r"^\s*(?:а\s+)?(?:какой\s+)?(?:(?:сейчас|сегодня|теперь|завтра)\s+)?(?:будет\s+)?курс\s+",
     re.IGNORECASE,
 )
-_AMOUNT_PREFIX = re.compile(r"^\s*(?:(?:переведи(?:те)?|конвертируй(?:те)?)\s+)?[$€£₽]?\s*")
+_AMOUNT_PREFIX = re.compile(
+    r"^\s*(?:а\s+)?(?:пожалуйста\s*,?\s+)?"
+    r"(?:(?:переведи(?:те)?|конвертируй(?:те)?|сколько"
+    r"(?:\s+(?:сейчас|сегодня|завтра))?(?:\s+(?:будет(?:\s+стоить)?|стоит|получится))?)\s+)?"
+    r"(?:(примерно|около|приблизительно|порядка)\s+)?",
+    re.IGNORECASE,
+)
+_AMOUNT_QUALIFIER = re.compile(
+    r"\b(?:американск|японск|китайск|британск|английск|швейцарск|казах(?:стан)?ск|"
+    r"турецк|украинск|эмиратск|грузинск|армянск|узбекск|киргизск|таджикск|"
+    r"индийск|тайск|польск|(?:южно)?корейск|азербайджанск|вьетнамск|российск)[а-я]*\s+$"
+)
+_CURRENCY_SYMBOLS = "$€£₽"
 _NEGATIVE = re.compile(r"^(?:[-−]|\bминус\b)")
-_AMOUNT_TOKENS = re.compile(r"\d+(?:[ \u00a0\u202f]\d{3}(?!\d))*(?:[.,]\d+)?|[.,]\d+|[а-я]+")
+_AMOUNT_TOKENS = re.compile(
+    r"\d+(?:[ \u00a0\u202f]\d{3}(?!\d))*(?:[.,]\d+)?|[.,]\d+|[а-я]+\.?|\S"
+)
 _SCALES = (("миллиард", 10**9), ("миллион", 10**6), ("тысяч", 10**3), ("тыщ", 10**3))
 _SHORT_SCALES = {"млрд": 10**9, "млн": 10**6, "тыс": 10**3, "к": 10**3}
 
 
-def _detect(text: str) -> str | None:
+def _find_currency(text: str) -> tuple[str, int] | None:
     lowered = text.lower().replace("ё", "е")
     for code, forms in _CURRENCIES.items():
-        if re.search(forms[-1], lowered):
-            return code
+        if match := re.search(forms[-1], lowered):
+            return code, match.start()
     if match := _CODE.search(text):
-        return match[1]
+        return match[1], match.start()
     return None
 
 
-def _amount(raw: str) -> float | None:
-    text = _AMOUNT_PREFIX.sub("", raw.lower().replace("ё", "е"), count=1)
+def _detect(text: str) -> str | None:
+    return found[0] if (found := _find_currency(text)) else None
+
+
+def _amount(text: str, *, approximate: bool) -> float | None:
+    text = text.strip()
+    if not text:
+        return None if approximate else 1.0
     if _NEGATIVE.match(text):
         return None
 
     total = current = None
+    token = ""
     for match in _AMOUNT_TOKENS.finditer(text):
         token = match[0]
         if token in _NUMBER_WORDS:
             current = (current or 0) + Decimal(str(_NUMBER_WORDS[token]))
-        elif token[0].isdecimal() or token[0] in ".,":
+        elif token[0].isdecimal() or (token[0] in ".," and len(token) > 1):
             current = (current or 0) + Decimal("".join(token.split()).replace(",", "."))
         elif token != "и":
-            scale = _SHORT_SCALES.get(token) or next(
-                (value for stem, value in _SCALES if token.startswith(stem)), None
+            word = token.removesuffix(".")
+            scale = _SHORT_SCALES.get(word) or next(
+                (value for stem, value in _SCALES if word.startswith(stem)), None
             )
-            if scale is None or (token == "к" and current is None):
-                break
+            if scale is None or (word == "к" and current is None):
+                return None
             total = (total or 0) + (1 if current is None else current) * scale
             current = None
-    return 1.0 if total is None and current is None else float((total or 0) + (current or 0))
+    if (total is None and current is None) or token == "и":
+        return None
+    return float((total or 0) + (current or 0))
 
 
 def parse(trigger: dict) -> CurrencyQuery | None:
@@ -188,7 +212,7 @@ def parse(trigger: dict) -> CurrencyQuery | None:
 
     if kind == "convert_rub":
         quote = "RUB"
-        text = re.split(r"\bсколько\b", sentence, maxsplit=1, flags=re.IGNORECASE)[0]
+        text = re.split(r"\s+(?:это\s+)?сколько\s+рублей\b", sentence, maxsplit=1, flags=re.IGNORECASE)[0]
     else:
         parts = re.split(r"\s+в\s+", sentence, flags=re.IGNORECASE)
         if len(parts) < 2 or not (quote := _detect(parts[-1])):
@@ -197,7 +221,20 @@ def parse(trigger: dict) -> CurrencyQuery | None:
         if quote == "RUB" and _RUB_TARGET.search(sentence) and _RATE_PREFIX.match(text):
             base = _detect(text)
             return CurrencyQuery("rate", base, "RUB", 1, when, cbr_only) if base else None
-    if not (base := _detect(text)) or (amount := _amount(text)) is None:
+    prefix = _AMOUNT_PREFIX.match(text)
+    text = text[prefix.end():]
+    if not (found := _find_currency(text)):
+        return None
+    base, start = found
+    if text[0] in _CURRENCY_SYMBOLS:
+        # Знак валюты может стоять перед суммой: «$200» или «$200 долларов».
+        text = text[1:]
+        if start:
+            start -= 1
+        else:
+            start = rest[1] if (rest := _find_currency(text)) else len(text)
+    number = _AMOUNT_QUALIFIER.sub("", text[:start].lower().replace("ё", "е"))
+    if (amount := _amount(number, approximate=bool(prefix[1]))) is None:
         return None
     return CurrencyQuery("convert", base, quote, amount, when, cbr_only)
 
