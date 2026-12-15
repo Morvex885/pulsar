@@ -64,5 +64,5 @@ pub fn spawn(
     _muted: bool,
     _master_gain: f32,
 ) -> Result<(SendspinHandle, UnboundedReceiver<SendspinEvent>), String> {
-    Err("sendspin: built without sendspin-cpp".into())
+    Err(crate::messages::without_cpp(pulsar_core::i18n::language()).into())
 }

@@ -26,6 +26,11 @@ use std::io::{BufReader, BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use pulsar_core::i18n::{init_from_env, language};
+
+#[path = "../ww_offline_messages.rs"]
+mod msg;
+
 use pulsar_audio::engine::{
     LEGACY_SPOTTER_TO_VQE, Lib, LoadError, SPOTTER_RATE, SPOTTER_TO_VQE, SPOTTER_TYPES, Spotter,
     SpotterConf, VQE_MODELS, VQE_OMNI, Vqe, VqeStep, db_to_gain, preload_deps, spotter_layout,
@@ -43,6 +48,7 @@ macro_rules! out {
 }
 
 fn main() -> ExitCode {
+    init_from_env();
     ExitCode::from(run())
 }
 
@@ -61,7 +67,8 @@ fn run() -> u8 {
     if let Some(&c) = spk_channels.iter().find(|&&c| c as usize >= cap) {
         let _ = writeln!(
             std::io::stderr(),
-            "SPK: no capture channel {c} ({cap} channels)"
+            "{}",
+            msg::bad_capture_channel(language(), c, cap)
         );
         return 2;
     }
@@ -70,10 +77,13 @@ fn run() -> u8 {
     if spk_channels.len() != m.spk_channels.len() {
         let _ = writeln!(
             std::io::stderr(),
-            "SPK: {} channels given, the {} preset takes {}",
-            spk_channels.len(),
-            m.vqe_preset,
-            m.spk_channels.len()
+            "{}",
+            msg::bad_capture_count(
+                language(),
+                spk_channels.len(),
+                m.vqe_preset,
+                m.spk_channels.len()
+            )
         );
         return 2;
     }
@@ -83,7 +93,7 @@ fn run() -> u8 {
             .first()
             .map(|a| a.to_string_lossy())
             .unwrap_or_default();
-        let _ = writeln!(std::io::stderr(), "usage: {argv0} wav [model_dir]");
+        let _ = writeln!(std::io::stderr(), "{}", msg::usage(language(), &argv0));
         return 2;
     }
     let model_dir = args
@@ -98,7 +108,7 @@ fn run() -> u8 {
             return 1;
         }
         Err(LoadError::Missing(name)) => {
-            out!("missing {name}");
+            out!("{}", msg::missing_symbol(language(), name));
             return 1;
         }
     };
@@ -116,7 +126,7 @@ fn run() -> u8 {
     let mut vqe = match Vqe::new(&lib, m.vqe_preset, Path::new(VQE_MODELS), nmic, nspk) {
         Ok(v) => v,
         Err((VqeStep::Config, e)) => {
-            out!("cfg: {e}");
+            out!("{}", msg::vqe_config(language(), e));
             return 1;
         }
         Err((VqeStep::Create, e)) => {
@@ -127,7 +137,7 @@ fn run() -> u8 {
     let frames = match usize::try_from(vqe.chunk()) {
         Ok(n @ 1..) => n,
         _ => {
-            out!("cfg: input chunk size {}", vqe.chunk());
+            out!("{}", msg::input_chunk(language(), vqe.chunk()));
             return 1;
         }
     };
@@ -135,7 +145,7 @@ fn run() -> u8 {
     let frame = match usize::try_from(vqe.frame()) {
         Ok(n @ 1..) => n,
         _ => {
-            out!("cfg: processing frame {}", vqe.frame());
+            out!("{}", msg::processing_frame(language(), vqe.frame()));
             return 1;
         }
     };
@@ -143,7 +153,14 @@ fn run() -> u8 {
     let conf = match SpotterConf::read(&lib, &model_dir) {
         Ok(c) => c,
         Err(e) => {
-            out!("conf: {}", e.as_deref().unwrap_or("ok"));
+            let lang = language();
+            out!(
+                "{}",
+                msg::spotter_configuration(
+                    lang,
+                    e.as_deref().unwrap_or_else(|| msg::no_error_details(lang))
+                )
+            );
             return 1;
         }
     };
@@ -165,17 +182,23 @@ fn run() -> u8 {
     let mut sp = match Spotter::create(&conf, SPOTTER_RATE, &layout.types) {
         (Some(sp), _) => sp,
         (None, e) => {
-            out!("spotter: {}", e.as_deref().unwrap_or("ok"));
+            let lang = language();
+            out!(
+                "{}",
+                msg::spotter_creation(
+                    lang,
+                    e.as_deref().unwrap_or_else(|| msg::no_error_details(lang))
+                )
+            );
             return 1;
         }
     };
     out!(
-        "model {}: {} channels",
-        model_dir.display(),
-        layout.types.len()
+        "{}",
+        msg::model(language(), model_dir.display(), layout.types.len())
     );
     if lib.event_name(0).is_none() {
-        out!("missing event_id_to_str");
+        out!("{}", msg::missing_symbol(language(), "event_id_to_str"));
         return 1;
     }
     let submit = std::env::var("SUBMIT")
@@ -206,7 +229,7 @@ fn run() -> u8 {
     let nch = layout.types.len();
     // Без каналов цикл подачи по SUBMIT не продвигался бы.
     if nch == 0 {
-        out!("spotter: no channels in the model");
+        out!("{}", msg::no_channels(language()));
         return 1;
     }
     let (mic_ch, spk_ch) = (m.mic_channels, spk_channels.as_slice());
@@ -248,20 +271,20 @@ fn run() -> u8 {
             }
         }
         if let Err(e) = vqe.process(&mics, &spk) {
-            out!("process: {e}");
+            out!("{}", msg::process(language(), e));
             return 1;
         }
         for (k, &ty) in layout.vqe.iter().enumerate() {
             let d = match vqe.output(ty) {
                 Ok(d) => d,
                 Err(e) => {
-                    out!("out {ty}: {e}");
+                    out!("{}", msg::output_error(language(), ty, e));
                     return 1;
                 }
             };
             // Утилита для замеров не подменяет каналы молча.
             if d.is_empty() {
-                out!("out {ty}: none in the preset");
+                out!("{}", msg::output_absent(language(), ty));
                 return 1;
             }
             for (i, &x) in d.iter().take(frame).enumerate() {
@@ -277,11 +300,14 @@ fn run() -> u8 {
             let d = match vqe.output(VQE_OMNI) {
                 Ok(d) if d.len() >= frame => d,
                 Ok(d) => {
-                    out!("out {VQE_OMNI}: {} of {frame} samples", d.len());
+                    out!(
+                        "{}",
+                        msg::sample_count(language(), VQE_OMNI, d.len(), frame)
+                    );
                     return 1;
                 }
                 Err(e) => {
-                    out!("out {VQE_OMNI}: {e}");
+                    out!("{}", msg::output_error(language(), VQE_OMNI, e));
                     return 1;
                 }
             };
@@ -298,7 +324,7 @@ fn run() -> u8 {
         pending.extend_from_slice(&sbuf);
         while pending.len() >= submit * nch {
             if let Err(e) = sp.submit(&pending[..submit * nch]) {
-                out!("submit: {e}");
+                out!("{}", msg::submit(language(), e));
                 return 1;
             }
             pending.drain(..submit * nch);
@@ -322,7 +348,7 @@ fn run() -> u8 {
                 let u = match sp.unhandled_bytes() {
                     Some(Ok(v)) => Some(v),
                     Some(Err(e)) => {
-                        out!("unhandled: {e}");
+                        out!("{}", msg::unhandled(language(), e));
                         None
                     }
                     None => None,
@@ -341,15 +367,19 @@ fn run() -> u8 {
         t += frames as f64 / f64::from(m.capture_rate);
         if t >= next_report {
             out!(
-                "t={t:6.2}s rms dBFS: speaker ref {:6.1}, vqe out {:6.1}",
-                10.0 * (spk_e / spk_n.max(1) as f64 + 1e-12).log10(),
-                10.0 * (out_e / out_n.max(1) as f64 + 1e-12).log10()
+                "{}",
+                msg::measure(
+                    language(),
+                    t,
+                    10.0 * (spk_e / spk_n.max(1) as f64 + 1e-12).log10(),
+                    10.0 * (out_e / out_n.max(1) as f64 + 1e-12).log10()
+                )
             );
             (spk_e, out_e, spk_n, out_n) = (0.0, 0.0, 0, 0);
             next_report += 1.0;
         }
     }
-    out!("done: {t:.1}s, hits={hits}");
+    out!("{}", msg::done(language(), t, hits));
     if let Some(mut w) = wav_out {
         let data = u32::try_from(out_samples * 2).unwrap_or(u32::MAX);
         if let Err(e) = w

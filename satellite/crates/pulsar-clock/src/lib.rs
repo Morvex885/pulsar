@@ -8,6 +8,7 @@ mod clock;
 mod clock_fx;
 mod font;
 mod light_sensor;
+mod messages;
 #[allow(unsafe_code)]
 mod sys;
 

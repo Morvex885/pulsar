@@ -36,7 +36,7 @@ class SkillTool(llm.Tool):
     async def async_call(self, hass, tool_input, llm_context) -> llm.ToolResult:
         data = await async_query(
             hass, self.operation, tool_input.tool_args, llm_context.context or Context(),
-            llm_context.assistant, language_code(llm_context.language, hass.config.language),
+            llm_context.assistant, language_code(llm_context.language),
         )
         return llm.ToolResult(data=data, error="error" in data)
 

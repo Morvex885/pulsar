@@ -77,7 +77,7 @@ def async_get_tools(
 ) -> LLMTools | None:
     if api_id != llm.LLM_API_ASSIST:
         return None
-    language = language_code(llm_context.language, hass.config.language)
+    language = language_code(llm_context.language)
     music = _music_context(hass, llm_context, language)
     tools = available_tools(hass, llm_context.assistant)
     if not tools:

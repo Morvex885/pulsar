@@ -6,19 +6,27 @@
 use std::process::ExitCode;
 
 use pulsar_alsa::{Format, HwRequest, Pcm, Stream};
+use pulsar_core::i18n::{init_from_env, language};
+
+#[path = "../probe_messages.rs"]
+mod messages;
 
 fn main() -> ExitCode {
+    init_from_env();
     if let Some(model) = pulsar_core::model::detect_model() {
         pulsar_alsa::init(model);
     }
     if let Err(e) = pulsar_alsa::load() {
-        eprintln!("load libasound: {e}");
+        eprintln!("{}", messages::load(language(), e));
         return ExitCode::FAILURE;
     }
     let mut pcm = match Pcm::open("null", Stream::Playback, false) {
         Ok(pcm) => pcm,
         Err(err) => {
-            eprintln!("open null PCM: {}", pulsar_alsa::strerror(err));
+            eprintln!(
+                "{}",
+                messages::open_null(language(), pulsar_alsa::strerror(err))
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -31,7 +39,10 @@ fn main() -> ExitCode {
         buffer_frames: Some(24576),
     });
     if let Some((what, err)) = t.failed {
-        eprintln!("{what}: {}", pulsar_alsa::strerror(err));
+        eprintln!(
+            "{}",
+            messages::failed_step(language(), what, pulsar_alsa::strerror(err))
+        );
     }
     let (near, actual) = (t.near, t.actual);
     let ok = t.failed.is_none()

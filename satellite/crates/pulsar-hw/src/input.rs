@@ -39,12 +39,14 @@ use std::time::Duration;
 
 use log::{debug, error, info, warn};
 use pulsar_core::Timers;
+use pulsar_core::i18n::language;
 use pulsar_core::model::Model;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::Instant;
 
+use crate::messages as msg;
 use crate::sys::{self, Evdev, KeyBits, RawInputEvent, SwBits};
 
 const EV_SYN: u16 = 0x00;
@@ -216,14 +218,14 @@ fn open_dev(
             Ok(dev) => register_dev(dev, name, &path),
             Err(e) => {
                 if !quiet {
-                    error!("input: open {path}: {}", crate::errstr(&e));
+                    error!("{}", msg::input_open(language(), &path, crate::errstr(&e)));
                 }
                 None
             }
         }
     });
     if fd.is_none() && !quiet && names.iter().any(|n| !n.is_empty()) {
-        error!("input: no usable device among {names:?}");
+        error!("{}", msg::input_missing(language(), names));
     }
     fd
 }
@@ -231,11 +233,14 @@ fn open_dev(
 fn register_dev(dev: Evdev, name: &str, path: &str) -> Option<AsyncFd<Evdev>> {
     match dev.into_async() {
         Ok(fd) => {
-            info!("input: \"{name}\" -> {path}");
+            info!("{}", msg::input_device(language(), name, path));
             Some(fd)
         }
         Err(e) => {
-            error!("input: poll {path}: {}", crate::errstr(&e));
+            error!(
+                "{}",
+                msg::input_poll_path(language(), path, crate::errstr(&e))
+            );
             None
         }
     }
@@ -254,7 +259,7 @@ fn open_mute_gpio(dir: &str, gpio: u32, quiet: bool) -> Option<(File, bool)> {
     let direction = pulsar_core::sysfs::trim(&direction);
     if direction != "in" {
         if !quiet {
-            warn!("input: gpio{gpio} is not an input ('{direction}'), no mute switch");
+            warn!("{}", msg::gpio_not_input(language(), gpio, direction));
         }
         return None;
     }
@@ -263,12 +268,12 @@ fn open_mute_gpio(dir: &str, gpio: u32, quiet: bool) -> Option<(File, bool)> {
     let opened = File::open(&path).and_then(|f| gpio_muted(&f).map(|muted| (f, muted)));
     match opened {
         Ok(value) => {
-            info!("input: mute switch on gpio{gpio}");
+            info!("{}", msg::gpio_mute(language(), gpio));
             Some(value)
         }
         Err(e) => {
             if !quiet {
-                error!("input: {path}: {}", crate::errstr(&e));
+                error!("{}", msg::gpio_open(language(), &path, crate::errstr(&e)));
             }
             None
         }
@@ -410,16 +415,19 @@ impl Machine {
     }
 
     fn emit(&self, b: Button, p: Press) {
-        let name = match b {
-            Button::Action => "action",
-            Button::VolumeUp => "volume up",
-            Button::VolumeDown => "volume down",
-        };
-        let press = match p {
-            Press::Long => "long",
-            Press::Short => "short",
-        };
-        info!("input: {name} {press}");
+        info!("{}", {
+            let lang = language();
+            let name = match b {
+                Button::Action => msg::action(lang),
+                Button::VolumeUp => msg::volume_up(lang),
+                Button::VolumeDown => msg::volume_down(lang),
+            };
+            let press = match p {
+                Press::Long => msg::long_press(lang),
+                Press::Short => msg::short_press(lang),
+            };
+            msg::button(lang, name, press)
+        });
         let _ = self.tx.send(InputEvent::Button(b, p));
     }
 
@@ -455,7 +463,7 @@ impl Machine {
                         .last_action_ms
                         .is_some_and(|l| now - l < MIN_ACTION_GAP_MS)
                 {
-                    info!("input: action touch ignored (held {held} ms)");
+                    info!("{}", msg::ignored_touch(language(), held));
                     return;
                 }
                 self.last_action_ms = Some(now);
@@ -464,7 +472,7 @@ impl Machine {
             return;
         }
         if code != KEY_VOLUMEUP && code != KEY_VOLUMEDOWN {
-            debug!("input: unhandled key {code}={value}");
+            debug!("{}", msg::unhandled_key(language(), code, value));
             return;
         }
         if value == 1 {
@@ -486,10 +494,7 @@ impl Machine {
             Tick::Action => {
                 if self.action_long_sent {
                     self.action_down = None;
-                    warn!(
-                        "input: action key held > {} s, assuming released",
-                        MAX_HOLD_MS / 1000
-                    );
+                    warn!("{}", msg::action_stuck(language(), MAX_HOLD_MS / 1000));
                     return;
                 }
                 self.action_long_sent = true;
@@ -505,10 +510,7 @@ impl Machine {
             Tick::Repeat => {
                 let Some(code) = self.repeat_code else { return };
                 if self.now() - self.repeat_since > MAX_HOLD_MS as i64 {
-                    warn!(
-                        "input: volume key held > {} s, assuming released",
-                        MAX_HOLD_MS / 1000
-                    );
+                    warn!("{}", msg::volume_stuck(language(), MAX_HOLD_MS / 1000));
                     self.disarm(Tick::Repeat);
                     self.repeat_code = None;
                     return;
@@ -525,7 +527,14 @@ impl Machine {
         if self.muted.replace(muted) == muted {
             return;
         }
-        info!("input: hardware mute {}", if muted { "on" } else { "off" });
+        info!(
+            "{}",
+            if muted {
+                msg::hardware_mute_on(language())
+            } else {
+                msg::hardware_mute_off(language())
+            }
+        );
         if notify {
             let event = if previous.is_some() && position.is_some() {
                 InputEvent::Mute(muted)
@@ -557,7 +566,12 @@ impl Machine {
 
     fn read_mute_state(&mut self, bits: io::Result<SwBits>, notify: bool) -> io::Result<()> {
         self.mute_series = None;
-        let bits = bits.inspect_err(|e| warn!("input: EVIOCGSW: {}", crate::errstr(e)))?;
+        let bits = bits.inspect_err(|e| {
+            warn!(
+                "{}",
+                msg::input_ioctl(language(), "EVIOCGSW", crate::errstr(e))
+            )
+        })?;
         self.set_mute_position(Some(test_bit(&bits, SW_MUTE_DEVICE)), notify);
         Ok(())
     }
@@ -568,7 +582,10 @@ impl Machine {
         let b = match bits {
             Ok(b) => b,
             Err(e) => {
-                warn!("input: EVIOCGKEY: {}", crate::errstr(&e));
+                warn!(
+                    "{}",
+                    msg::input_ioctl(language(), "EVIOCGKEY", crate::errstr(&e))
+                );
                 self.release_all();
                 return;
             }
@@ -600,7 +617,7 @@ impl Machine {
             };
             if e.type_ == EV_SYN {
                 if e.code == SYN_DROPPED {
-                    warn!("input: events dropped on fd {fd}, resyncing");
+                    warn!("{}", msg::input_dropped(language(), fd));
                     self.mute_series = None;
                     self.set_dropped(dev, true);
                     if dev == Dev::Mute && self.mute_is_switch {
@@ -627,7 +644,7 @@ impl Machine {
                 EV_KEY if self.mute_key != 0 && e.code == self.mute_key => {
                     // Считается только нажатие: 2 — автоповтор, 0 — отпускание.
                     if dev == self.mute_key_dev && e.value == 1 {
-                        info!("input: mute button");
+                        info!("{}", msg::mute_button(language()));
                         let _ = self.tx.send(InputEvent::MuteToggle);
                         self.mute_press(e);
                     }
@@ -765,9 +782,8 @@ impl Devices {
             Ok(v) => m.set_mute_position(Some(v), true),
             Err(e) => {
                 error!(
-                    "input: read gpio{}: {}",
-                    self.model.mute_gpio,
-                    crate::errstr(&e)
+                    "{}",
+                    msg::read_gpio(language(), self.model.mute_gpio, crate::errstr(&e))
                 );
                 self.mute_gpio = None;
                 m.mute_series = None;
@@ -824,7 +840,7 @@ fn ready(
     match r {
         Ok(()) => drain(m, devs, dev, buf, Read::Ready),
         Err(e) => {
-            error!("input: poll: {}", crate::errstr(&e));
+            error!("{}", msg::input_poll(language(), crate::errstr(&e)));
             devs.close(dev, m);
         }
     }
@@ -875,7 +891,7 @@ fn drain(m: &mut Machine, devs: &mut Devices, dev: Dev, buf: &mut [RawInputEvent
                 return;
             }
             Err(e) => {
-                error!("input: read: {}", crate::errstr(&e));
+                error!("{}", msg::input_read(language(), crate::errstr(&e)));
                 devs.close(dev, m);
                 return;
             }

@@ -568,7 +568,7 @@ function response(panel, content) {
     el(
       "pre",
       { class: "editor-code", tabindex: "0" },
-      "{% if language == 'ru' %}\nПо моим данным, {{ answer }}\n{% else %}\nAccording to my data, {{ answer }}\n{% endif %}",
+      `{% if language == '${panel.speechLanguage}' %}\n${panel.t("response_example_prefix")}{{ answer }}\n{% else %}\n{{ answer }}\n{% endif %}`,
     ),
     paragraph(panel, "response_answer_warning", "editor-warning"),
   );

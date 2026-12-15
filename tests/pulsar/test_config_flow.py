@@ -7,6 +7,7 @@ from string import Formatter
 from unittest.mock import patch
 
 import pytest
+import yaml
 from homeassistant.components.persistent_notification.helpers import (
     _async_get_or_create_notifications,
 )
@@ -175,6 +176,13 @@ async def test_actions_during_source_change(hass):
     actions = (await async_get_all_descriptions(hass))[DOMAIN]
     assert actions["exchange_rate"]["fields"]["base"]["required"]
     assert actions["city_weather"]["fields"]["day"]["selector"]["number"]["max"] == 6
+    for service in ("home_weather", "city_weather"):
+        period = actions[service]["fields"]["period"]["selector"]["select"]
+        assert period["translation_key"] == "period"
+        assert period["options"] == ["current", "daily", "hourly"]
+    when = actions["exchange_rate"]["fields"]["when"]["selector"]["select"]
+    assert when["translation_key"] == "when"
+    assert when["options"] == ["today", "tomorrow"]
     assert actions["home_weather"]["response"] == {"optional": False}
 
     hass.config_entries.async_update_entry(
@@ -253,30 +261,48 @@ async def test_currency_fallback_uses_only_current_configuration(hass, change):
     assert action.await_count == int(change not in ("while_reading", "reload"))
 
 
+_ROOT = Path(__file__).parents[2]
+_PULSAR_TRANSLATIONS = _ROOT / "custom_components" / DOMAIN / "translations"
+
+
+def _flatten(obj, prefix=""):
+    for key, value in obj.items():
+        path = f"{prefix}.{key}" if prefix else key
+        if isinstance(value, dict):
+            yield from _flatten(value, path)
+        else:
+            assert isinstance(value, str) and value.strip(), path
+            yield path, value
+
+
+def _placeholders(obj):
+    return {
+        path: {
+            field
+            for _, field, _, _ in Formatter().parse(value)
+            if field is not None
+        }
+        for path, value in _flatten(obj)
+    }
+
+
 async def test_native_translations(hass):
-    root = Path(__file__).parents[2] / "custom_components" / DOMAIN
-    en, ru = (
-        json.loads((root / "translations" / f"{language}.json").read_text(encoding="utf-8"))
-        for language in ("en", "ru")
-    )
-
-    def flatten(obj, prefix=""):
-        for key, value in obj.items():
-            path = f"{prefix}.{key}" if prefix else key
-            if isinstance(value, dict):
-                yield from flatten(value, path)
-            else:
-                yield path, value
-
-    for lang, resource in (("ru", ru), ("en", en)):
+    catalogs = {
+        file.stem: json.loads(file.read_text(encoding="utf-8"))
+        for file in _PULSAR_TRANSLATIONS.glob("*.json")
+    }
+    assert catalogs.keys() >= {"ru", "en"}
+    baseline = _placeholders(catalogs["en"])
+    for lang, resource in catalogs.items():
+        assert _placeholders(resource) == baseline, lang
         assert "options" not in resource
         assert set(resource["config"]["step"]) == {"confirm"}
         assert "](/pulsar)" in resource["config"]["create_entry"]["default"]
-        for category in ("config", "panel", "services"):
+        for category in ("config", "panel", "services", "selector"):
             prefix = f"component.{DOMAIN}.{category}."
             actual = await async_get_translations(hass, lang, category, [DOMAIN])
             expected = {
-                prefix + path: value for path, value in flatten(resource[category])
+                prefix + path: value for path, value in _flatten(resource[category])
             }
             assert expected
             translated = {
@@ -284,14 +310,19 @@ async def test_native_translations(hass):
             }
             assert translated == expected
 
-    def placeholders(obj):
-        return {
-            path: {
-                field
-                for _, field, _, _ in Formatter().parse(value)
-                if field is not None
-            }
-            for path, value in flatten(obj)
-        }
+    missing = await async_get_translations(hass, "qaa", "panel", [DOMAIN])
+    english = await async_get_translations(hass, "en", "panel", [DOMAIN])
+    assert missing == english
 
-    assert placeholders(en) == placeholders(ru)
+
+def test_supervisor_app_translations():
+    catalogs = {
+        file.stem: yaml.safe_load(file.read_text(encoding="utf-8"))
+        for file in (_ROOT / "pulsar_alisa" / "translations").glob("*.yaml")
+    }
+    assert catalogs.keys() >= {"ru", "en"}
+    baseline = _placeholders(catalogs["en"])
+    assert "configuration.threads.name" in baseline
+    assert "configuration.threads.description" in baseline
+    for lang, resource in catalogs.items():
+        assert _placeholders(resource) == baseline, lang

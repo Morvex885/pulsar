@@ -12,7 +12,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use log::{debug, error, info};
 use pulsar_alsa::{Format, HwRequest, Pcm};
+use pulsar_core::i18n::language;
 use pulsar_core::model::Model;
+
+use crate::messages;
 
 use crate::ffi::now_us;
 use crate::gain;
@@ -440,10 +443,7 @@ impl Io {
             } else {
                 0.0
             };
-            info!(
-                "sendspin: stream summary: {secs:.1} s written to the device, xruns {}",
-                self.xruns
-            );
+            info!("{}", messages::stream_summary(language(), secs, self.xruns));
             let _ = pcm.drop_frames();
         }
         self.close();
@@ -459,7 +459,7 @@ impl Io {
             24 => Format::S24_3Le,
             32 => Format::S32Le,
             bits => {
-                error!("sendspin: unsupported bit depth {bits}");
+                error!("{}", messages::unsupported_depth(language(), bits));
                 self.next_open_us = now + REOPEN_RETRY_US;
                 return false;
             }
@@ -496,17 +496,24 @@ impl Io {
             Err((step, err)) => {
                 if !self.open_failed_logged {
                     error!(
-                        "sendspin: ALSA '{}' {step} failed for {} Hz/{} ch/{} bit: {}",
-                        self.model.playback_pcm,
-                        self.want_rate,
-                        self.want_channels,
-                        self.want_bits,
-                        pulsar_alsa::strerror(err)
+                        "{}",
+                        messages::alsa_open_failed(
+                            language(),
+                            self.model.playback_pcm,
+                            step,
+                            self.want_rate,
+                            self.want_channels,
+                            self.want_bits,
+                            pulsar_alsa::strerror(err)
+                        )
                     );
                 }
                 self.open_failed_logged = true;
                 if opened {
-                    info!("sendspin: ALSA '{}' closed", self.model.playback_pcm);
+                    info!(
+                        "{}",
+                        messages::alsa_closed(language(), self.model.playback_pcm)
+                    );
                 }
                 self.next_open_us = now + REOPEN_RETRY_US;
                 return false;
@@ -525,19 +532,27 @@ impl Io {
         self.delay_max = 0;
         self.stats_us = now;
         info!(
-            "sendspin: ALSA '{}' open {} Hz/{} ch/{} bit (period {period}, buffer {buffer} frames = {:.0} ms)",
-            self.model.playback_pcm,
-            self.rate,
-            self.channels,
-            self.bits,
-            buffer as f64 * 1000.0 / f64::from(self.rate)
+            "{}",
+            messages::alsa_open(
+                language(),
+                self.model.playback_pcm,
+                self.rate,
+                self.channels,
+                self.bits,
+                period,
+                buffer,
+                buffer as f64 * 1000.0 / f64::from(self.rate)
+            )
         );
         true
     }
 
     fn close(&mut self) {
         if self.pcm.take().is_some() {
-            info!("sendspin: ALSA '{}' closed", self.model.playback_pcm);
+            info!(
+                "{}",
+                messages::alsa_closed(language(), self.model.playback_pcm)
+            );
         }
     }
 
@@ -561,11 +576,11 @@ impl Io {
             match r {
                 Ok(()) => {
                     debug!(
-                        "sendspin: ALSA {} recovered",
+                        "{}",
                         if err == -libc::EPIPE {
-                            "underrun"
+                            messages::underrun_recovered(language())
                         } else {
-                            "suspend"
+                            messages::suspend_recovered(language())
                         }
                     );
                     return true;
@@ -574,8 +589,8 @@ impl Io {
             }
         }
         error!(
-            "sendspin: ALSA error {}, closing device",
-            pulsar_alsa::strerror(err)
+            "{}",
+            messages::alsa_error(language(), pulsar_alsa::strerror(err))
         );
         self.close();
         self.next_open_us = now_us() + REOPEN_RETRY_US;
@@ -606,14 +621,14 @@ impl Io {
         if now_us() - self.stats_us < STATS_PERIOD_US {
             return;
         }
-        self.log_stats("sink");
+        self.log_stats();
     }
 
     /// Frames that reached the DAC since the last report (written minus still queued) against
     /// the wall-clock time between the two reports. The ratio (ppm) is the net rate the
     /// library's sync fed in this interval: server clock vs. DAC clock drift plus soft/hard sync
     /// corrections. Delay min/max show how full the device stayed.
-    fn log_stats(&mut self, what: &str) {
+    fn log_stats(&mut self) {
         let now = now_us();
         self.stats_us = now;
         if self.rate == 0 || self.first_write_us == 0 {
@@ -636,15 +651,21 @@ impl Io {
             0.0
         };
         info!(
-            "sendspin: {what} {} Hz/{} ch: {:.1} s total, last {wall:.1} s: {dplayed:.3} s played ({ppm:+.0} ppm), output delay {:.1} ms (min {:.1}, max {:.1}), xruns {}, duck gain {:.2}",
-            self.rate,
-            self.channels,
-            played as f64 / rate,
-            self.last_delay_frames as f64 * 1000.0 / rate,
-            self.delay_min as f64 * 1000.0 / rate,
-            self.delay_max as f64 * 1000.0 / rate,
-            self.xruns,
-            self.gain
+            "{}",
+            messages::sink_stats(
+                language(),
+                self.rate,
+                self.channels,
+                played as f64 / rate,
+                wall,
+                dplayed,
+                ppm,
+                self.last_delay_frames as f64 * 1000.0 / rate,
+                self.delay_min as f64 * 1000.0 / rate,
+                self.delay_max as f64 * 1000.0 / rate,
+                self.xruns,
+                self.gain
+            )
         );
         self.prev_stats_us = now;
         self.prev_played = played;

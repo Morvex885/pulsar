@@ -20,7 +20,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util import dt as dt_util
 
 from .http import read_json
-from .language import language_code
+from .language import language_code, message
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -794,7 +794,7 @@ class CityWeather:
                         cached.last_modified = response.headers.get("Last-Modified", cached.last_modified)
                     elif response.status in (200, 203):
                         if response.status == 203:
-                            _LOGGER.warning("MET Norway предупреждает об устаревшей версии API прогноза")
+                            _LOGGER.warning("%s", message(self._hass, "met_api_deprecated"))
                         points = _met_points(await read_json(response))
                         if not points:
                             return []

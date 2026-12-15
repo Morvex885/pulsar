@@ -19,17 +19,15 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use pulsar_core::actors;
+use pulsar_core::i18n::{init_from_env, language};
 use pulsar_lan::arbiter::{self, ArbiterEvent, Claim};
 use pulsar_lan::mdns::{self, MdnsService, Reply};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant, sleep, timeout};
 
-const USAGE: &str = "usage:
-  lan_probe mdns <host> <service> <port> <seconds> [txt...]
-  lan_probe claim <station> <port> <wake> <level> [busy]
-  lan_probe claim-on-peer <station> <port> <wake> <level> [timeout_s=60] [delay_ms=0]
-  lan_probe listen <port> <seconds>";
+#[path = "messages/lan_probe.rs"]
+mod messages;
 
 /// A decision comes 250 ms after the claim.
 const DECISION_WAIT: Duration = Duration::from_secs(5);
@@ -111,9 +109,10 @@ fn parse_args(a: &[String]) -> Option<Mode> {
 }
 
 fn main() -> ExitCode {
+    init_from_env();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(mode) = parse_args(&args) else {
-        eprintln!("{USAGE}");
+        eprintln!("{}", messages::usage(language()));
         return ExitCode::from(2);
     };
     pulsar_core::init_logger();
@@ -126,7 +125,7 @@ fn main() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("tokio runtime: {e}");
+            eprintln!("{}", messages::runtime(language(), e));
             return ExitCode::FAILURE;
         }
     };
@@ -162,8 +161,8 @@ async fn run(mode: Mode) -> u8 {
             let id = h.claim(&wake, level, busy, true);
             let claimed = Instant::now();
             say!(
-                "claim {id}: {station} wake={wake} busy={} level={level:.1}",
-                u8::from(busy)
+                "{}",
+                messages::claim(language(), id, &station, &wake, u8::from(busy), level)
             );
             let decided = report_decision(&mut events, &mut claims, claimed).await;
             if decided && h.ok() { 0 } else { 1 }
@@ -180,10 +179,10 @@ async fn run(mode: Mode) -> u8 {
             if !h.ok() {
                 return 1;
             }
-            say!("waiting {timeout_s} s for a peer claim on udp :{port}");
+            say!("{}", messages::waiting_claim(language(), timeout_s, port));
             let peer = timeout(Duration::from_secs(timeout_s), claims.recv()).await;
             let Ok(Some(peer)) = peer else {
-                say!("no peer claim");
+                say!("{}", messages::no_peer_claim(language()));
                 return 1;
             };
             if delay_ms > 0 {
@@ -191,8 +190,11 @@ async fn run(mode: Mode) -> u8 {
             }
             let id = h.claim(&wake, level, false, true);
             let claimed = Instant::now();
-            say!("peer {}", describe(&peer));
-            say!("claim {id} after {delay_ms} ms: {station} wake={wake} busy=0 level={level:.1}");
+            say!("{}", messages::peer(language(), describe(&peer)));
+            say!(
+                "{}",
+                messages::claim_after(language(), id, delay_ms, &station, &wake, level)
+            );
             if report_decision(&mut events, &mut claims, claimed).await {
                 0
             } else {
@@ -204,13 +206,16 @@ async fn run(mode: Mode) -> u8 {
             if !h.ok() {
                 return 1;
             }
-            say!("listening on udp :{port} for {seconds} s");
+            say!("{}", messages::listening(language(), port, seconds));
             let start = Instant::now();
             let n = print_for(&mut claims, seconds, |c| {
-                say!("+{} ms {}", start.elapsed().as_millis(), describe(&c));
+                say!(
+                    "{}",
+                    messages::claim_observed(language(), start.elapsed().as_millis(), describe(&c))
+                );
             })
             .await;
-            say!("{n} claims");
+            say!("{}", messages::claim_count(language(), n));
             0
         }
     }
@@ -227,42 +232,49 @@ async fn run_mdns(host: String, service: String, port: u16, seconds: u64, txt: V
         txt,
     });
     match h.ipv4() {
-        Some(ip) => say!("mdns: advertising address {ip} for {seconds} s"),
-        None => say!("mdns: no usable IPv4 address yet; answering for {seconds} s"),
+        Some(ip) => say!("{}", messages::advertising(language(), ip, seconds)),
+        None => say!("{}", messages::no_address(language(), seconds)),
     }
     let n = print_for(&mut answered, seconds, |a| {
+        let lang = language();
         let reply = match a.reply {
-            Reply::Legacy => "legacy unicast",
-            Reply::Unicast => "unicast (QU)",
-            Reply::Multicast => "multicast",
+            Reply::Legacy => messages::legacy_unicast(lang),
+            Reply::Unicast => messages::unicast(lang),
+            Reply::Multicast => messages::multicast(lang),
         };
         let qtype = qtype_name(a.qtype);
-        say!("answered {} {qtype} from {}: {reply}", a.name, a.from);
+        say!(
+            "{}",
+            messages::answered(lang, &a.name, qtype, a.from, reply)
+        );
     })
     .await;
-    say!("mdns: {n} questions answered, sending goodbye");
+    say!("{}", messages::goodbye(language(), n));
     0
 }
 
-fn qtype_name(t: u16) -> String {
-    match t {
-        1 => "A".into(),
-        12 => "PTR".into(),
-        16 => "TXT".into(),
-        33 => "SRV".into(),
-        255 => "ANY".into(),
-        t => format!("TYPE{t}"),
-    }
+fn qtype_name(t: u16) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| match t {
+        1 => f.write_str("A"),
+        12 => f.write_str("PTR"),
+        16 => f.write_str("TXT"),
+        33 => f.write_str("SRV"),
+        255 => f.write_str("ANY"),
+        t => write!(f, "TYPE{t}"),
+    })
 }
 
-fn describe(c: &Claim) -> String {
-    format!(
-        "{} wake={} busy={} level={:.1}",
-        c.station,
-        c.wake,
-        u8::from(c.busy),
-        c.level_db
-    )
+fn describe(c: &Claim) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| {
+        write!(
+            f,
+            "{} wake={} busy={} level={:.1}",
+            c.station,
+            c.wake,
+            u8::from(c.busy),
+            c.level_db
+        )
+    })
 }
 
 /// Prints the decision and every peer claim received until 1 s after it, with its time
@@ -280,17 +292,14 @@ async fn report_decision(
             biased;
             Some(c) = claims.recv() => {
                 let ms = claimed.elapsed().as_millis();
-                say!("peer +{ms} ms after own claim: {}", describe(&c));
+                say!("{}", messages::peer_after(language(), ms, describe(&c)));
             }
             Some(ArbiterEvent::Decided { claim_id, won, best, peers }) = events.recv(),
                 if !decided =>
             {
                 let ms = claimed.elapsed().as_millis();
-                say!(
-                    "Decided claim {claim_id} (+{ms} ms): {} best={} peers={peers}",
-                    if won { "won" } else { "lost" },
-                    describe(&best)
-                );
+                let lang = language();
+                say!("{}", messages::decided(lang, claim_id, ms, if won { messages::won(lang) } else { messages::lost(lang) }, describe(&best), peers));
                 decided = true;
                 end.as_mut().reset(Instant::now() + PEERS_AFTER);
             }
@@ -298,7 +307,7 @@ async fn report_decision(
         }
     }
     if !decided {
-        say!("no decision");
+        say!("{}", messages::no_decision(language()));
     }
     decided
 }

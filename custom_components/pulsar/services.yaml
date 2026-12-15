@@ -5,6 +5,7 @@ home_weather:
       required: true
       selector:
         select:
+          translation_key: period
           options: [current, daily, hourly]
     day: &day
       default: 0
@@ -39,4 +40,5 @@ exchange_rate:
       default: today
       selector:
         select:
+          translation_key: when
           options: [today, tomorrow]

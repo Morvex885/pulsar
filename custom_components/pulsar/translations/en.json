@@ -45,7 +45,32 @@
       }
     }
   },
+  "selector": {
+    "period": {"options": {"current": "Current", "daily": "Daily", "hourly": "Hourly"}},
+    "when": {"options": {"today": "Today", "tomorrow": "Tomorrow"}}
+  },
   "panel": {
+    "version_notice": "Installed version {version}. [Skill settings]({settings_url}) · [What's new]({release_url})",
+    "translations_failed": "Could not load translations.",
+    "messages": {
+      "entry_missing": "No Pulsar entry",
+      "entry_ambiguous": "Ambiguous entry",
+      "entry_mismatch": "Entry mismatch",
+      "entry_not_loaded": "Entry is not loaded",
+      "pipeline_missing": "Pipeline not found",
+      "playlist_offset": "Expected a non-negative integer",
+      "music_server_unavailable": "Music Assistant is not loaded",
+      "playlist_failed": "Cannot read playlists",
+      "settings_applying": "Settings are being applied",
+      "voice_failed": "Cannot manage voice",
+      "operation_active": "Another panel operation is active",
+      "settings_changed": "Settings changed",
+      "settings_apply_failed": "Could not apply saved Pulsar settings",
+      "entry_replaced": "Entry replaced",
+      "voice_stage_failed": "Voice setup failed at stage {stage}",
+      "met_api_deprecated": "MET Norway warns that the forecast API version is deprecated",
+      "duplicate_sentence": "Duplicate Assist sentence template: {phrase}"
+    },
     "title_home": "Choose a skill",
     "title_music_setup": "Music",
     "music_home_summary": "Assist, quick music commands, and speaker likes.",
@@ -402,7 +427,8 @@
     "response_answer_warning": "Without the original answer, your text can replace both successful replies and error messages.",
     "response_insert_answer": "Insert answer",
     "response_insert_sentence": "Insert question",
-    "response_language_help": "Use the language variable to choose text for Russian or English, for example:",
+    "response_language_help": "Use the language variable to choose text for the reply language, for example:",
+    "response_example_prefix": "According to my data, ",
     "response_preview": "Preview",
     "response_preview_failed": "Could not load the preview.",
     "response_preview_help": "Uses only a sample question and answer. No commands run, no audio plays, and no home state is read.",

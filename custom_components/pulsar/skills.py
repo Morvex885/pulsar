@@ -9,6 +9,7 @@ from homeassistant.exceptions import TemplateError
 from homeassistant.helpers.template import Template
 
 from . import currency, weather
+from .language import language_code
 from .sentences import Handler
 
 
@@ -40,9 +41,9 @@ def with_response(handler: Handler, template: Template) -> Handler:
         if not answer:
             return answer
         try:
-            return render_response(
-                template, answer, trigger["sentence"], trigger.get("language", "ru")
-            )
+            phrase_language = language_code(trigger.get("phrase_language"), "ru")
+            language = language_code(trigger.get("language"), phrase_language)
+            return render_response(template, answer, trigger["sentence"], language)
         except TemplateError:
             return answer
 

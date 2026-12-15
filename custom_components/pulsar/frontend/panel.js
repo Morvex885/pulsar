@@ -108,10 +108,11 @@ class PulsarPanel extends HTMLElement {
     } catch {
       if (token !== this.localeEpoch) return;
       this.resources = null;
-      const ru = language === "ru";
+      const errors = this.panel.config.translation_errors;
+      const [failure, retry] = Object.hasOwn(errors, language) ? errors[language] : errors.en;
       this.page.replaceChildren(
-        el("p", ru ? "Не удалось загрузить переводы." : "Could not load translations."),
-        button(ru ? "Повторить" : "Retry", () => this.translate(language)),
+        el("p", failure),
+        button(retry, () => this.translate(language)),
       );
     }
   }

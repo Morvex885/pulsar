@@ -9,6 +9,9 @@ use std::rc::Rc;
 
 use log::info;
 use pulsar_core::Timers;
+use pulsar_core::i18n::language;
+
+use crate::messages;
 
 /// Timers of the service actor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,7 +77,7 @@ impl StreamHold {
         if !self.streaming.replace(false) {
             return false;
         }
-        info!("sendspin: stream end");
+        info!("{}", messages::stream_end(language()));
         true
     }
 }

@@ -18,9 +18,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::messages as msg;
 use log::{error, info, warn};
 use pulsar_alsa::{Format, HwRequest, HwTrace, Pcm, Stream};
 use pulsar_core::MusicFrame;
+use pulsar_core::i18n::language;
 use pulsar_core::model::{CaptureFormat, Model};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -147,7 +149,7 @@ pub fn spawn(
             inner.initial_wake_model = eng.wake_dir().to_path_buf();
             inner
                 .start_threads(model, eng, tx)
-                .inspect_err(|e| error!("audio threads: {e}"))
+                .inspect_err(|e| error!("{}", msg::audio_threads(language(), e)))
                 .is_ok()
         }
         None => false,
@@ -156,7 +158,7 @@ pub fn spawn(
         inner.stop();
         inner.frame = 0;
         inner.initial_wake_model = PathBuf::new();
-        error!("microphone front-end failed to start");
+        error!("{}", msg::frontend_start_failed(language()));
     }
     (
         FrontendHandle {
@@ -563,7 +565,10 @@ fn capture(model: &'static Model, period: usize, shared: &Shared, pipe: &Pipe) {
         if epoch != capture_epoch && epoch.enabled() {
             // Буфер ALSA ещё может хранить кадры, записанные до снятия блокировки.
             if let Err(e) = p.drop_frames().and_then(|()| p.prepare()) {
-                warn!("capture: flush on unmute: {}", pulsar_alsa::strerror(e));
+                warn!(
+                    "{}",
+                    msg::capture_flush(language(), pulsar_alsa::strerror(e))
+                );
                 pcm = None;
                 continue;
             }
@@ -580,7 +585,10 @@ fn capture(model: &'static Model, period: usize, shared: &Shared, pipe: &Pipe) {
         let n = match r {
             Ok(n) => n,
             Err(e) => {
-                warn!("capture: {}, recovering", pulsar_alsa::strerror(e));
+                warn!(
+                    "{}",
+                    msg::capture_recover(language(), pulsar_alsa::strerror(e))
+                );
                 lock(&pipe.fifo).drop_partial();
                 if p.recover(e, true).is_err() {
                     pcm = None;
@@ -604,7 +612,7 @@ fn capture(model: &'static Model, period: usize, shared: &Shared, pipe: &Pipe) {
         pipe.ready.notify_one();
         if let Some(d) = dropped {
             shared.dropped_frames.fetch_add(d as u64, Relaxed);
-            warn!("capture: processing behind, dropping {d} frames");
+            warn!("{}", msg::capture_overrun(language(), d));
         }
     }
 }
@@ -670,21 +678,33 @@ fn open_capture(model: &Model, period: usize) -> Option<(Pcm, usize)> {
     match hw_outcome(&t, model.capture_rate) {
         Ok((per, buf)) => {
             info!(
-                "capture {dev}: {} Hz, {} ch, {} bits, period {per}, buffer {buf}",
-                t.near.rate,
-                model.capture_channels,
-                model.capture_format.bits()
+                "{}",
+                msg::capture_config(
+                    language(),
+                    dev,
+                    t.near.rate,
+                    model.capture_channels,
+                    model.capture_format.bits(),
+                    per,
+                    buf
+                )
             );
             let per = usize::try_from(per).unwrap_or(usize::MAX);
             Some((pcm, per.min(period)))
         }
         Err(HwFail::Step(what, e)) => {
-            error!("capture {dev}: {what}: {}", pulsar_alsa::strerror(e));
+            error!(
+                "{}",
+                msg::capture_step(language(), dev, what, pulsar_alsa::strerror(e))
+            );
             None
         }
         Err(HwFail::Rate(got)) => {
-            error!("capture {dev}: rate {got} Hz, need {}", model.capture_rate);
-            error!("capture {dev}: rate: unexpected value");
+            error!(
+                "{}",
+                msg::capture_rate(language(), dev, got, model.capture_rate)
+            );
+            error!("{}", msg::capture_rate_unexpected(language(), dev));
             None
         }
     }
@@ -925,7 +945,7 @@ fn processing(
     let mut level_hist = LevelHistory::new();
     let mut ana = SpectrumAnalyzer::new(model.capture_rate, period);
     if !ana.ok() {
-        warn!("music analysis: unsupported capture layout");
+        warn!("{}", msg::music_layout_unsupported(language()));
     }
     let mut music_was_on = false;
     let frame = eng.frame();
@@ -940,8 +960,8 @@ fn processing(
             let ok = eng.set_wake_model(&requested);
             if !ok {
                 error!(
-                    "failed to switch wake word model to {}",
-                    requested.display()
+                    "{}",
+                    msg::wake_switch_failed(language(), requested.display())
                 );
             }
             let dir = eng.wake_dir().to_path_buf();
@@ -1044,7 +1064,7 @@ fn processing(
                 // так что ring.tail(after) начинается в точке хита.
                 let stored = ring.stored();
                 if let Some(a) = hit.after.filter(|&a| a > stored) {
-                    warn!("wake anchor {a} samples back, the ring holds {stored}; no pre-roll");
+                    warn!("{}", msg::wake_anchor_outside_ring(language(), a, stored));
                 }
                 let n = preroll_samples(hit.after, offset_ms, stored);
                 let preroll = ring.tail(n);

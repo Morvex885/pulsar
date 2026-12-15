@@ -13,7 +13,7 @@ from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import entity_registry as er
 from homeassistant.requirements import async_get_integration_with_requirements
 
-from .language import language_code
+from .language import base_language, message
 from .voice_supervisor import (
     VoiceError,
     async_client,
@@ -44,7 +44,7 @@ class _Operation:
 
 
 def _russian(tag: str) -> bool:
-    return language_code(tag) == "ru"
+    return base_language(tag) == "ru"
 
 
 def _assignments(hass, entity_ids):
@@ -393,7 +393,7 @@ async def _run(hass, entry, op):
     except VoiceError as err:
         op.error = str(err)
     except Exception:
-        _LOGGER.exception("Ошибка настройки голоса на этапе %s", op.stage)
+        _LOGGER.exception("%s", message(hass, "voice_stage_failed", stage=op.stage))
         op.error = op.stage
     finally:
         op.task = None

@@ -27,7 +27,10 @@ use std::time::{Duration, Instant};
 
 use log::{debug, error, info, warn};
 use pulsar_alsa::{Format, HwRequest, Pcm};
+use pulsar_core::i18n::language;
 use pulsar_core::model::Model;
+
+use crate::messages;
 
 /// The format playsink converts to (capsfilter before the fdsink) and the PCM is opened with.
 pub(crate) const CAPS: &str = "audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2";
@@ -144,7 +147,7 @@ impl Output {
         let thread = std::thread::Builder::new()
             .name("announce-out".into())
             .spawn(move || w.run(&rx))
-            .inspect_err(|e| error!("player: announce output thread: {e}"))
+            .inspect_err(|e| error!("{}", messages::announce_thread(language(), e)))
             .ok()?;
         Some(Output {
             cmds,
@@ -158,20 +161,20 @@ impl Output {
     pub(crate) fn begin(&mut self, item: u64) -> Option<RawFd> {
         self.flush();
         let (src, sink_end) = UnixStream::pair()
-            .inspect_err(|e| error!("player: announce socketpair: {e}"))
+            .inspect_err(|e| error!("{}", messages::announce_socketpair(language(), e)))
             .ok()?;
         // Non-blocking: a full socket makes the fdsink wait in its GstPoll, which a state change
         // to NULL interrupts, instead of in write().
         sink_end
             .set_nonblocking(true)
-            .inspect_err(|e| error!("player: announce socket: {e}"))
+            .inspect_err(|e| error!("{}", messages::announce_socket(language(), e)))
             .ok()?;
         let feed = Arc::new(Feed::default());
         let reader_feed = Arc::clone(&feed);
         std::thread::Builder::new()
             .name("announce-rd".into())
             .spawn(move || read_feed(src, &reader_feed))
-            .inspect_err(|e| error!("player: announce reader thread: {e}"))
+            .inspect_err(|e| error!("{}", messages::announce_reader_thread(language(), e)))
             .ok()?;
         let _ = self.cmds.send(Cmd::Start(item, Arc::clone(&feed)));
         let fd = sink_end.as_raw_fd();
@@ -207,7 +210,7 @@ impl Drop for Output {
         if let Some(t) = self.thread.take()
             && t.join().is_err()
         {
-            error!("player: announce output thread panicked");
+            error!("{}", messages::announce_panicked(language()));
         }
     }
 }
@@ -221,7 +224,7 @@ fn read_feed(mut src: UnixStream, feed: &Feed) {
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                warn!("player: announce read: {e}");
+                warn!("{}", messages::announce_read(language(), e));
                 break;
             }
         };
@@ -320,7 +323,7 @@ impl Writer {
         self.pad_left = 0;
         if let Some(mut pcm) = self.pcm.take() {
             let _ = pcm.drop_frames();
-            debug!("player: announce output closed");
+            debug!("{}", messages::announce_closed(language()));
         }
     }
 
@@ -344,9 +347,13 @@ impl Writer {
                         Ok(pcm) => self.pcm = Some(pcm),
                         Err((step, e)) => {
                             error!(
-                                "player: announce output '{}' {step} failed: {}",
-                                self.model.playback_pcm,
-                                pulsar_alsa::strerror(e)
+                                "{}",
+                                messages::announce_open_failed(
+                                    language(),
+                                    self.model.playback_pcm,
+                                    step,
+                                    pulsar_alsa::strerror(e)
+                                )
                             );
                             self.finish(OutEvent::Failed(item));
                             return;
@@ -396,7 +403,7 @@ impl Writer {
             if done {
                 self.start_drain();
             } else if empty && self.fill().is_some_and(|f| f < self.low_frames) {
-                info!("player: announce output stalled, priming again");
+                info!("{}", messages::announce_stalled(language()));
                 self.phase = Phase::Priming;
                 if self.keep_alive().is_err() {
                     self.finish(OutEvent::Failed(item));
@@ -514,7 +521,7 @@ impl Writer {
         };
         if played || self.drain_deadline.is_some_and(|t| Instant::now() >= t) {
             if !played {
-                warn!("player: announce output play-out timed out");
+                warn!("{}", messages::announce_timeout(language()));
             }
             self.finish(OutEvent::PlayedOut(item));
         }
@@ -542,8 +549,13 @@ impl Writer {
         // Never more than half the buffer: a fuller device is not stalling.
         self.low_frames = (LOW_PERIODS * self.period_frames).min(self.buffer_frames / 2);
         debug!(
-            "player: announce output '{}' open (period {period}, buffer {} frames)",
-            self.model.playback_pcm, hw.buffer_frames
+            "{}",
+            messages::announce_open(
+                language(),
+                self.model.playback_pcm,
+                period,
+                hw.buffer_frames
+            )
         );
         Ok(pcm)
     }
@@ -572,8 +584,8 @@ impl Writer {
             }
         }
         error!(
-            "player: announce output error {}",
-            pulsar_alsa::strerror(err)
+            "{}",
+            messages::announce_error(language(), pulsar_alsa::strerror(err))
         );
         Err(())
     }

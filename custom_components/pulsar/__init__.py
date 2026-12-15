@@ -10,7 +10,7 @@ from packaging.version import Version
 from .city_weather import CityWeather
 from .const import DOMAIN, NAME, NOTIFIED_VERSION, RELEASES
 from .currency import RatesSource
-from .language import PACKS, language_code
+from .language import async_load_messages, message
 from .music_setup import MusicSetup
 from .panel import async_register_panel
 from .sentences import register
@@ -27,6 +27,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
             schema=tool.parameters,
             supports_response=SupportsResponse.ONLY,
         )
+    await async_load_messages(hass)
     await async_register_panel(hass)
     return True
 
@@ -61,11 +62,12 @@ async def async_notify_version(hass: HomeAssistant, entry: ConfigEntry) -> None:
     if previous is not None:
         if Version(version) <= Version(previous):
             return
-        installed, settings, changes = PACKS[language_code(hass.config.language)].NOTICE
         persistent_notification.async_create(
             hass,
-            f"{installed} {version}. [{settings}](/{DOMAIN})"
-            f" · [{changes}]({RELEASES}{version})",
+            message(
+                hass, "version_notice", version=version,
+                settings_url=f"/{DOMAIN}", release_url=f"{RELEASES}{version}",
+            ),
             title=f"{NAME} {version}",
             notification_id=f"{DOMAIN}_update_{version}",
         )
