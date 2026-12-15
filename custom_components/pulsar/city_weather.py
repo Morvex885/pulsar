@@ -102,6 +102,7 @@ _WMO = {
     86: "heavy snow showers",
     95: "thunderstorm",
     96: "thunderstorm with light hail",
+    97: "heavy thunderstorm",
     99: "thunderstorm with heavy hail",
 }
 _MET_FIELDS = {
@@ -377,20 +378,21 @@ def _open_dst_daily(body: object, now: datetime) -> list[dict] | None:
         rain_column = section.get("precipitation")
         probability_column = section.get("precipitation_probability")
         total: int | float | None = 0 if complete else None
-        probability = None
         aligned = first == start and last_hour == end
+        probability = 0 if complete and aligned else None
         # Осадки и их вероятность относятся к часу до отметки, включая следующую полночь.
         # При дробной границе вероятность для части часа неизвестна.
         for i in range(1, hours + 1):
             index = samples.get(first + i * _HOUR)
             if index is None:
-                total = None
-                continue
+                total = probability = None
+                break
             if total is not None:
                 rain = _open_hour_value(rain_column, index)
                 total = None if rain is None or rain < 0 else total + rain
-            if aligned and (value := _open_hour_value(probability_column, index)) is not None:
-                probability = value if probability is None else max(probability, value)
+            if probability is not None:
+                value = _open_hour_value(probability_column, index)
+                probability = None if value is None or not 0 <= value <= 100 else max(probability, value)
         if probability is not None:
             row["precipitation_probability"] = probability
 

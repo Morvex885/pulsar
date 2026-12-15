@@ -232,6 +232,7 @@ def parse(trigger: dict) -> CurrencyQuery | None:
         if start:
             start -= 1
         else:
+            text = re.sub(r"\s+(?:сейчас|(?:на\s+)?(?:сегодня|завтра))\s*$", "", text, flags=re.I)
             start = rest[1] if (rest := _find_currency(text)) else len(text)
     number = _AMOUNT_QUALIFIER.sub("", text[:start].lower().replace("ё", "е"))
     if (amount := _amount(number, approximate=bool(prefix[1]))) is None:

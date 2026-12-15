@@ -40,6 +40,10 @@ def forecast_time(stamp: object, daily: bool) -> datetime | date | None:
     return local.date() if daily else local
 
 
+def is_precipitating(query: WeatherQuery, state: str) -> bool:
+    return state in _PRECIP[query.precipitation]
+
+
 def _window(query: WeatherQuery, now: datetime) -> tuple[date | None, date | None, int, int]:
     """Для ночи календарная дата часов и дата в вопросе могут различаться."""
     today = now.date()
@@ -103,6 +107,8 @@ def build_report(
     """Пороги не зависят от единиц озвучки. В attributes уже учтены умолчания HA."""
     today = now.date()
     day, label, first, last = _window(query, now)
+    if group in ("precip", "umbrella") and query.part is None and query.offset == 0:
+        day = label = today
     now_stamp = now.timestamp()
     conditions = _PRECIP[query.precipitation]
     generic = query.precipitation == "any"
@@ -189,17 +195,16 @@ def build_report(
     if group == "start":
         if state in conditions:
             return report("already", condition=state)
-        seen, unknown = False, False
+        covered_until = now_stamp
         for time, point in hours:
             if time.timestamp() <= now_stamp:
                 continue
-            seen = True
             status = precipitation_at(point, conditions, 0.3, generic)
             if status is True:
                 return report("starts", time=time, condition=wet_name(point))
-            if status is None:
-                unknown = True
-        return report("no_point" if seen and not unknown else "unknown_start")
+            if status is False and time.timestamp() <= covered_until + 3600:
+                covered_until = time.timestamp()
+        return report("no_point" if covered_until >= now_stamp + 48 * 3600 else "unknown_start")
     if group == "end":
         if state not in conditions:
             return report("not_now")
@@ -243,11 +248,11 @@ def build_report(
                 days.setdefault(point_day, point)
 
     if group in ("precip", "umbrella"):
-        def dry_day(day: date, rows: list[tuple[datetime, dict]]) -> bool:
-            # Считаем непрерывное покрытие до местной полуночи, включая дни перевода часов.
+        def dry_window(day: date, rows: list[tuple[datetime, dict]]) -> bool:
+            # Границы окна задаются местным временем, длительность — реальными часами.
             midnight = datetime.combine(day, datetime.min.time(), now.tzinfo)
-            end = (midnight + timedelta(days=1)).timestamp()
-            covered_until = max(midnight.timestamp(), now_stamp)
+            end = (midnight + timedelta(hours=last + 1)).timestamp()
+            covered_until = max((midnight + timedelta(hours=first)).timestamp(), now_stamp)
             for time, point in rows:
                 stamp = time.timestamp()
                 if stamp + 3600 <= covered_until:
@@ -276,9 +281,9 @@ def build_report(
                 ):
                     wet_days.append(date_)
                 elif daily_status is None and known:
-                    known = dry_day(date_, weekend_rows)
+                    known = dry_window(date_, weekend_rows)
             return report("precip_weekend", wet_days=wet_days, known=known)
-        if day is None and state in conditions:
+        if (day is None or day == today and not query.part) and state in conditions:
             return report("current", condition=state)
         past = None
         dry = bool(rows)
@@ -298,11 +303,12 @@ def build_report(
         if past is not None:
             return report("past_period", **window, condition=wet_name(past))
         if query.part or rows and day is None:
-            return report("window", **window, event=None) if dry else report("no_period")
+            covered = dry_window(day, rows) if query.part else dry
+            return report("window", **window, event=None) if covered else report("no_period")
 
         point = days.get(day)
         status = precipitation_at(point, conditions, 0.5, generic) if point is not None else None
-        if status is not True and day is not None and dry and dry_day(day, rows):
+        if status is not True and day is not None and dry_window(day, rows):
             return report("window", **window, event=None)
         if status is None:
             return report("no_day")

@@ -376,9 +376,12 @@ async def test_daily_reaggregates_dst_from_local_hours_with_exact_rain_boundary(
             "time": [int(instant.timestamp()) for instant in instants],
             "temperature_2m": [-9 if t == start else 32 if t == end - hour else
                                7 if start < t < end else 99 for t in instants],
-            "weather_code": [95 if t == end - hour else 0 for t in instants],
+            "weather_code": [97 if t == end - hour else 0 for t in instants],
             "wind_speed_10m": [3] * len(instants),
-            "precipitation_probability": [100 if t == start else 80 if t == end else 0 for t in instants],
+            "precipitation_probability": [
+                100 if t == start else 80 if t == end else None if t == end + 25 * hour else 0
+                for t in instants
+            ],
             "precipitation": [1 if t == end else 0 for t in instants],
         }}
 
@@ -386,11 +389,13 @@ async def test_daily_reaggregates_dst_from_local_hours_with_exact_rain_boundary(
     result = await CityWeather(hass).async_weather("Paris", "daily", 0, "en")
     assert len(result["rows"]) == 7
     assert result["rows"][0] == {
-        "time": date, "temperature": 32, "templow": -9, "condition": "thunderstorm",
-        "wind_speed": 3, "precipitation_probability": 80,
-        **({"partial": True} if gap else {"precipitation": 1}),
+        "time": date, "temperature": 32, "templow": -9, "condition": "heavy thunderstorm",
+        "wind_speed": 3,
+        **({"partial": True} if gap else {"precipitation": 1, "precipitation_probability": 80}),
     }
     assert result["rows"][1]["precipitation_probability"] == 0
+    assert "precipitation_probability" not in result["rows"][2]
+    assert result["rows"][2]["precipitation"] == 0
 
 
 async def test_daily_half_hour_dst_keeps_full_days_and_omits_uncertain_rain(hass, http, clock):
@@ -437,7 +442,7 @@ async def test_hourly_keeps_actual_dst_hours_and_unshifted_sparse_columns(hass, 
         "precipitation_probability": [100, 0, None, 65],
         "precipitation": [0, "NaN", 0],
         "wind_speed_10m": [0, False, 4],
-        "weather_code": [0, 3, 56, 80],
+        "weather_code": [0, 3, 56, 97],
     }})
     result = await CityWeather(hass).async_weather("Paris", "hourly", 1, "en")
     rows = result["rows"]
@@ -451,6 +456,7 @@ async def test_hourly_keeps_actual_dst_hours_and_unshifted_sparse_columns(hass, 
     assert "precipitation" not in rows[0] and "wind_speed" not in rows[0]
     assert "precipitation_probability" not in rows[1] and rows[1]["precipitation"] == 0
     assert rows[2]["precipitation_probability"] == 65
+    assert rows[2]["condition"] == "heavy thunderstorm"
     assert rows[1]["condition"] == "light freezing drizzle"
     _, params, _ = http.calls[-1]
     assert params.keys() & {"daily", "hourly", "current"} == {"hourly"}

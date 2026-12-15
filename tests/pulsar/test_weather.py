@@ -270,7 +270,7 @@ async def test_weather_responses(
         ("precip", "Will it rain today?", "cloudy", "Yes, rain will start at noon."),
         (
             "precip", "Will it snow tomorrow morning?", "cloudy",
-            "No. Tomorrow morning: no snow in the forecast.",
+            "There is no forecast for that period yet.",
         ),
         (
             "umbrella", "Do I need an umbrella tomorrow morning?", "cloudy",
@@ -278,7 +278,7 @@ async def test_weather_responses(
         ),
         (
             "precip", "Will there be thunderstorms today?", "cloudy",
-            "No. No thunderstorms in the forecast.",
+            "No, the forecast shows no thunderstorms today.",
         ),
         ("start", "When will the rain start?", "cloudy", "Rain will start at noon."),
         ("end", "When will the rain stop?", "rainy", "Rain will stop at 2 PM."),
@@ -790,15 +790,15 @@ async def test_weather_measurements_without_forecast(
 
 
 @pytest.mark.parametrize(
-    "unit,amount,expected,unknown_type",
+    "unit,amount,expected",
     [
-        ("in", 0.02, "Да, возьмите зонт: дождь начнётся в полдень.", True),
-        ("mm", 0.508, "Да, возьмите зонт: дождь начнётся в полдень.", True),
-        ("in", 0.01, "Зонт не понадобится, осадков не ожидается.", False),
+        ("in", 0.02, "Да, возьмите зонт: дождь начнётся в полдень."),
+        ("mm", 0.508, "Да, возьмите зонт: дождь начнётся в полдень."),
+        ("in", 0.01, "Зонт не понадобится, осадков не ожидается."),
     ],
 )
 async def test_weather_hourly_rain_threshold_uses_millimeters(
-    hass, weather, fixed_time, forecast_service, forecasts, unit, amount, expected, unknown_type
+    hass, weather, fixed_time, forecast_service, forecasts, unit, amount, expected
 ):
     handler, entity = weather
     context, _ = forecast_service
@@ -807,11 +807,32 @@ async def test_weather_hourly_rain_threshold_uses_millimeters(
     assert await handler({"id": "umbrella", "sentence": "нужен ли зонт"}, context) == expected
     # Количество осадков не позволяет определить их вид.
     for sentence, precip in (("когда начнётся снег", "снега"), ("когда начнётся гроза", "грозы")):
-        expected = (
-            f"Прогноз пока не показывает, когда ждать {precip}."
-            if unknown_type else f"В ближайшие дни {precip} не ожидается."
-        )
+        expected = f"Прогноз пока не показывает, когда ждать {precip}."
         assert await handler({"id": "start", "sentence": sentence}, context) == expected
+
+
+async def test_precipitation_uses_current_state_and_requested_window(
+    hass, weather, fixed_zoned_time, forecast_service, forecasts
+):
+    fixed_zoned_time("UTC", datetime(2026, 12, 13, 21, tzinfo=UTC))
+    handler, entity = weather
+    context, calls = forecast_service
+    hass.states.async_set(entity, "rainy", CURRENT)
+    forecasts["hourly"] = []
+    start = {"id": "start", "sentence": "Когда начнётся дождь?"}
+    assert await handler(start, context) == "Дождь уже идёт."
+    assert not calls
+
+    hass.states.async_set(entity, "cloudy", CURRENT)
+    forecasts["hourly"] = [forecast(14, 6, 8, "cloudy")]
+    umbrella = {"id": "umbrella", "sentence": "Нужен ли зонт завтра утром?"}
+    assert await handler(umbrella, context) == "На это время прогноза пока нет."
+    forecasts["hourly"] = [forecast(14, hour, 8, "cloudy") for hour in range(6, 12)]
+    assert await handler(umbrella, context) == "Зонт завтра утром не понадобится, осадков не ожидается."
+    forecasts["hourly"] = [forecast(14, 0, 7, "rainy")]
+    forecasts["daily"] = [forecast(13, 0, 8, "cloudy")]
+    today = {"id": "precip", "sentence": "Будет ли дождь сегодня?"}
+    assert await handler(today, context) == "Нет, сегодня дождя не ожидается."
 
 
 async def test_weather_daily_and_weekly_precipitation_thresholds(
@@ -1029,7 +1050,7 @@ async def test_rain_questions_do_not_treat_snowfall_as_rain(
     for group, sentence, expected in (
         ("precip", "Will it rain?", "No. No rain in the forecast."),
         ("precip", "Will it rain tomorrow?", "No, the forecast shows no rain tomorrow."),
-        ("start", "When will the rain start?", "The forecast shows no rain in the next few days."),
+        ("start", "When will the rain start?", "The forecast does not show when to expect rain."),
         ("precip", "Will there be precipitation?", "Yes, snow will start at 11 AM."),
     ):
         assert_phrase("en", sentence, group)

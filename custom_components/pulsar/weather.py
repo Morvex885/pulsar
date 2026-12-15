@@ -18,7 +18,7 @@ from homeassistant.util import dt as dt_util
 from .const import entity_id
 from .language import PACKS, language_code
 from .sentences import async_action, async_can_read
-from .weather_report import build_report, forecast_time
+from .weather_report import build_report, forecast_time, is_precipitating
 from .weather_units import display_units, system_units
 
 PHRASES = {code: pack.weather.PHRASES for code, pack in PACKS.items()}
@@ -189,10 +189,11 @@ async def async_load(
             group in ("humidity", "pressure")
             or group in ("temp", "wind") and not (query.offset or query.part)
             or group == "precip" and query.current_precipitation
+            or group == "start" and is_precipitating(query, state.state)
         ):
             periods = ()
         elif group in ("precip", "umbrella") and (
-            query.span == "weekend" or query.offset and not query.part
+            query.span == "weekend" or query.offset is not None and not query.part
         ):
             periods = ("daily", "hourly")
         elif group not in ("precip", "umbrella", "start", "end", "wind") and (
