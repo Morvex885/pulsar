@@ -4,7 +4,7 @@
 // затем `save`. С тех пор правились руками: `clock_auto_brightness` (после `clock_music`);
 // `followup_duration_s` (10); `clock_format` (12h в load_odd.in, bogus → 24h в load_edge.in);
 // `command_start_offset_ms` (0); `clock_spoken_numbers` (0); `mic_gain_db` (0);
-// `wake_sound` (1); `clock_colon_blink` (1); `bluetooth_enabled` (0). `wake_preroll` (бывший
+// `wake_sound` (1); `clock_colon_blink` (1); `bluetooth_enabled` (0); `language` (ru). `wake_preroll` (бывший
 // переключатель) больше не пишется и не читается; в load_odd.in остался как неизвестный ключ.
 // В load_edge.in нет выбранной фразы: в load_edge.out больше нет строки `wake_word=alisa`.
 
@@ -172,6 +172,23 @@ impl Drop for TmpDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn language_roundtrip_and_rollback() {
+    let dir = TmpDir::new();
+    let path = dir.0.join("state.conf");
+    let mut st = Settings::default();
+    st.parse(b"language=ru\nlanguage=en\n");
+    assert_eq!(st.language, Language::En);
+    assert!(st.save(&path));
+    let mut restored = Settings::default();
+    assert!(restored.load(&path));
+    assert_eq!(restored.language, Language::En);
+    restored.parse(b"language=en\nlanguage=xx\n");
+    assert_eq!(restored.language, Language::Ru);
+    st.parse(b"volume2=0.2\n");
+    assert_eq!(st.language, Language::Ru);
 }
 
 #[test]

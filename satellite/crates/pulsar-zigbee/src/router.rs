@@ -7,8 +7,11 @@
 use log::{info, warn};
 use pulsar_core::Timers;
 
+use pulsar_core::i18n::{Language, language};
+
 use crate::bytes::get_be16;
 use crate::link::{AckTag, Link, LinkEvent};
+use crate::messages as msg;
 
 const STEER: u16 = 0x0002;
 const FACTORY_NEW: u16 = 0x0005;
@@ -60,12 +63,12 @@ pub struct Router {
     leaves: u64,
 }
 
-fn join_error(bdb_status: u8) -> String {
-    match bdb_status {
-        3 => "no open network found (allow joining on the coordinator)".into(),
-        10 => "trust center key exchange failed".into(),
-        _ => format!("join failed (BDB status {bdb_status})"),
-    }
+fn join_error(bdb_status: u8, lang: Language) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| match bdb_status {
+        3 => f.write_str(msg::open_network_missing(lang)),
+        10 => f.write_str(msg::key_exchange_failed(lang)),
+        _ => write!(f, "{}", msg::join_failed(lang, bdb_status)),
+    })
 }
 
 impl Router {
@@ -142,7 +145,7 @@ impl Router {
         if !self.st.ready || self.st.joined || self.st.joining {
             return false;
         }
-        info!("zigbee router: joining");
+        info!("{}", msg::router_joining(language()));
         self.st.joining = true;
         self.st.error.clear();
         self.link.send(STEER, &[], Some(AckTag::Steer));
@@ -156,7 +159,7 @@ impl Router {
         if !self.st.ready {
             return;
         }
-        info!("zigbee router: leaving the network");
+        info!("{}", msg::router_leaving(language()));
         self.st.joining = false;
         self.st.error.clear();
         // The firmware broadcasts a Leave, erases its network and may restart.
@@ -189,8 +192,8 @@ impl Router {
                 }
                 if ty == JOINED {
                     info!(
-                        "zigbee router: joined PAN 0x{:04x} as 0x{:04x}",
-                        self.st.pan, self.st.nwk
+                        "{}",
+                        msg::router_joined(language(), self.st.pan, self.st.nwk)
                     );
                     // The channel; its reply publishes the new state.
                     self.link.send(NWK_INFO_REQ, &[], None);
@@ -205,11 +208,14 @@ impl Router {
                 match p[0] {
                     EVENT_JOIN_FAILED => {
                         self.st.joining = false;
-                        self.st.error = join_error(p[1]);
-                        warn!("zigbee router: {}", self.st.error);
+                        self.st.error = join_error(p[1], Language::En).to_string();
+                        warn!(
+                            "{}",
+                            msg::router_join_error(language(), join_error(p[1], language()))
+                        );
                     }
                     EVENT_LEFT => {
-                        info!("zigbee router: left the network");
+                        info!("{}", msg::router_left(language()));
                         self.st.joined = false;
                     }
                     EVENT_STARTED => self.link.send(NWK_INFO_REQ, &[], None),

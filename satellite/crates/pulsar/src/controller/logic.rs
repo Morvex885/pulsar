@@ -11,11 +11,13 @@ use log::warn;
 use pulsar_audio::ModelId;
 use pulsar_audio::engine::MODEL_FILES;
 
+use pulsar_core::i18n::language;
 use pulsar_core::model::Model;
 use pulsar_esphome::{DeviceIdentity, MediaState, VaEvent};
 use pulsar_hw::{InputEvent, Rgb};
 use pulsar_media::PlayState;
 
+use crate::messages;
 use crate::settings::Settings;
 
 /// After the wake word a stock command ("Алиса, громче") is handled locally if it is heard
@@ -270,7 +272,7 @@ pub(super) fn hold_command(has_bt: bool, held: &str, command: Option<VoiceComman
 
 /// Стоп-команда в готовом тексте STT — запасной путь, когда командный спотер пропустил слово.
 /// Фраза сверяется целиком: «хватит ли времени» остаётся запросом к HA. Повтор («стоп, стоп») —
-/// тоже команда; «Алиса» / «Яндекс» впереди допускается на случай, если wake word попал в звук.
+/// тоже команда; одно обращение впереди допускается на случай, если wake word попал в звук.
 pub fn stt_stop(text: &str) -> bool {
     let text = text.to_lowercase();
     let sep = |c: char| {
@@ -279,8 +281,13 @@ pub fn stt_stop(text: &str) -> bool {
             || matches!(c, '«' | '»' | '\u{2010}'..='\u{2027}' | '‹' | '›')
     };
     let mut words = text.split(sep).filter(|w| !w.is_empty()).peekable();
-    words.next_if(|w| matches!(*w, "алиса" | "яндекс"));
-    words.peek().is_some() && words.all(|w| command_of(w) == Some(VoiceCommand::Stop))
+    words.next_if(|w| {
+        matches!(
+            *w,
+            "алиса" | "яндекс" | "alisa" | "alice" | "yandex" | "yasmina" | "ясмина"
+        )
+    });
+    words.peek().is_some() && words.all(|w| matches!(w, "стоп" | "хватит" | "stop"))
 }
 
 /// Окно после wake word, открывшего этот диалог (у диалога от кнопки, продолжения и HA окна нет).
@@ -715,7 +722,10 @@ fn wake_word_names_from(
     let rd = match entries {
         Ok(rd) => rd,
         Err(e) => {
-            warn!("cannot list activation models in {}: {e}", models.display());
+            warn!(
+                "{}",
+                messages::activation_list_failed(language(), models.display(), e)
+            );
             if wake_word_id_ok(saved) && present(saved) {
                 out.push(saved.to_owned());
             }
@@ -726,22 +736,28 @@ fn wake_word_names_from(
         let e = match entry {
             Ok(e) => e,
             Err(e) => {
-                warn!("activation model unreadable in {}: {e}", models.display());
+                warn!(
+                    "{}",
+                    messages::activation_read_failed(language(), models.display(), e)
+                );
                 continue;
             }
         };
         let dir = e.path();
         if let Some(f) = MODEL_FILES.iter().find(|f| !dir.join(f).is_file()) {
             if dir.is_dir() {
-                warn!("activation model {} skipped: missing {f}", dir.display());
+                warn!(
+                    "{}",
+                    messages::activation_model_incomplete(language(), dir.display(), f)
+                );
             }
             continue;
         }
         match e.file_name().to_str() {
             Some(name) if wake_word_id_ok(name) => out.push(name.to_owned()),
             _ => warn!(
-                "activation model {:?} skipped: id must be 1-{WAKE_ID_MAX} chars of [a-z0-9_-]",
-                e.file_name()
+                "{}",
+                messages::activation_model_bad_id(language(), &e.file_name(), WAKE_ID_MAX)
             ),
         }
     }

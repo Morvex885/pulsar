@@ -16,6 +16,9 @@ use log::{error, info, warn};
 use pulsar_core::{Timers, sysfs};
 use tokio::io::unix::AsyncFd;
 
+use pulsar_core::i18n::language;
+
+use crate::messages as msg;
 use crate::{RadioLines, os_error_text, sys};
 
 pub const ACK: u16 = 0x8000;
@@ -185,19 +188,28 @@ impl Link {
         let file = match sys::open_tty(&lines.tty, true) {
             Ok(f) => f,
             Err(e) => {
-                error!("zigbee: open {}: {}", lines.tty, os_error_text(&e));
+                error!(
+                    "{}",
+                    msg::link_open(language(), &lines.tty, os_error_text(&e))
+                );
                 return None;
             }
         };
         if let Err(e) = sys::set_raw_115200(&file, true) {
-            error!("zigbee: configure {}: {}", lines.tty, os_error_text(&e));
+            error!(
+                "{}",
+                msg::link_configure(language(), &lines.tty, os_error_text(&e))
+            );
             return None;
         }
         sys::flush_io(&file);
         let fd = match sys::register_readable(file) {
             Ok(fd) => fd,
             Err(e) => {
-                error!("zigbee: open {}: {}", lines.tty, os_error_text(&e));
+                error!(
+                    "{}",
+                    msg::link_open(language(), &lines.tty, os_error_text(&e))
+                );
                 return None;
             }
         };
@@ -289,8 +301,8 @@ impl Link {
         // pulse.
         if !sysfs::write_file(&self.boot_line, "0") || !sysfs::write_file(&self.reset_line, "1") {
             warn!(
-                "zigbee: cannot drive {} / {}, radio not reset",
-                self.reset_line, self.boot_line
+                "{}",
+                msg::link_reset_lines(language(), &self.reset_line, &self.boot_line)
             );
             self.timers.set(Timer::BootNow, 0);
             return;
@@ -318,7 +330,7 @@ impl Link {
                             self.read_available();
                             self.parse();
                         }
-                        Ok(_) => self.stop_reading("hung up"),
+                        Ok(_) => self.stop_reading(msg::link_hung_up(language())),
                         Err(e) => self.stop_reading(&os_error_text(&e)),
                     }
                 }
@@ -334,7 +346,7 @@ impl Link {
         loop {
             match self.wire.poll_read(&mut cx, &mut buf) {
                 Poll::Ready(Ok(n @ 1..)) => self.rx.extend_from_slice(&buf[..n]),
-                Poll::Ready(Ok(_)) => return self.stop_reading("hung up"),
+                Poll::Ready(Ok(_)) => return self.stop_reading(msg::link_hung_up(language())),
                 Poll::Ready(Err(e)) => return self.stop_reading(&os_error_text(&e)),
                 Poll::Pending => return,
             }
@@ -344,10 +356,7 @@ impl Link {
     /// A hung-up or failing tty would report input forever (the C++ loop spun on it): logged
     /// once, then only timers run, so ACKs time out and the reset logic carries on.
     fn stop_reading(&mut self, why: &str) {
-        error!(
-            "zigbee: read {}: {why}; no more input from the radio",
-            self.tty
-        );
+        error!("{}", msg::link_read_stopped(language(), &self.tty, why));
         self.read_dead = true;
     }
 
@@ -355,7 +364,7 @@ impl Link {
         match t {
             Timer::Ack => self.ack_timeout(),
             Timer::Hold => {
-                warn!("zigbee: no 0x{:04x} from the radio", self.hold_for);
+                warn!("{}", msg::link_no_frame(language(), self.hold_for));
                 self.release_hold();
             }
             Timer::BootNow => self.booted(),
@@ -366,7 +375,7 @@ impl Link {
                 self.timers.set(Timer::BootWait, BOOT_WAIT_MS);
             }
             Timer::BootWait => {
-                warn!("zigbee: no boot indication from the radio, continuing");
+                warn!("{}", msg::link_no_boot(language()));
                 self.booted();
             }
         }
@@ -411,10 +420,10 @@ impl Link {
         if head.tries < TRIES {
             return self.pump();
         }
-        warn!("zigbee: no ACK for frame 0x{:04x}", head.ty);
+        warn!("{}", msg::link_no_ack(language(), head.ty));
         self.failures += 1;
         if self.failures >= FAILURES_BEFORE_RESET {
-            error!("zigbee: radio not answering, resetting it");
+            error!("{}", msg::link_no_answer(language()));
             return self.reset();
         }
         self.finish_head(-1);
@@ -468,10 +477,7 @@ impl Link {
                 return;
             }
             if p[2] != 0 {
-                warn!(
-                    "zigbee: radio rejected frame 0x{:04x}: status 0x{:02x}",
-                    head.ty, p[2]
-                );
+                warn!("{}", msg::link_rejected(language(), head.ty, p[2]));
             }
             return self.finish_head(i32::from(p[2]));
         }
@@ -479,7 +485,7 @@ impl Link {
             if self.reset_held {
                 return; // queued before the pulse; the real one follows its release
             }
-            info!("zigbee: radio application started");
+            info!("{}", msg::link_booted(language()));
             if !self.resetting {
                 // Spontaneous restart (watchdog or crash): what is in flight never gets its
                 // ACK.

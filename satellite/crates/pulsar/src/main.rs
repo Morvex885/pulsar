@@ -7,6 +7,7 @@
 mod controller;
 #[allow(unsafe_code)]
 mod crash;
+mod messages;
 mod settings;
 #[allow(unsafe_code)]
 mod sys;
@@ -20,6 +21,7 @@ use std::time::Duration;
 
 use log::{error, info};
 use pulsar_core::actors;
+use pulsar_core::i18n::language;
 
 use controller::Controller;
 use version::VERSION;
@@ -35,11 +37,11 @@ fn arm_teardown_watchdog(status: i32) {
         .name("teardown-wd".into())
         .spawn(move || {
             std::thread::sleep(Duration::from_secs(TEARDOWN_SECS));
-            sys::write_stderr(b"teardown did not finish in 5 s, _exit\n");
+            sys::write_stderr(messages::teardown_timeout(language()).as_bytes());
             sys::exit_now(status);
         });
     if let Err(e) = spawned {
-        error!("teardown watchdog: {e}");
+        error!("{}", messages::teardown_watchdog(language(), e));
     }
 }
 
@@ -65,6 +67,9 @@ fn main() -> ExitCode {
 
     pulsar_core::init_logger();
     crash::install();
+    let mut st = settings::Settings::default();
+    st.load(&state);
+    pulsar_core::i18n::set_language(st.language);
     let Some(model) = pulsar_core::model::detect_model() else {
         return ExitCode::from(1);
     };
@@ -78,13 +83,13 @@ fn main() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(e) => {
-            error!("tokio runtime: {e}");
+            error!("{}", messages::tokio_runtime(language(), e));
             return ExitCode::from(1);
         }
     };
     let local = tokio::task::LocalSet::new();
     let status = local.block_on(&rt, async {
-        let mut ctl = match Controller::start(model, state).await {
+        let mut ctl = match Controller::start(model, state, st).await {
             Ok(c) => c,
             Err(e) => {
                 error!("{e}");
@@ -93,8 +98,8 @@ fn main() -> ExitCode {
             }
         };
         info!(
-            "pulsar {VERSION} running on {} ({})",
-            model.model_name, model.codename
+            "{}",
+            messages::daemon_running(language(), VERSION, model.model_name, model.codename)
         );
         ctl.run().await;
         arm_teardown_watchdog(0);

@@ -24,6 +24,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use pulsar_core::actors;
+use pulsar_core::i18n::{Language, init_from_env, language, set_language};
 use pulsar_esphome::{
     ApiConfig, ApiEvent, ApiHandle, BinarySensorId, ButtonId, DeviceIdentity, EventId, LightState,
     MediaCommand, MediaState, NumberId, SelectId, SensorId, SwitchId, TextId, TextSensorId,
@@ -31,6 +32,9 @@ use pulsar_esphome::{
 };
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::{Instant, interval_at, sleep_until};
+
+#[path = "api_selftest/messages.rs"]
+mod messages;
 
 const BUILD_TIME: &str = match option_env!("PULSAR_BUILD_TIME") {
     Some(v) => v,
@@ -174,6 +178,11 @@ impl Echo {
                 self.api.publish_text(id, &v);
             }
             ApiEvent::Select(id, o) => {
+                if id == SelectId::Language
+                    && let Some(lang) = Language::from_label(&o)
+                {
+                    set_language(lang);
+                }
                 println!("HOOK select {} '{o}'", id as u32);
                 self.api.publish_select(id, &o);
             }
@@ -243,6 +252,7 @@ async fn voice_run(api: ApiHandle, stopped: Rc<Cell<bool>>) {
 }
 
 fn main() -> ExitCode {
+    init_from_env();
     let args: Vec<String> = std::env::args().collect();
     let port = args.get(1).map_or(16053, |a| atoi(a) as u16);
     let name = args
@@ -261,7 +271,7 @@ fn main() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("tokio runtime: {e}");
+            eprintln!("{}", messages::tokio_runtime(language(), e));
             return ExitCode::from(1);
         }
     };
@@ -303,6 +313,10 @@ async fn run(port: u16, name: String, run_s: i64, key_path: Option<PathBuf>) -> 
         case_colors: strings(&["None", "blue"]),
         clock_music_styles: strings(&["Off", "Levels"]),
         clock_formats: strings(&["24h", "12h"]),
+        station_languages: Language::ALL
+            .iter()
+            .map(|lang| lang.label().into())
+            .collect(),
         zigbee_modes: strings(&["Coordinator", "Router"]),
         bluetooth: false, // selftest живёт и на хосте, где BT-адаптера нет
         has_clock: true,
@@ -326,6 +340,7 @@ async fn run(port: u16, name: String, run_s: i64, key_path: Option<PathBuf>) -> 
     api.publish_select(SelectId::CaseColor, "None");
     api.publish_select(SelectId::ClockMusic, "Off");
     api.publish_select(SelectId::ClockFormat, "24h");
+    api.publish_select(SelectId::Language, language().label());
     api.publish_binary_sensor(BinarySensorId::HwMicMute, false);
     api.publish_number(NumberId::ClockBrightness, 50.0);
     api.publish_light(&LightState {
@@ -346,7 +361,7 @@ async fn run(port: u16, name: String, run_s: i64, key_path: Option<PathBuf>) -> 
         signal(SignalKind::terminate()),
         signal(SignalKind::interrupt()),
     ) else {
-        eprintln!("signals unavailable");
+        eprintln!("{}", messages::signals_unavailable(language()));
         return ExitCode::from(1);
     };
     let deadline = Instant::now() + Duration::from_secs(run_s.max(0) as u64);

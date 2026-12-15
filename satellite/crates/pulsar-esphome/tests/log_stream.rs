@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use pulsar_core::i18n::{Language, set_language};
 use pulsar_esphome::{ApiConfig, ApiEvent, DeviceIdentity, bind, spawn};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -105,7 +106,8 @@ impl Client {
 }
 
 #[tokio::test]
-async fn subscribed_clients_get_log_lines_at_their_level() {
+async fn subscribed_clients_get_log_lines_at_their_level_and_current_language() {
+    set_language(Language::Ru);
     pulsar_core::init_logger();
     let listener = bind(0).unwrap();
     let port = listener.port();
@@ -128,16 +130,29 @@ async fn subscribed_clients_get_log_lines_at_their_level() {
                 Some(ApiEvent::ClientConnected { .. })
             ));
 
-            // A debug record reaches the DEBUG subscriber only.
-            debug.send(200, &[]).await;
-            let lines = debug
-                .logs_until("api: ignoring message type 200 (0 bytes)")
-                .await;
-            let (level, line) = lines.last().unwrap();
-            assert_eq!(*level, 5);
-            assert!(line.starts_with("[D][commands.rs:"), "{line}");
+            // A debug record reaches the DEBUG subscriber only. Changing the locale on an
+            // established connection changes the next record, not its level or file prefix.
+            for (lang, text) in [
+                (
+                    Language::Ru,
+                    "api: сообщение типа 200 проигнорировано (0 байт)",
+                ),
+                (Language::En, "api: ignoring message type 200 (0 bytes)"),
+                (
+                    Language::Ru,
+                    "api: сообщение типа 200 проигнорировано (0 байт)",
+                ),
+            ] {
+                set_language(lang);
+                debug.send(200, &[]).await;
+                let lines = debug.logs_until(text).await;
+                let (level, line) = lines.last().unwrap();
+                assert_eq!(*level, 5);
+                assert!(line.starts_with("[D][commands.rs:"), "{line}");
+            }
 
             // A warning reaches both.
+            set_language(Language::En);
             let mut bad = Client::connect(port).await;
             bad.send(89, &[]).await;
             for (c, max) in [(&mut debug, 5), (&mut warn, 2)] {

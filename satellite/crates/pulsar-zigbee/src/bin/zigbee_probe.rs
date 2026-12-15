@@ -15,6 +15,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use log::{debug, error, info};
+use pulsar_core::i18n::{init_from_env, language};
 use pulsar_zigbee::RadioLines;
 use pulsar_zigbee::bytes::{get_be16, get_be32};
 use pulsar_zigbee::coordinator::{ApsFrame, Coordinator, Hooks};
@@ -22,17 +23,21 @@ use pulsar_zigbee::deconz::DeconzServer;
 use pulsar_zigbee::flasher::{radio_flash, ybl_load};
 use pulsar_zigbee::link::{Link, LinkEvent};
 
+#[path = "../zigbee_probe_messages.rs"]
+mod msg;
+
 const APP_INFO_REQ: u16 = 0x0900;
 const APP_INFO_RSP: u16 = 0x8900;
 /// Reset + boot + 0x0900 normally take < 1 s (the daemon waits as long).
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn main() -> ExitCode {
+    init_from_env();
     pulsar_core::init_logger();
     pulsar_core::add_own_target(module_path!());
     let model = pulsar_core::model::detect_model().filter(|m| !m.zigbee_tty.is_empty());
     let Some(model) = model else {
-        error!("no Zigbee radio on this model");
+        error!("{}", msg::no_radio(language()));
         return ExitCode::FAILURE;
     };
     let lines = RadioLines {
@@ -48,7 +53,7 @@ fn main() -> ExitCode {
         [] => server_mode(&lines, 6639),
         [port] => server_mode(&lines, atoi(&port.to_string_lossy()) as u16),
         _ => {
-            eprintln!("usage: zigbee_probe [port] | info | flash <image.ybl>");
+            eprintln!("{}", msg::usage(language()));
             ExitCode::from(2)
         }
     }
@@ -79,35 +84,42 @@ struct ProbeHooks<'a> {
 impl Hooks for ProbeHooks<'_> {
     fn received(&mut self, coord: &mut Coordinator, f: &ApsFrame) {
         info!(
-            "rx 0x{:04x}:{} -> {}0x{:04x}:{} profile 0x{:04x} cluster 0x{:04x} {} bytes lqi {} rssi {}",
-            f.src,
-            f.src_ep,
-            if f.group { "group " } else { "" },
-            f.dst,
-            f.dst_ep,
-            f.profile,
-            f.cluster,
-            f.data.len(),
-            f.lqi,
-            f.rssi
+            "{}",
+            msg::frame_received(
+                language(),
+                format_args!("0x{:04x}:{}", f.src, f.src_ep),
+                format_args!(
+                    "{}0x{:04x}:{}",
+                    if f.group { msg::group(language()) } else { "" },
+                    f.dst,
+                    f.dst_ep
+                ),
+                f.profile,
+                f.cluster,
+                f.data.len(),
+                format_args!("lqi {} rssi {}", f.lqi, f.rssi)
+            )
         );
         self.server.received(coord, f);
     }
 
     fn sent(&mut self, coord: &mut Coordinator, handle: u32, status: u8) {
-        info!("sent {handle:08x}: status 0x{status:02x}");
+        info!("{}", msg::frame_sent(language(), handle, status));
         self.server.sent(coord, handle, status);
     }
 
     fn changed(&mut self, coord: &mut Coordinator) {
         let n = coord.network();
         info!(
-            "ready {} formed {} PAN 0x{:04x} channel {} IEEE {:016x}",
-            u8::from(coord.ready()),
-            u8::from(n.formed),
-            n.pan,
-            n.channel,
-            n.ieee
+            "{}",
+            msg::network_changed(
+                language(),
+                u8::from(coord.ready()),
+                u8::from(n.formed),
+                n.pan,
+                n.channel,
+                n.ieee
+            )
         );
         self.server.changed(coord);
     }
@@ -125,7 +137,7 @@ fn server_mode(lines: &RadioLines, port: u16) -> ExitCode {
     {
         Ok(rt) => rt,
         Err(e) => {
-            error!("tokio runtime: {e}");
+            error!("{}", msg::runtime(language(), e));
             return ExitCode::FAILURE;
         }
     };
@@ -161,7 +173,7 @@ fn info_mode(lines: &RadioLines) -> ExitCode {
     {
         Ok(rt) => rt,
         Err(e) => {
-            error!("tokio runtime: {e}");
+            error!("{}", msg::runtime(language(), e));
             return ExitCode::FAILURE;
         }
     };
@@ -193,7 +205,7 @@ fn info_mode(lines: &RadioLines) -> ExitCode {
                     _ => {}
                 },
                 () = &mut timeout => {
-                    error!("the radio does not identify its firmware");
+                    error!("{}", msg::version_timeout(language()));
                     return ExitCode::FAILURE;
                 }
             }
@@ -209,11 +221,7 @@ fn flash_mode(lines: &RadioLines, path: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    info!(
-        "writing {} (version 0x{:08x})",
-        path.display(),
-        info.version
-    );
+    info!("{}", msg::writing(language(), path.display(), info.version));
     match radio_flash(lines, &image, &mut |p| debug!("{} %", (p * 100.0) as i32)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

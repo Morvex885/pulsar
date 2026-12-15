@@ -188,6 +188,7 @@ fn command_words() {
         "вверх",
         "Стоп",
         "стоп ",
+        "stop",
         "нравится",
         "поставь лайк",
     ] {
@@ -268,6 +269,12 @@ fn stt_stop_words() {
         "Алиса—стоп",
         "Яндекс – «стоп».",
         "Алиса, стоп, стоп",
+        "Alice, STOP, stop!",
+        "Alisa, stop!",
+        "Yandex, stop!",
+        "Yasmina, стоп!",
+        "Ясмина, stop!",
+        "stop, хватит",
     ] {
         assert!(stt_stop(text), "{text:?}");
     }
@@ -291,6 +298,13 @@ fn stt_stop_words() {
         "пауза",
         "Алиса, громче",
         "стоп, пауза",
+        "stop the music",
+        "don't stop",
+        "stopwatch",
+        "cancel",
+        "enough",
+        "Alice",
+        "Alice, Alisa, stop!",
     ] {
         assert!(!stt_stop(text), "{text:?}");
     }
