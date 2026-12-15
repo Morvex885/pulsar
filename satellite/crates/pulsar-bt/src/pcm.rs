@@ -19,8 +19,37 @@ const WAIT_MS: i32 = 10;
 const IDLE_AFTER: Duration = Duration::from_millis(250);
 const UNITY: [f32; CHANNELS] = [1.0; CHANNELS];
 
-type PcmOperation = fn(Language) -> &'static str;
-type PcmError = (PcmOperation, i32);
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PcmError {
+    OpenOutput(i32),
+    OutputFormat(i32),
+    Address(i32),
+    OpenInput(i32),
+    InputFormat(i32),
+    DropOutput(i32),
+    PrepareOutput(i32),
+    ReadInput(i32),
+    WriteOutput(i32),
+}
+
+impl PcmError {
+    pub(super) fn render(&self, lang: Language) -> impl std::fmt::Display + '_ {
+        std::fmt::from_fn(move |f| {
+            let (operation, errno) = match *self {
+                Self::OpenOutput(e) => (msg::pcm_output(lang), e),
+                Self::OutputFormat(e) => (msg::pcm_output_format(lang), e),
+                Self::Address(e) => (msg::pcm_address(lang), e),
+                Self::OpenInput(e) => (msg::pcm_input(lang), e),
+                Self::InputFormat(e) => (msg::pcm_input_format(lang), e),
+                Self::DropOutput(e) => (msg::pcm_output_drop(lang), e),
+                Self::PrepareOutput(e) => (msg::pcm_output_prepare(lang), e),
+                Self::ReadInput(e) => (msg::pcm_input_read(lang), e),
+                Self::WriteOutput(e) => (msg::pcm_output_write(lang), e),
+            };
+            write!(f, "{operation}: {}", pulsar_alsa::strerror(errno))
+        })
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Event {
@@ -28,7 +57,7 @@ pub(super) enum Event {
     Stopped(u64),
     Activity(u64, u64),
     Idle(u64),
-    Failed(u64, String),
+    Failed(u64, PcmError),
 }
 
 pub(super) struct Worker {
@@ -44,7 +73,7 @@ pub(super) struct Probe {
 enum ProbeState {
     Pending,
     Ready,
-    Failed(String),
+    Failed(PcmError),
 }
 
 struct Request {
@@ -219,12 +248,8 @@ impl Worker {
                         status_tx.send_replace(ProbeState::Ready);
                         run(&shared, &events);
                     }
-                    Err((op, errno)) => {
-                        status_tx.send_replace(ProbeState::Failed(format!(
-                            "{}: {}",
-                            op(language()),
-                            pulsar_alsa::strerror(errno)
-                        )));
+                    Err(error) => {
+                        status_tx.send_replace(ProbeState::Failed(error));
                     }
                 }
             })?;
@@ -355,7 +380,9 @@ impl Probe {
         {
             Ok(state) => match &*state {
                 ProbeState::Ready => Ok(()),
-                ProbeState::Failed(reason) => Err(io::Error::other(reason.clone())),
+                ProbeState::Failed(error) => {
+                    Err(io::Error::other(error.render(language()).to_string()))
+                }
                 ProbeState::Pending => unreachable!(),
             },
             Err(_) => Err(io::Error::other(msg::pcm_stopped(language()))),
@@ -371,10 +398,7 @@ fn run(model: &Model, shared: &Shared, events: &UnboundedSender<Event>) {
     while let Some((generation, address)) = shared.next() {
         let result = session(model, shared, events, generation, &address);
         let event = match result {
-            Err((op, errno)) if shared.gate(generation).is_some() => Event::Failed(
-                generation,
-                format!("{}: {}", op(language()), pulsar_alsa::strerror(errno)),
-            ),
+            Err(error) if shared.gate(generation).is_some() => Event::Failed(generation, error),
             _ => Event::Stopped(generation),
         };
         // Сюда приходим только после сброса очереди и закрытия обоих PCM.
@@ -397,7 +421,7 @@ fn capture_name(address: &str) -> Option<String> {
     .then(|| format!("bluealsa:DEV={address},PROFILE=a2dp"))
 }
 
-fn configure(pcm: &mut Pcm, stream: Stream, context: PcmOperation) -> Result<(), PcmError> {
+fn configure(pcm: &mut Pcm, stream: Stream, context: fn(i32) -> PcmError) -> Result<(), PcmError> {
     let result = (|| {
         let capture = matches!(stream, Stream::Capture);
         let hw = pcm.set_hw_params(&HwRequest {
@@ -416,20 +440,19 @@ fn configure(pcm: &mut Pcm, stream: Stream, context: PcmOperation) -> Result<(),
         }
         pcm.prepare()
     })();
-    result.map_err(|e| (context, e))
+    result.map_err(context)
 }
 
 fn open_output_if(model: &Model, still_needed: impl Fn() -> bool) -> Result<Option<Pcm>, PcmError> {
     if !still_needed() {
         return Ok(None);
     }
-    let mut output = pulsar_alsa::open_playback_nonblock(model)
-        .map_err(|e| -> PcmError { (msg::pcm_output, e) })?;
+    let mut output = pulsar_alsa::open_playback_nonblock(model).map_err(PcmError::OpenOutput)?;
     // Если отмена пришла во время snd_pcm_open, закрываем выход без настройки.
     if !still_needed() {
         return Ok(None);
     }
-    configure(&mut output, Stream::Playback, msg::pcm_output_format)?;
+    configure(&mut output, Stream::Playback, PcmError::OutputFormat)?;
     Ok(Some(output))
 }
 
@@ -443,10 +466,9 @@ fn session(
     if shared.gate(generation).is_none() {
         return Ok(());
     }
-    let name = capture_name(address).ok_or((msg::pcm_address as PcmOperation, -libc::EINVAL))?;
-    let mut capture =
-        Pcm::open(&name, Stream::Capture, true).map_err(|e| -> PcmError { (msg::pcm_input, e) })?;
-    configure(&mut capture, Stream::Capture, msg::pcm_input_format)?;
+    let name = capture_name(address).ok_or(PcmError::Address(-libc::EINVAL))?;
+    let mut capture = Pcm::open(&name, Stream::Capture, true).map_err(PcmError::OpenInput)?;
+    configure(&mut capture, Stream::Capture, PcmError::InputFormat)?;
     if shared.gate(generation).is_none() {
         return Ok(());
     }
@@ -518,12 +540,8 @@ fn transfer(
     let mut idle_after_write = None;
     while let Some((gate, admitted)) = shared.gate(generation) {
         if queued_gate.is_some_and(|previous| previous != gate) {
-            output
-                .drop_frames()
-                .map_err(|e| -> PcmError { (msg::pcm_output_drop, e) })?;
-            output
-                .prepare()
-                .map_err(|e| -> PcmError { (msg::pcm_output_prepare, e) })?;
+            output.drop_frames().map_err(PcmError::DropOutput)?;
+            output.prepare().map_err(PcmError::PrepareOutput)?;
             queued_gate = None;
         }
         if let Some(pending) = &first {
@@ -565,8 +583,7 @@ fn transfer(
         let slot = first.as_ref().map_or(0, |pending| pending.slot ^ 1);
         let result = capture.readi(&mut buffers[slot], FRAMES);
         let after_idle = matches!(activity, Activity::Idle);
-        let frames =
-            finish_io(capture, result).map_err(|e| -> PcmError { (msg::pcm_input_read, e) })?;
+        let frames = finish_io(capture, result).map_err(PcmError::ReadInput)?;
         let now = Instant::now();
         if idle_after_write.is_some_and(|at| frames != 0 || now >= at) {
             idle_after_write = None;
@@ -656,7 +673,7 @@ fn write_frames(
         {
             done += n;
         } else if shared.admitted_gain(generation, gate).is_some() {
-            finish_io(output, result).map_err(|e| -> PcmError { (msg::pcm_output_write, e) })?;
+            finish_io(output, result).map_err(PcmError::WriteOutput)?;
         } else {
             // После отзыва не ждём и не восстанавливаем старый вывод:
             // очередь сбросит transfer при смене затвора или session при выходе.
@@ -762,6 +779,23 @@ mod tests {
         ] {
             assert!(capture_name(invalid).is_none());
         }
+    }
+
+    #[test]
+    fn bluetooth_pcm_session_failure_is_rendered_in_the_requested_language() {
+        let model = pulsar_core::model::model_from_compatible(b"yandex,cucumber\0").unwrap();
+        let (worker, _) = Worker::new();
+        worker.start(1, "invalid".into());
+        let error = session(model, &worker.shared, &worker.events, 1, "invalid").unwrap_err();
+        let detail = pulsar_alsa::strerror(-libc::EINVAL);
+        assert_eq!(
+            error.render(Language::En).to_string(),
+            format!("A2DP address: {detail}")
+        );
+        assert_eq!(
+            error.render(Language::Ru).to_string(),
+            format!("адрес A2DP: {detail}")
+        );
     }
 
     #[test]

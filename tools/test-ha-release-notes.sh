@@ -20,9 +20,9 @@ for lang in ru en; do
     PULSAR_LANG=$lang sh "$script" "$notice" "$full" > "$tmp/ha"
     cmp "$tmp/expected" "$tmp/ha"
 done
-max=$(printf '%255s' x)
-sh "$script" "$max" "$full" > /dev/null
-if sh "$script" "${max}x" "$full" >/dev/null 2>&1; then exit 1; fi
+max=$(printf '%255s' x | sed 's/ /я/g')
+LC_ALL=C sh "$script" "$max" "$full" > /dev/null
+if LC_ALL=C sh "$script" "${max}я" "$full" >/dev/null 2>&1; then exit 1; fi
 for image in '![x][ref]' '<IMG src="https://example.org/x">' '```mermaid' '~~~mermaid'; do
     printf '%s\n\n%s\n' "$notice" "$image" > "$full"
     sh "$script" "$notice" "$full" > "$tmp/ha"

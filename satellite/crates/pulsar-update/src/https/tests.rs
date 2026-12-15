@@ -86,7 +86,7 @@ async fn exchange_script(
     let mut progress: Option<&mut dyn FnMut(usize, usize)> = Some(&mut record);
     let mut r = HttpsResponse::default();
     let next = exchange(
-        Conn::new(&mut script, || Language::En),
+        Conn::new(&mut script),
         &u,
         &["User-Agent: test/1"],
         max_bytes,
@@ -101,6 +101,13 @@ async fn exchange_script(
         progress: calls,
         request: String::from_utf8(script.written).expect("ASCII request"),
     }
+}
+
+fn error_text(r: &HttpsResponse) -> String {
+    r.error
+        .as_ref()
+        .map(|err| err.render(Language::En).to_string())
+        .unwrap_or_default()
 }
 
 #[test]
@@ -204,7 +211,8 @@ async fn content_length_body() {
         "GET /a/b?c=d HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\
          Accept-Encoding: identity\r\nUser-Agent: test/1\r\n\r\n"
     );
-    assert_eq!((e.r.status, e.r.error.as_str()), (200, ""));
+    assert_eq!(e.r.status, 200);
+    assert!(e.r.error.is_none());
     assert_eq!(e.r.body, b"0123456789");
     assert_eq!(e.progress, [(4, 10), (15, 10)]);
     assert_eq!(e.next, None);
@@ -227,7 +235,8 @@ async fn body_limits_and_early_close() {
         true,
     )
     .await;
-    assert_eq!((e.r.status, e.r.error.as_str()), (0, "response too large"));
+    assert_eq!(e.r.status, 0);
+    assert_eq!(error_text(&e.r), "response too large");
 
     let e = exchange_script(
         pieces(&["HTTP/1.1 200 OK\r\n\r\n", &"x".repeat(60), &"x".repeat(41)]),
@@ -235,7 +244,8 @@ async fn body_limits_and_early_close() {
         true,
     )
     .await;
-    assert_eq!((e.r.status, e.r.error.as_str()), (0, "response too large"));
+    assert_eq!(e.r.status, 0);
+    assert_eq!(error_text(&e.r), "response too large");
 
     let e = exchange_script(
         pieces(&["HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123"]),
@@ -244,7 +254,7 @@ async fn body_limits_and_early_close() {
     )
     .await;
     assert_eq!(
-        (e.r.status, e.r.error.as_str(), e.r.body.as_slice()),
+        (e.r.status, error_text(&e.r).as_str(), e.r.body.as_slice()),
         (0, "connection closed in the body", &b"0123"[..])
     );
 
@@ -256,19 +266,16 @@ async fn body_limits_and_early_close() {
     assert_eq!(e.progress, [(2, 0), (4, 0)]);
 
     let mut p = pieces(&["HTTP/1.1 200 OK\r\n\r\nab"]);
-    p.push(Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        "Resource temporarily unavailable",
-    )));
+    p.push(Err(io::Error::new(io::ErrorKind::TimedOut, IoTimeout)));
     let e = exchange_script(p, 100, true).await;
     assert_eq!(
-        (e.r.status, e.r.error.as_str()),
+        (e.r.status, error_text(&e.r).as_str()),
         (0, "read: Resource temporarily unavailable")
     );
     let mut p = pieces(&["HTTP/1.1 200 OK\r\n\r\nab"]);
     p.push(Err(io::Error::from_raw_os_error(104)));
     let e = exchange_script(p, 100, true).await;
-    assert_eq!(e.r.error, "read: Connection reset by peer");
+    assert_eq!(error_text(&e.r), "read: Connection reset by peer");
 }
 
 #[tokio::test]
@@ -285,7 +292,8 @@ async fn chunked_body() {
         true,
     )
     .await;
-    assert_eq!((e.r.status, e.r.error.as_str()), (200, ""));
+    assert_eq!(e.r.status, 200);
+    assert!(e.r.error.is_none());
     assert_eq!(e.r.body, b"Wiki0123456789");
     assert_eq!(e.progress, [(4, 0), (14, 0)]);
 
@@ -295,7 +303,8 @@ async fn chunked_body() {
         true,
     )
     .await;
-    assert_eq!((e.r.status, e.r.error.as_str()), (0, "response too large"));
+    assert_eq!(e.r.status, 0);
+    assert_eq!(error_text(&e.r), "response too large");
     assert_eq!(e.r.body, b"abcde");
 
     let e = exchange_script(
@@ -304,14 +313,14 @@ async fn chunked_body() {
         true,
     )
     .await;
-    assert_eq!(e.r.error, "connection closed in the body");
+    assert_eq!(error_text(&e.r), "connection closed in the body");
     let e = exchange_script(
         pieces(&["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5"]),
         10,
         true,
     )
     .await;
-    assert_eq!(e.r.error, "connection closed in the body");
+    assert_eq!(error_text(&e.r), "connection closed in the body");
 }
 
 #[tokio::test]
@@ -331,23 +340,21 @@ async fn chunk_line_limit_allows_split_crlf_and_large_payload() {
         true,
     )
     .await;
-    assert_eq!((e.r.status, e.r.error.as_str()), (200, ""));
+    assert_eq!(e.r.status, 200);
+    assert!(e.r.error.is_none());
     assert_eq!(e.r.body, payload.as_bytes());
 }
 
 #[tokio::test]
 async fn oversized_chunk_line_leaves_remaining_input_unread() {
     let line = format!("1;{}", "x".repeat(MAX_CHUNK_LINE - 3));
-    let mut conn = Conn::new(
-        Script {
-            pieces: pieces(&[&line, "\r\nx\r\n0\r\n\r\n"]).into(),
-            written: Vec::new(),
-        },
-        || Language::En,
-    );
+    let mut conn = Conn::new(Script {
+        pieces: pieces(&[&line, "\r\nx\r\n0\r\n\r\n"]).into(),
+        written: Vec::new(),
+    });
     let mut body = Vec::new();
     let result = conn.read_body(-1, true, 1, &mut body, &mut None).await;
-    assert_eq!(result.unwrap_err(), "response too large");
+    assert!(matches!(result, Err(HttpsError::TooLarge)));
     assert!(body.is_empty());
     assert_eq!(
         conn.io.pieces.front().unwrap().as_ref().unwrap().as_slice(),
@@ -359,17 +366,20 @@ async fn oversized_chunk_line_leaves_remaining_input_unread() {
 async fn header_errors() {
     let e = exchange_script(pieces(&["HTTP/1.1 200 OK\r\nServer: x\r\n"]), 100, true).await;
     assert_eq!(
-        (e.r.status, e.r.error.as_str()),
+        (e.r.status, error_text(&e.r).as_str()),
         (0, "connection closed in the response header")
     );
     let big = format!("HTTP/1.1 200 OK\r\nX: {}", "y".repeat(70000));
     let e = exchange_script(pieces(&[&big, "\r\n\r\n"]), 100, true).await;
-    assert_eq!(e.r.error, "connection closed in the response header");
+    assert_eq!(error_text(&e.r), "connection closed in the response header");
     let e = exchange_script(pieces(&["SSH-2.0-OpenSSH\r\n\r\n"]), 100, true).await;
-    assert_eq!((e.r.status, e.r.error.as_str()), (0, "bad status line"));
+    assert_eq!(
+        (e.r.status, error_text(&e.r).as_str()),
+        (0, "bad status line")
+    );
     let p = vec![Err(io::Error::from_raw_os_error(104))];
     let e = exchange_script(p, 100, true).await;
-    assert_eq!(e.r.error, "read: Connection reset by peer");
+    assert_eq!(error_text(&e.r), "read: Connection reset by peer");
 }
 
 #[tokio::test]
@@ -408,7 +418,7 @@ async fn redirects_followed_or_returned() {
 #[tokio::test(start_paused = true)]
 async fn io_timeout_per_operation() {
     let (client, mut server) = tokio::io::duplex(4);
-    let mut io = Timed::new(client, || Language::En);
+    let mut io = Timed::new(client);
     let start = Instant::now();
     let mut buf = [0u8; 8];
     let (n, ()) = tokio::join!(io.read(&mut buf), async {
@@ -419,9 +429,10 @@ async fn io_timeout_per_operation() {
     assert_eq!(start.elapsed(), Duration::from_secs(19));
     let e = io.read(&mut buf).await.expect_err("times out");
     assert_eq!(
-        (e.kind(), e.to_string().as_str()),
+        (e.kind(), io_text(Language::En, &e).as_ref()),
         (io::ErrorKind::TimedOut, "Resource temporarily unavailable")
     );
+    assert_eq!(io_text(Language::Ru, &e), "Ресурс временно недоступен");
     assert_eq!(start.elapsed(), Duration::from_secs(39));
     // The pipe takes 4 bytes; the writer then waits for a reader that never comes.
     let e = io.write_all(b"12345678").await.expect_err("times out");
@@ -445,18 +456,21 @@ fn sha256() {
 #[test]
 fn ca_bundle_loading() {
     assert_eq!(
-        Tls::load_with_locale(Path::new("/nonexistent/ca.pem"), || Language::En)
+        Tls::load(Path::new("/nonexistent/ca.pem"))
             .err()
+            .map(|e| e.render(Language::En).to_string())
             .as_deref(),
         Some("cannot load /nonexistent/ca.pem")
     );
     // No certificate in it.
     let key = data("server.key");
     assert_eq!(
-        Tls::load_with_locale(&key, || Language::En).err(),
+        Tls::load(&key)
+            .err()
+            .map(|e| e.render(Language::En).to_string()),
         Some(format!("cannot load {}", key.display()))
     );
-    assert!(Tls::load_with_locale(&data("ca.pem"), || Language::En).is_ok());
+    assert!(Tls::load(&data("ca.pem")).is_ok());
 }
 
 #[test]
@@ -480,7 +494,7 @@ fn certificate_words() {
 }
 
 fn tls() -> Tls {
-    Tls::load_with_locale(&data("ca.pem"), || Language::En).expect("test CA")
+    Tls::load(&data("ca.pem")).expect("test CA")
 }
 
 async fn local<F: Future>(f: F) -> F::Output {
@@ -502,11 +516,17 @@ async fn get(url: &str, max_redirects: u32) -> HttpsResponse {
 
 #[tokio::test]
 async fn invalid_url_keeps_the_input_and_status_in_russian() {
-    let tls = Tls::load_with_locale(&data("ca.pem"), || Language::Ru).expect("test CA");
+    let tls = tls();
     let url = "http://localhost/путь";
     let r = https_get(&tls, url, &[], 100, None, None, 5).await;
     assert_eq!(r.status, 0);
-    assert_eq!(r.error, "Не является URL HTTPS: http://localhost/путь");
+    assert_eq!(
+        r.error
+            .expect("invalid URL")
+            .render(Language::Ru)
+            .to_string(),
+        "Не является URL HTTPS: http://localhost/путь"
+    );
 }
 #[tokio::test]
 async fn over_tls() {
@@ -526,7 +546,8 @@ async fn over_tls() {
             5,
         )
         .await;
-        assert_eq!((r.status, r.error.as_str()), (200, ""));
+        assert_eq!(r.status, 200);
+        assert!(r.error.is_none());
         assert!(r.body == big);
         assert_eq!(calls.last(), Some(&(100_000, 100_000)));
         assert_eq!(
@@ -611,7 +632,7 @@ async fn redirect_chain() {
         s.route("/plain", redirect("http://localhost/x"));
         let r = get(&s.url("/plain"), 5).await;
         assert_eq!(
-            (r.status, r.error.as_str()),
+            (r.status, error_text(&r).as_str()),
             (0, "not an https URL: http://localhost/x")
         );
         // A redirect loop ends after max_redirects with the last Location.
@@ -643,19 +664,21 @@ async fn connection_and_certificate_errors() {
         drop(closed);
         let r = get(&format!("https://127.0.0.1:{port}/"), 5).await;
         assert_eq!(
-            (r.status, r.error.as_str()),
+            (r.status, error_text(&r).as_str()),
             (0, "connect 127.0.0.1: Connection refused")
         );
 
         // The certificate names DNS:localhost only.
         let r = get(&format!("https://127.0.0.1:{}/", s.port), 5).await;
-        assert_eq!(r.error, "TLS 127.0.0.1: certificate: hostname mismatch");
+        assert_eq!(
+            error_text(&r),
+            "TLS 127.0.0.1: certificate: hostname mismatch"
+        );
 
-        let other =
-            Tls::load_with_locale(&data("other-ca.pem"), || Language::En).expect("other CA");
+        let other = Tls::load(&data("other-ca.pem")).expect("other CA");
         let r = https_get(&other, &s.url("/"), &[], 100, None, None, 5).await;
         assert_eq!(
-            (r.status, r.error.as_str()),
+            (r.status, error_text(&r).as_str()),
             (
                 0,
                 "TLS localhost: certificate: unable to get local issuer certificate"
@@ -664,7 +687,7 @@ async fn connection_and_certificate_errors() {
 
         let r = get(&format!("https://localhost:{}x/", s.port), 5).await;
         assert_eq!(
-            r.error,
+            error_text(&r),
             "resolve localhost: Servname not supported for ai_socktype"
         );
     })
@@ -692,11 +715,11 @@ async fn cancel_stops_a_request() {
                 cancel.cancel();
             }
         );
-        assert_eq!((r.status, r.error.as_str()), (0, "cancelled"));
+        assert_eq!((r.status, error_text(&r).as_str()), (0, "cancelled"));
         // Already cancelled: nothing is sent.
         let n = s.requests.borrow().len();
         let r = https_get(&tls, &url, &[], 100, None, Some(&cancel), 5).await;
-        assert_eq!(r.error, "cancelled");
+        assert_eq!(error_text(&r), "cancelled");
         assert_eq!(s.requests.borrow().len(), n);
     })
     .await;

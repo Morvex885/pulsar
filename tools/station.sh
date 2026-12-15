@@ -180,6 +180,10 @@ T=/tmp/pulsar-test
 D=/data/pulsar
 BT_OWNER=/tmp/pulsar-bt-owner
 r() { ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$H" "$@"; }
+# У Dropbear лимит команды 9000 байт. Группа не начнёт подмену до получения всего скрипта.
+run_script() {
+  printf '{\n%s\n}\n' "$1" | r sh -s
+}
 # Имя файла передаётся в команду SSH, содержимое — без преобразований через stdin.
 shell_quote() {
   word=$1
@@ -765,7 +769,7 @@ EOF
     # The installed binary is kept as pulsar.orig and serves as .prev meanwhile, so a rollback by
     # supervise.sh lands on it; the owner's .prev waits in pulsar.prev.orig.
     # df -P: busybox `df -k` переносит строку при длинном имени устройства.
-    r "$(test_handoff)
+    run_script "$(test_handoff)
        [ -f $D/enabled ] || { $(remote_print yandex_mode) '$D/enabled' >&2; exit 1; }
        [ \$(df -Pk $D | awk 'NR==2 {print \$4}') -gt 30000 ] || { $(remote_print disk_space) '$D' >&2; exit 1; }
        cd $D || exit 1
@@ -784,7 +788,7 @@ EOF
     discard_upload() { r "cd '$D' && rm -f -- $upload_arg"; }
     trap discard_upload EXIT
     up "$1" "$D" "$upload"
-    r "$(test_handoff)
+    run_script "$(test_handoff)
        cd $D && ./$upload_arg --version || exit 1
        $(prod_replace)
        stage_replace
@@ -795,7 +799,7 @@ EOF
   restore)
     own
     # Если после краш-цикла supervise.sh удалил enabled (give_back), станцию возвращает ctl.sh enable.
-    r "$(test_handoff)
+    run_script "$(test_handoff)
        cd $D && [ -f pulsar.orig ] || { $(remote_print binary_orig_missing) >&2; exit 1; }
        $(prod_replace)
        stage_replace

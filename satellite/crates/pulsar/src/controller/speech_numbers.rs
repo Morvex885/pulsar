@@ -523,6 +523,10 @@ mod tests {
             ("It is nine. Five minutes remain", vec!["9", "5"]),
             ("A timer for nine hours five minutes", vec!["9", "5"]),
             ("It is nine hours five minutes long", vec!["9", "5"]),
+            ("The delivery time is two days", vec!["2"]),
+            ("The wait time is one moment", vec![]),
+            ("one point oh five", vec![]),
+            ("one point oh oh five, then two", vec!["2"]),
         ] {
             assert_eq!(from_text(text), expected, "{text}");
         }

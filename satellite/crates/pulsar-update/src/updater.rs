@@ -1,6 +1,8 @@
 //! The updater actor: release check and install, one at a time.
 
+use std::borrow::Cow;
 use std::cell::Cell;
+use std::fmt::{self, Display};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -11,13 +13,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pulsar_core::i18n::{Language, language};
+use pulsar_core::i18n::Language;
 use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::Instant;
 
-use crate::https::{CA_BUNDLE, Cancel, HttpsResponse, Locale, Tls, https_get, os_text, sha256_hex};
+use crate::https::{
+    CA_BUNDLE, Cancel, HttpsError, HttpsResponse, Tls, https_get, os_text, sha256_hex,
+};
 use crate::messages as msg;
 use crate::sys;
 
@@ -48,16 +52,99 @@ pub struct Release {
 pub enum UpdateEvent {
     Checked {
         id: u64,
-        result: Result<Release, String>,
+        result: Result<Release, UpdateError>,
     },
     /// Download progress of an install, 0..95 (the swap takes the rest).
     Progress { id: u64, value: f32 },
-    /// fatal: the release itself is unusable (checksum, does not run here), as opposed to a
-    /// network failure worth retrying.
     Installed {
         id: u64,
-        result: Result<(), (String, bool)>,
+        result: Result<(), UpdateError>,
     },
+}
+
+#[derive(Debug)]
+pub struct UpdateError(Failure);
+
+#[derive(Debug)]
+enum Failure {
+    Https(Option<Cow<'static, str>>, HttpsError),
+    Http(Cow<'static, str>, i32),
+    EmptyResponse(Option<Cow<'static, str>>),
+    Io(Option<Cow<'static, str>>, io::Error),
+    NoRelease,
+    BadTag(String),
+    MissingSum(String),
+    ChecksumMismatch(String),
+    Cancelled,
+    WriteFile(PathBuf, io::Error),
+    Version(String, String, String),
+    KeepPrevious(io::Error),
+    ReplaceFile(PathBuf, io::Error),
+}
+
+impl UpdateError {
+    /// This release is unusable, so retrying the install will not help.
+    pub fn is_fatal(&self) -> bool {
+        matches!(
+            self.0,
+            Failure::Http(_, 404)
+                | Failure::MissingSum(_)
+                | Failure::ChecksumMismatch(_)
+                | Failure::Version(..)
+        )
+    }
+
+    pub fn render(&self, lang: Language) -> impl Display + '_ {
+        fmt::from_fn(move |f| match &self.0 {
+            Failure::Https(asset, err) => {
+                if let Some(asset) = asset {
+                    write!(f, "{asset}: ")?;
+                }
+                err.render(lang).fmt(f)
+            }
+            Failure::Http(asset, status) => write!(f, "{asset}: HTTP {status}"),
+            Failure::EmptyResponse(asset) => {
+                if let Some(asset) = asset {
+                    write!(f, "{asset}: ")?;
+                }
+                Ok(())
+            }
+            Failure::Io(asset, err) => {
+                if let Some(asset) = asset {
+                    write!(f, "{asset}: ")?;
+                }
+                f.write_str(&os_text(err))
+            }
+            Failure::NoRelease => f.write_str(msg::no_release(lang)),
+            Failure::BadTag(location) => msg::bad_tag(lang, location).fmt(f),
+            Failure::MissingSum(asset) => msg::missing_sum(lang, asset).fmt(f),
+            Failure::ChecksumMismatch(asset) => msg::checksum_mismatch(lang, asset).fmt(f),
+            Failure::Cancelled => f.write_str(msg::cancelled(lang)),
+            Failure::WriteFile(path, err) => {
+                msg::write_file(lang, path.display(), os_text(err)).fmt(f)
+            }
+            Failure::Version(asset, version, says) => {
+                let reports = fmt::from_fn(|f| {
+                    if says.is_empty() {
+                        Ok(())
+                    } else {
+                        msg::reports(lang, says).fmt(f)
+                    }
+                });
+                msg::binary_version(lang, asset, version, reports).fmt(f)
+            }
+            Failure::KeepPrevious(err) => msg::keep_previous(lang, os_text(err)).fmt(f),
+            Failure::ReplaceFile(path, err) => {
+                msg::replace_file(lang, path.display(), os_text(err)).fmt(f)
+            }
+        })
+    }
+}
+
+impl From<Failure> for UpdateError {
+    fn from(failure: Failure) -> Self {
+        Self(failure)
+    }
 }
 
 /// Asset suffix of this build.
@@ -149,7 +236,6 @@ struct Config {
     ca_bundle: PathBuf,
     /// "https://github.com/"; another origin in tests.
     origin: String,
-    locale: Locale,
 }
 
 /// `repo`: "owner/name" on GitHub. Call inside the controller's LocalSet.
@@ -163,7 +249,6 @@ pub fn spawn(
         current_version,
         ca_bundle: CA_BUNDLE.into(),
         origin: GITHUB.into(),
-        locale: language,
     })
 }
 
@@ -236,22 +321,21 @@ async fn run(
 }
 
 /// A finished response as the C++ messages put it: "HTTP <status>" or the transport error.
-fn failure(resp: &HttpsResponse) -> impl std::fmt::Display {
-    std::fmt::from_fn(|f| {
-        if resp.status != 0 {
-            write!(f, "HTTP {}", resp.status)
-        } else {
-            f.write_str(&resp.error)
-        }
-    })
+fn response_failure(resp: HttpsResponse, asset: Option<Cow<'static, str>>) -> Failure {
+    match (resp.status, resp.error) {
+        (0, Some(err)) => Failure::Https(asset, err),
+        (0, None) => Failure::EmptyResponse(asset),
+        (status, _) => Failure::Http(asset.unwrap_or(Cow::Borrowed("github.com")), status),
+    }
 }
 
-async fn load_tls(cfg: &Config) -> Result<Tls, String> {
+async fn load_tls(cfg: &Config, asset: Option<&str>) -> Result<Tls, Failure> {
     let path = cfg.ca_bundle.clone();
-    let locale = cfg.locale;
-    tokio::task::spawn_blocking(move || Tls::load_with_locale(&path, locale))
+    let context = || asset.map(|name| Cow::Owned(name.to_owned()));
+    blocking(move || Ok(Tls::load(&path)))
         .await
-        .unwrap_or_else(|e| Err(e.to_string()))
+        .map_err(|e| Failure::Io(context(), e))?
+        .map_err(|e| Failure::Https(context(), e))
 }
 
 async fn check(cfg: Rc<Config>, cancel: Rc<Cancel>, id: u64) -> UpdateEvent {
@@ -261,9 +345,9 @@ async fn check(cfg: Rc<Config>, cancel: Rc<Cancel>, id: u64) -> UpdateEvent {
     }
 }
 
-async fn latest_release(cfg: &Config, cancel: &Cancel) -> Result<Release, String> {
+async fn latest_release(cfg: &Config, cancel: &Cancel) -> Result<Release, UpdateError> {
     const MARKER: &str = "/releases/tag/";
-    let tls = load_tls(cfg).await?;
+    let tls = load_tls(cfg, None).await?;
     // github.com redirects releases/latest to the newest stable release (drafts and pre-releases
     // excluded), or to the release list when there is none. Unlike api.github.com it has no
     // 60-requests-per-hour limit per public IP, which speakers behind a shared VPN/CGNAT exit hit.
@@ -279,18 +363,15 @@ async fn latest_release(cfg: &Config, cancel: &Cancel) -> Result<Release, String
         0,
     )
     .await;
-    if resp.status == 0 {
-        return Err(resp.error);
-    }
     if !(300..400).contains(&resp.status) {
-        return Err(format!("github.com: HTTP {}", resp.status));
+        return Err(response_failure(resp, None).into());
     }
     let Some(at) = resp.location.find(MARKER) else {
-        return Err(msg::no_release(tls.language()).into());
+        return Err(Failure::NoRelease.into());
     };
     let version = &resp.location[at + MARKER.len()..];
     if !safe_tag(version) {
-        return Err(msg::bad_tag(tls.language(), &resp.location).to_string());
+        return Err(Failure::BadTag(resp.location).into());
     }
     let sums_url = format!("{base}download/{version}/SHA256SUMS");
     let release_summary = if crate::release_newer(version, &cfg.current_version).0 {
@@ -397,7 +478,14 @@ async fn install(
     UpdateEvent::Installed { id, result }
 }
 
-type Failure = (String, bool);
+/// Сохраняет причину до вывода: язык мог измениться во время очистки или доставки события.
+fn verify_sum(sums: &[u8], asset: &str, got: &str) -> Result<(), Failure> {
+    match expected_sha(sums, asset) {
+        None => Err(Failure::MissingSum(asset.into())),
+        Some(want) if want != got.as_bytes() => Err(Failure::ChecksumMismatch(asset.into())),
+        Some(_) => Ok(()),
+    }
+}
 
 /// The directory of `binary`, where pulsar.new and pulsar.prev go. A bare file name gives "."
 /// ("pulsar.new" alone would be looked up in PATH by the --version run).
@@ -415,14 +503,12 @@ async fn install_release(
     r: &Release,
     binary: &Path,
     extras: &[Rc<Extra>],
-) -> Result<(), Failure> {
+) -> Result<(), UpdateError> {
     let asset = format!("pulsar-{}.bin", arch());
     let dir = binary_dir(binary);
     let staged = dir.join("pulsar.new");
     let ua = [cfg.user_agent.as_str()];
-    let tls = load_tls(cfg)
-        .await
-        .map_err(|e| (format!("{asset}: {e}"), false))?;
+    let tls = load_tls(cfg, Some(&asset)).await?;
 
     let bin = https_get(
         &tls,
@@ -436,7 +522,7 @@ async fn install_release(
     .await;
     // 404: the release has no such asset; retrying later would not help.
     if bin.status != 200 {
-        return Err((format!("{asset}: {}", failure(&bin)), bin.status == 404));
+        return Err(response_failure(bin, Some(asset.into())).into());
     }
     let sums = https_get(
         &tls,
@@ -449,33 +535,18 @@ async fn install_release(
     )
     .await;
     if sums.status != 200 {
-        return Err((
-            format!("SHA256SUMS: {}", failure(&sums)),
-            sums.status == 404,
-        ));
+        return Err(response_failure(sums, Some("SHA256SUMS".into())).into());
     }
     let (body, got) = hash(bin.body)
         .await
-        .map_err(|e| (format!("{asset}: {}", os_text(&e)), false))?;
-    match expected_sha(&sums.body, &asset) {
-        None => return Err((msg::missing_sum(tls.language(), &asset).to_string(), true)),
-        Some(want) if want != got.as_bytes() => {
-            return Err((
-                msg::checksum_mismatch(tls.language(), &asset).to_string(),
-                true,
-            ));
-        }
-        Some(_) => {}
-    }
+        .map_err(|e| Failure::Io(Some(asset.clone().into()), e))?;
+    verify_sum(&sums.body, &asset, &got)?;
     // Teardown (every handle gone) starts no new step; a swap already under way completes.
     if cancel.is_set() {
-        return Err(cancelled(tls.language()));
+        return Err(Failure::Cancelled.into());
     }
     if let Err(e) = write_file(staged.clone(), body, 0o755).await {
-        return Err((
-            msg::write_file(tls.language(), staged.display(), os_text(&e)).to_string(),
-            false,
-        ));
+        return Err(Failure::WriteFile(staged, e).into());
     }
     // Cancelled while it runs: --version is killed (kill_on_drop) and pulsar.new removed.
     let says = tokio::select! {
@@ -485,22 +556,11 @@ async fn install_release(
     };
     let Some(says) = says else {
         let _ = tokio::fs::remove_file(&staged).await;
-        return Err(cancelled(tls.language()));
+        return Err(Failure::Cancelled.into());
     };
     if says != format!("pulsar {}", r.version) {
         let _ = tokio::fs::remove_file(&staged).await;
-        let lang = tls.language();
-        let reports = std::fmt::from_fn(|f| {
-            if says.is_empty() {
-                Ok(())
-            } else {
-                write!(f, "{}", msg::reports(lang, &says))
-            }
-        });
-        return Err((
-            msg::binary_version(lang, &asset, &r.version, reports).to_string(),
-            true,
-        ));
+        return Err(Failure::Version(asset, r.version.clone(), says).into());
     }
 
     // Extras are downloaded and checked first and replaced only together with the binary: a new
@@ -511,41 +571,28 @@ async fn install_release(
         match stage_extra(&tls, &ua, cancel, assets_url, x, &sums.body).await {
             Ok(new) => extras_staged.push(new),
             Err(failed) => {
-                let staged = staged.clone();
                 let _ = blocking(move || {
                     drop_staged(&staged, &extras_staged);
                     Ok(())
                 })
                 .await;
-                return Err(failed);
+                return Err(failed.into());
             }
         }
     }
     let cancel_set = cancel.is_set();
-    let locale = cfg.locale;
     let binary = binary.to_path_buf();
     let targets: Vec<PathBuf> = extras.iter().map(|x| x.path.clone()).collect();
     blocking(move || {
         if cancel_set {
             drop_staged(&staged, &extras_staged);
-            return Ok(Err(cancelled(locale()).0));
+            return Ok(Err(Failure::Cancelled));
         }
-        Ok(swap(
-            &binary,
-            &dir,
-            &staged,
-            &targets,
-            extras_staged,
-            locale,
-        ))
+        Ok(swap(&binary, &dir, &staged, &targets, extras_staged))
     })
     .await
-    .unwrap_or_else(|e| Err(os_text(&e)))
-    .map_err(|e| (e, false))
-}
-
-fn cancelled(lang: Language) -> Failure {
-    (msg::cancelled(lang).into(), false)
+    .map_err(|e| Failure::Io(None, e))?
+    .map_err(UpdateError::from)
 }
 
 /// Downloads, checks and writes `<path>.new` of one extra asset; None if the release has none.
@@ -563,28 +610,16 @@ async fn stage_extra(
         return Ok(None); // a release without it
     }
     if extra.status != 200 {
-        return Err((format!("{}: {}", x.name, failure(&extra)), false));
+        return Err(response_failure(extra, Some(x.name.clone().into())));
     }
     let (body, got) = hash(extra.body)
         .await
-        .map_err(|e| (format!("{}: {}", x.name, os_text(&e)), false))?;
-    match expected_sha(sums, &x.name) {
-        None => return Err((msg::missing_sum(tls.language(), &x.name).to_string(), true)),
-        Some(want) if want != got.as_bytes() => {
-            return Err((
-                msg::checksum_mismatch(tls.language(), &x.name).to_string(),
-                true,
-            ));
-        }
-        Some(_) => {}
-    }
+        .map_err(|e| Failure::Io(Some(x.name.clone().into()), e))?;
+    verify_sum(sums, &x.name, &got)?;
     let new = with_suffix(&x.path, ".new");
     match write_file(new.clone(), body, 0o644).await {
         Ok(()) => Ok(Some(new)),
-        Err(e) => Err((
-            msg::write_file(tls.language(), new.display(), os_text(&e)).to_string(),
-            false,
-        )),
+        Err(e) => Err(Failure::WriteFile(new, e)),
     }
 }
 
@@ -595,8 +630,7 @@ fn swap(
     staged: &Path,
     targets: &[PathBuf],
     mut extras_staged: Vec<Option<PathBuf>>,
-    locale: Locale,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     // supervise.sh restores .prev if the new binary crash-loops.
     let tmp = dir.join("pulsar.prev.tmp");
     if let Err(e) =
@@ -605,7 +639,7 @@ fn swap(
         // /data on the Lite 2 is small: no partial copy is left behind.
         let _ = fs::remove_file(&tmp);
         drop_staged(staged, &extras_staged);
-        return Err(msg::keep_previous(locale(), os_text(&e)).to_string());
+        return Err(Failure::KeepPrevious(e));
     }
     for (i, target) in targets.iter().enumerate() {
         let Some(new) = &extras_staged[i] else {
@@ -613,13 +647,13 @@ fn swap(
         };
         if let Err(e) = fs::rename(new, target) {
             drop_staged(staged, &extras_staged);
-            return Err(msg::replace_file(locale(), target.display(), os_text(&e)).to_string());
+            return Err(Failure::ReplaceFile(target.clone(), e));
         }
         extras_staged[i] = None;
     }
     if let Err(e) = fs::rename(staged, binary) {
         let _ = fs::remove_file(staged);
-        return Err(msg::replace_file(locale(), binary.display(), os_text(&e)).to_string());
+        return Err(Failure::ReplaceFile(binary.to_path_buf(), e));
     }
     sys::sync();
     Ok(())

@@ -452,6 +452,8 @@ while [ "$1" = -o ]; do shift 2; done
 [ "$1" = station.invalid ]
 shift
 system_stat="s|/bin/stat /usr/bin/stat|$BT_FIXTURE/system-stat-bin $BT_FIXTURE/system-stat-usr|g"
+[ "$(printf '%s' "$*" | wc -c)" -le 9000 ] || { echo 'Dropbear: MAX_CMD_LEN' >&2; exit 1; }
+paths="$system_stat; s|/tmp/pulsar-agent.lock|$BT_FIXTURE/lock|g; s|/tmp/pulsar-test|$BT_FIXTURE/test|g; s|/data/pulsar|$PULSAR_DIR|g; s|/tmp/pulsar-bt-owner|$BT_FIXTURE/legacy-owner|g; s|/tmp/pulsar.log|$PULSAR_LOG|g"
 if [ "$1" = sh ]; then
   for arg do
     shift
@@ -463,12 +465,12 @@ if [ "$1" = sh ]; then
     printf '%s\n' "$$" > "$BT_FIXTURE/launch-shell"
   fi
   snippet=$(mktemp "$BT_FIXTURE/ssh-snippet.XXXXXX")
-  sed "$system_stat" > "$snippet"
+  sed "$paths" > "$snippet"
   exec 3< "$snippet"
   rm -f "$snippet"
   exec "$@" <&3 3<&-
 fi
-cmd=$(printf '%s\n' "$1" | sed "$system_stat; s|/tmp/pulsar-agent.lock|$BT_FIXTURE/lock|g; s|/tmp/pulsar-test|$BT_FIXTURE/test|g; s|/data/pulsar|$PULSAR_DIR|g; s|/tmp/pulsar-bt-owner|$BT_FIXTURE/legacy-owner|g; s|/tmp/pulsar.log|$PULSAR_LOG|g")
+cmd=$(printf '%s\n' "$1" | sed "$paths")
 exec sh -c "$cmd"
 EOF
 chmod +x "$BT_FIXTURE"/bin/*
@@ -1843,7 +1845,7 @@ cmp "$PULSAR_DIR/pulsar.prev" "$BT_FIXTURE/before-prev"
 [ "$(cat "$BT_FIXTURE/legacy-owner")" = '1 0 1' ] || fail 'late metadata failure changed marker'
 rm "$BT_FIXTURE/legacy-owner"
 trace
-CHECK_START_LOCK=1 sh "$station" lite2 swap "$BT_FIXTURE/swap"
+PULSAR_LANG=ru CHECK_START_LOCK=1 sh "$station" lite2 swap "$BT_FIXTURE/swap"
 expect 'supervisor:start'
 cmp "$PULSAR_DIR/pulsar" "$BT_FIXTURE/swap"
 touch "$BT_FIXTURE/pulsar-running"
@@ -1874,7 +1876,7 @@ cmp "$PULSAR_DIR/pulsar.prev" "$BT_FIXTURE/before-swap"
 ! [ "$PULSAR_DIR/pulsar" -ef "$PULSAR_DIR/pulsar.bt-blocked" ] ||
   fail 'failed restore changed the current Bluetooth guard'
 trace
-CHECK_START_LOCK=1 sh "$station" lite2 restore
+PULSAR_LANG=ru CHECK_START_LOCK=1 sh "$station" lite2 restore
 expect 'supervisor:start'
 cmp "$PULSAR_DIR/pulsar" "$BT_FIXTURE/before-swap"
 cmp "$PULSAR_DIR/pulsar.prev" "$BT_FIXTURE/before-prev"

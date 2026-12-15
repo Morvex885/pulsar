@@ -24,7 +24,7 @@ full=$2
 case "$notice" in
     *'!['*|*'<'*|*'```'*|*'~~~'*) msg unsafe >&2; exit 1 ;;
 esac
-if [ "$(printf '%s' "$notice" | wc -m)" -gt 255 ]; then
+if [ "$(printf '%s' "$notice" | LC_ALL=C.UTF-8 wc -m)" -gt 255 ]; then
     msg limit 255 >&2
     exit 1
 fi

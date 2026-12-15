@@ -22,5 +22,5 @@ mod version;
 /// GitHub repository the daemon checks for releases.
 pub const UPDATE_REPO: &str = "Morvex885/pulsar";
 
-pub use updater::{Release, UpdateEvent, UpdaterHandle, arch, spawn};
+pub use updater::{Release, UpdateError, UpdateEvent, UpdaterHandle, arch, spawn};
 pub use version::release_newer;

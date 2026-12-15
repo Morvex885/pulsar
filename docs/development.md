@@ -85,8 +85,8 @@ go -C installer run . --list         # найти станции и опреде
 go -C installer run . <ip>[:port]    # установить или обновить
 ```
 
-В чекауте установщик сначала сам вызывает `make` (с `--ssh` — и `ssh/build.sh`). Флаги — usage в
-[`../installer/main.go`](../installer/main.go).
+В чекауте установщик сначала сам вызывает `make` (с `--ssh` — и `ssh/build.sh`).
+Справка по флагам — `go -C installer run . --help`.
 
 **Детект модели — три места, которые должны совпадать:** демон (`detect_model()` в
 [`../satellite/crates/pulsar-core/src/model.rs`](../satellite/crates/pulsar-core/src/model.rs)),

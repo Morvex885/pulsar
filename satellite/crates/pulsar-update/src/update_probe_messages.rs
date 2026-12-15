@@ -11,11 +11,11 @@ pulsar_core::messages! {
         Ru => "Статус {status}, байт: {size}, sha256 {hash}{error}",
         En => "status {status}, {size} bytes, sha256 {hash}{error}"
     }
-    response_error(err: &str) {
+    response_error(err: impl std::fmt::Display) {
         Ru => ", ошибка: {err}",
         En => ", error: {err}"
     }
-    check_error(err: &str) {
+    check_error(err: impl std::fmt::Display) {
         Ru => "Ошибка: {err}",
         En => "error: {err}"
     }
@@ -23,7 +23,7 @@ pulsar_core::messages! {
         Ru => "Установлено",
         En => "installed"
     }
-    install_error(fatal: u8, err: &str) {
+    install_error(fatal: u8, err: impl std::fmt::Display) {
         Ru => "Ошибка (fatal={fatal}): {err}",
         En => "error (fatal={fatal}): {err}"
     }

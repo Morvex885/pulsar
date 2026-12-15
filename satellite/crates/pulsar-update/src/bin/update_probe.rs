@@ -112,16 +112,16 @@ async fn get(url: &str) -> ExitCode {
             .await
         }
         Err(error) => HttpsResponse {
-            error,
+            error: Some(error),
             ..Default::default()
         },
     };
     let lang = language();
     let error = std::fmt::from_fn(|f| {
-        if r.error.is_empty() {
-            Ok(())
+        if let Some(err) = &r.error {
+            write!(f, "{}", msg::response_error(lang, err.render(lang)))
         } else {
-            write!(f, "{}", msg::response_error(lang, &r.error))
+            Ok(())
         }
     });
     out_line(msg::response(
@@ -160,7 +160,8 @@ async fn check(repo: &str) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    out_line(msg::check_error(language(), &e));
+                    let lang = language();
+                    out_line(msg::check_error(lang, e.render(lang)));
                     ExitCode::FAILURE
                 }
             };
@@ -191,8 +192,13 @@ async fn install(args: &[String], binary: PathBuf) -> ExitCode {
                         out_line(msg::installed(language()));
                         ExitCode::SUCCESS
                     }
-                    Err((e, fatal)) => {
-                        out_line(msg::install_error(language(), u8::from(fatal), &e));
+                    Err(e) => {
+                        let lang = language();
+                        out_line(msg::install_error(
+                            lang,
+                            u8::from(e.is_fatal()),
+                            e.render(lang),
+                        ));
                         ExitCode::FAILURE
                     }
                 };

@@ -801,7 +801,8 @@ impl Controller {
                 };
                 let checked = match result {
                     Err(e) => {
-                        info!("{}", messages::update_check_failed(language(), e));
+                        let lang = language();
+                        info!("{}", messages::update_check_failed(lang, e.render(lang)));
                         false
                     }
                     Ok(r) => {
@@ -839,9 +840,13 @@ impl Controller {
                         self.publish_update();
                         self.timers.set(Tk::UpdateExit, 500);
                     }
-                    Err((err, fatal)) => {
-                        error!("{}", messages::update_failed(language(), &version, err));
-                        if !fatal {
+                    Err(err) => {
+                        let lang = language();
+                        error!(
+                            "{}",
+                            messages::update_failed(lang, &version, err.render(lang))
+                        );
+                        if !err.is_fatal() {
                             // A network failure: the next check tries again.
                             self.st.update_attempt.clear();
                             // Left set by a crash, it would make automatic updates skip it. A

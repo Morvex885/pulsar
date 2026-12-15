@@ -158,10 +158,7 @@ func TestChooseStations(t *testing.T) {
 }
 
 func TestInstallerCLI(t *testing.T) {
-	if i := slices.Index(os.Args, "--"); i >= 0 {
-		os.Args = append(os.Args[:1], os.Args[i+1:]...)
-		os.Exit(run())
-	}
+	const child = "PULSAR_TEST_INSTALLER_CLI"
 	for _, tc := range []struct {
 		name, env, want string
 		args            []string
@@ -174,9 +171,14 @@ func TestInstallerCLI(t *testing.T) {
 		{"empty-language-en", "en", "Specify --lang only once", []string{"--lang", ""}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestInstallerCLI$", "--"}, tc.args...)...)
+			// В дочернем процессе принимаем только фиксированные аргументы теста, не -args от go test.
+			if os.Getenv(child) == tc.name {
+				os.Args = append(os.Args[:1], tc.args...)
+				os.Exit(run())
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestInstallerCLI$/^"+tc.name+"$")
 			cmd.Dir = t.TempDir()
-			cmd.Env = append(os.Environ(), "PULSAR_LANG="+tc.env, "LANG=en_US.UTF-8", "LC_ALL=en_US.UTF-8")
+			cmd.Env = append(os.Environ(), child+"="+tc.name, "PULSAR_LANG="+tc.env, "LANG=en_US.UTF-8", "LC_ALL=en_US.UTF-8")
 			output, err := cmd.CombinedOutput()
 			code := cmd.ProcessState.ExitCode()
 			if code != tc.status || !strings.Contains(string(output), tc.want) {
@@ -185,7 +187,7 @@ func TestInstallerCLI(t *testing.T) {
 			if tc.status == 0 && !strings.Contains(string(output), "pulsar-install --lang en --help") {
 				t.Fatal("missing English help example")
 			}
-			if (tc.name == "unknown-language-ru" || tc.name == "empty-language-en") && !strings.Contains(string(output), "en, ru") {
+			if (tc.name == "unknown-language-ru" || tc.name == "empty-language-en") && !strings.Contains(string(output), languageChoices()) {
 				t.Fatal("missing supported language codes")
 			}
 		})

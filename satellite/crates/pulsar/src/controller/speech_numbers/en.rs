@@ -76,6 +76,8 @@ fn kind(word: &str) -> Kind {
         "minus" => Kind::Sign { negative: true },
         "plus" => Kind::Sign { negative: false },
         "point" => Kind::Decimal,
+        // «oh» входит в числовую последовательность (one point oh five), но отдельно не выводится.
+        "oh" => Kind::Number,
         "and" => Kind::Bridge,
         _ if scale(word) => Kind::Scale,
         _ if unit(word).is_some() || tens(word).is_some() || compound(word).is_some() => {
@@ -167,7 +169,7 @@ fn clock(tokens: &[Token<'_>], i: usize) -> Option<(Clock, usize)> {
     };
     if matches!(suffix, "am" | "pm" | "a.m" | "p.m") {
         // Не начинать новые часы с минут неподдерживаемой фразы «thirteen oh five AM».
-        if !(1..=12).contains(&hour) || previous == "oh" || kind(previous) == Kind::Number {
+        if !(1..=12).contains(&hour) || kind(previous) == Kind::Number {
             return None;
         }
         let afternoon = matches!(suffix, "pm" | "p.m");
@@ -184,9 +186,10 @@ fn clock(tokens: &[Token<'_>], i: usize) -> Option<(Clock, usize)> {
     let conversational =
         matches!(previous, "it's" | "it’s") || pair && word_at(tokens, i - 2) == "it";
     if !(exact_time || conversational && minute_len > 0)
+        || hour == 1 && ignored_one(tokens, i)
         || matches!(
-            suffix,
-            "hours" | "hour" | "minutes" | "minute" | "seconds" | "second"
+            suffix.trim_end_matches('s'),
+            "second" | "minute" | "hour" | "day" | "week" | "month" | "year"
         )
         || !matches!(kind(suffix), Kind::Other | Kind::Bridge)
         || before_boundary && tokens.get(end).is_some_and(|t| t.literal().is_some())

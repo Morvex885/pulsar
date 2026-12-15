@@ -888,8 +888,9 @@ impl Service {
             PcmEvent::Idle(g) if self.pcm_generation == Some(g) => {
                 self.frames.idle();
             }
-            PcmEvent::Failed(g, reason) if self.pcm_generation == Some(g) => {
-                warn!("{}", msg::pcm_failed(language(), reason));
+            PcmEvent::Failed(g, error) if self.pcm_generation == Some(g) => {
+                let lang = language();
+                warn!("{}", msg::pcm_failed(lang, error.render(lang)));
                 self.pcm_generation = None;
                 self.pcm_ready = false;
                 self.pcm_error = Some(BtFailure::PcmOutput);
