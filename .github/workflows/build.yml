@@ -146,6 +146,19 @@ jobs:
             ssh/out/armhf/
           if-no-files-found: error
 
+  home-assistant:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: tests/pulsar/requirements.txt
+      - run: python -m pip install -r tests/pulsar/requirements.txt
+      - run: python -m pytest -q tests/pulsar
+
   installer:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -176,7 +189,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, ssh, radio, installer]
+    needs: [build, ssh, radio, installer, home-assistant]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

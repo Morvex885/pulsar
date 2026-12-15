@@ -24,7 +24,8 @@
   ([«Линковка C++ (sendspin-cpp)»](architecture.md#линковка-c-sendspin-cpp)) — `cmake` ≥ 3.16 и
   `ninja` (`uv tool install cmake`, `uv tool install ninja`);
 - [Go](https://go.dev/dl/) 1.27+ (`installer/go.mod`) — для установщика из копии репозитория;
-- `adb` из Android platform-tools.
+- `adb` из Android platform-tools;
+- Python 3.14 с [зависимостями Home Assistant](../tests/pulsar/requirements.txt) — для тестов интеграции.
 
 - **`make check` берёт zig любой версии**: clippy под станции только проверяет типы, а из C
   компилирует лишь `ring` в build-скриптах. cargo-zigbuild и C-компилятор хоста (`cc`) ему тоже
