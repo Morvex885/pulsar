@@ -5,14 +5,16 @@ import json
 from homeassistant.components.homeassistant.exposed_entities import async_should_expose
 from homeassistant.components.llm import LLMTools
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import Context, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import llm
+from homeassistant.util.async_ import create_eager_task
 
 from .const import DOMAIN, entry_for
 from .language import PACKS, language_code
 from .music_mcp import matching_music_mcp, music_mcp_apis
 from .music_setup import resolve_player
+from .sentences import async_can_read
 from .skill_tools import available_tools, instructions
 
 
@@ -26,6 +28,18 @@ def music_prompt(
     else:
         text = prompts["music_ask"]
     return f"{text} {prompts['music_confirm']}"
+
+
+def _can_read_player(hass: HomeAssistant, context: Context | None, entity: str) -> bool:
+    if context is None or context.user_id is None:
+        return True
+    # Платформа LLM синхронна, а HA получает пользователя из памяти.
+    # Если вызову потребуется ожидание, не раскрываем данные плеера.
+    check = create_eager_task(async_can_read(hass, context, entity))
+    if not check.done():
+        check.cancel()
+        return False
+    return check.result()
 
 
 def _music_context(hass: HomeAssistant, llm_context: llm.LLMContext, language: str) -> LLMTools | None:
@@ -44,6 +58,7 @@ def _music_context(hass: HomeAssistant, llm_context: llm.LLMContext, language: s
         and (player := entry_for(hass, result["player"])) is not None
         and player.config_entry_id is not None
         and async_should_expose(hass, llm_context.assistant, player.entity_id)
+        and _can_read_player(hass, llm_context.context, player.entity_id)
         and matching_music_mcp(
             hass, music_mcp_apis(hass), player_entry_id=player.config_entry_id
         ) is not None

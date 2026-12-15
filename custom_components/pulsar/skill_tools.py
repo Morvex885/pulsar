@@ -5,7 +5,6 @@ import sys
 
 import probatio as p
 import yaml
-from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.components import conversation
 from homeassistant.components.homeassistant.const import DATA_EXPOSED_ENTITIES
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
@@ -16,6 +15,7 @@ from .city_weather import valid_city
 from .const import DOMAIN, entity_id
 from .currency import async_exchange
 from .language import PACKS, language_code
+from .sentences import async_can_read
 from .weather import async_home_weather
 from .weather_units import convert_weather, display_units
 
@@ -164,15 +164,10 @@ async def async_query(
         return {"error": "invalid_arguments"}
 
     async def permitted() -> bool:
-        if context.user_id is not None:
-            user = await hass.auth.async_get_user(context.user_id)
-            if not user or not user.is_active or (
-                source and not user.permissions.check_entity(source, POLICY_READ)
-            ):
-                return False
         # Пока ждали пользователя или поставщика, запись могли перезагрузить.
         return (
-            _loaded(hass) is entry and entry.runtime_data is runtime
+            await async_can_read(hass, context, source)
+            and _loaded(hass) is entry and entry.runtime_data is runtime
             and _access(hass, entry, tool, assistant) == ("ready", source)
         )
 

@@ -121,6 +121,7 @@ impl Controller {
             return;
         }
         info!("wake word '{phrase}', level {level_db:.1} dB");
+        self.assist_words_until_ms = now_ms() + COMMAND_AFTER_WAKE_MS;
         if self.timer_ringing {
             // The wake word works as a stop word while ringing. A ringing station takes the
             // turn so that its neighbours do not start a dialog.
@@ -914,7 +915,10 @@ impl Controller {
         }
         let after_wake =
             logic::after_wake(self.phase, self.wake_dialog, now, self.listen_started_ms);
-        let voice_wake = held || after_wake;
+        let voice_wake = held
+            || after_wake
+            || (now < self.assist_words_until_ms
+                && command.is_some_and(|c| !logic::command_cancels_wake(c)));
         let wake = logic::command_wake(command, voice_wake, &mut self.bt_voice_until_ms, now);
         let Some(c) = command else {
             return;
@@ -934,7 +938,10 @@ impl Controller {
         }
         .filter(|_| self.bluetooth_transport_source().is_some());
         let music_source_matches = if matches!(c, VoiceCommand::Like | VoiceCommand::Dislike) {
-            self.sendspin_streaming() && !self.bt.as_ref().is_some_and(BtHandle::playing)
+            self.sendspin
+                .as_ref()
+                .is_some_and(|ss| ss.stream_is_current(self.audio_start))
+                && !self.bt.as_ref().is_some_and(BtHandle::playing)
         } else {
             bluetooth_action.is_some()
                 || self.owns_music()

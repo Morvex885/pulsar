@@ -26,6 +26,7 @@ _LOGGER = logging.getLogger(__name__)
 VOICE = "ru_RU-alisa-medium"
 PORT = 10200
 READY_TIMEOUT = 120
+_WYOMING_ENTRY = "voice_wyoming_entry_id"
 
 
 @dataclass(slots=True)
@@ -140,7 +141,7 @@ async def async_start_voice(
     if action == "remove":
         op.progress("removing")
     op.task = entry.async_create_background_task(
-        hass, _run(hass, op), "pulsar voice", eager_start=False
+        hass, _run(hass, entry, op), "pulsar voice", eager_start=False
     )
     return {"stage": op.stage}
 
@@ -165,18 +166,26 @@ async def _describe(hass, host):
         raise VoiceError("missing_voice")
 
 
-def _connection(hass, host):
-    matches = [
-        e
-        for e in hass.config_entries.async_entries("wyoming", include_ignore=False)
-        if e.data.get("host") == host and e.data.get("port") == PORT
+def _matches_endpoint(entry, host):
+    return entry.data.get("host") == host and entry.data.get("port") == PORT
+
+
+def _connections(hass, host):
+    return [
+        entry
+        for entry in hass.config_entries.async_entries("wyoming", include_ignore=False)
+        if _matches_endpoint(entry, host)
     ]
+
+
+def _connection(hass, host):
+    matches = _connections(hass, host)
     if len(matches) > 1:
         raise VoiceError("conflict")
     return matches[0] if matches else None
 
 
-async def _connect(hass, host):
+async def _connect(hass, entry, host):
     await _describe(hass, host)
     entries = hass.config_entries
     connection = _connection(hass, host)
@@ -190,10 +199,22 @@ async def _connect(hass, host):
         if result["type"] not in (FlowResultType.CREATE_ENTRY, FlowResultType.ABORT):
             entries.flow.async_abort(result["flow_id"])
             raise VoiceError("connecting")
-        connection = _connection(hass, host)
-        created = result["type"] is FlowResultType.CREATE_ENTRY
-        if created and result["result"] is not connection:
-            raise VoiceError("conflict")
+        if result["type"] is FlowResultType.CREATE_ENTRY:
+            connection = result["result"]
+            matches = _connections(hass, host)
+            if not any(match is connection for match in matches):
+                raise VoiceError("conflict")
+            if len(matches) > 1:
+                # Параллельное ручное подключение могло пройти ту же проверку.
+                await entries.async_remove(connection.entry_id)
+                connection = _connection(hass, host)
+            else:
+                created = True
+                entries.async_update_entry(
+                    entry, data={**entry.data, _WYOMING_ENTRY: connection.entry_id}
+                )
+        else:
+            connection = _connection(hass, host)
     if (
         not connection
         or connection.disabled_by
@@ -259,27 +280,40 @@ async def _test_voice(hass, entity_id):
             raise VoiceError("testing")
 
 
-async def _remove(hass, client, target):
+async def _remove(hass, entry, client, target):
     app = await async_installed_app(client)
     connection, status = _installation(hass, app)
     if not app or status["target"] != target:
         raise VoiceError("conflict")
     if status["engine_users"]:
         raise VoiceError("in_use")
-    if connection:
-        await hass.config_entries.async_remove(connection.entry_id)
     await async_uninstall_app(client, app.slug)
 
+    # Совпадения адреса недостаточно: Wyoming мог быть настроен вручную.
+    entries = hass.config_entries
+    if (owned_id := entry.data.get(_WYOMING_ENTRY)) is None:
+        return
+    if (
+        connection
+        and connection.entry_id == owned_id
+        and entries.async_get_entry(owned_id) is connection
+        and _matches_endpoint(connection, app.hostname)
+    ):
+        await entries.async_remove(owned_id)
+    data = dict(entry.data)
+    del data[_WYOMING_ENTRY]
+    entries.async_update_entry(entry, data=data)
 
-async def _run(hass, op):
+
+async def _run(hass, entry, op):
     try:
         client = await async_client(hass)
         if op.action == "remove":
-            await _remove(hass, client, op.target)
+            await _remove(hass, entry, client, op.target)
         else:
             host = await async_ensure_app(hass, client, op.progress)
             op.progress("connecting")
-            entity_id = await _connect(hass, host)
+            entity_id = await _connect(hass, entry, host)
             op.progress("testing")
             await _test_voice(hass, entity_id)
     except VoiceError as err:

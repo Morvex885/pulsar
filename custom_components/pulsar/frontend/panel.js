@@ -7,6 +7,9 @@ const domain = "pulsar";
 const panelPath = `/${domain}`;
 const integration = `/config/integrations/integration/${domain}`;
 const skills = ["weather", "currency"];
+// HA может размонтировать панель при переходе из бокового меню без beforeunload.
+// Черновики живут только в текущем подключении и не попадают в хранилище браузера.
+const drafts = new WeakMap();
 const icons = {
   music_setup: "music",
   weather: "weather-partly-cloudy",
@@ -57,6 +60,13 @@ class PulsarPanel extends HTMLElement {
     if (this.hass) this.update();
   }
   disconnectedCallback() {
+    if (this.dirty && !this.skip && !this.saving) {
+      drafts.set(this.hass.connection, {
+        entry: this.entryId, revision: this.revision, user: this.hass.user.id,
+        view: this.view, arg: this.frame.arg, draft: this.draft,
+        step: this.musicSetup?.step, defaultIsUri: this.musicSetup?.defaultIsUri,
+      });
+    }
     this.layout.disconnect();
     window.removeEventListener("popstate", this.pop);
     window.removeEventListener("location-changed", this.locationChanged);
@@ -294,6 +304,23 @@ class PulsarPanel extends HTMLElement {
     this.page.scrollTop = 0;
     (this.page.querySelector("#music-setup-heading") ?? this.page.querySelector("h1"))?.focus();
   }
+  restoreDraft() {
+    const saved = drafts.get(this.hass.connection);
+    if (!saved || saved.entry !== this.entryId || saved.user !== this.hass.user.id) return;
+    if (saved.revision !== this.revision) {
+      drafts.delete(this.hass.connection);
+      return;
+    }
+    if (saved.view !== this.view || saved.arg !== this.frame.arg) return;
+    drafts.delete(this.hass.connection);
+    if (this.musicSetup) {
+      this.musicSetup.edit(true);
+      this.musicSetup.defaultIsUri = saved.defaultIsUri;
+      this.musicSetup.go(saved.step, false);
+    }
+    this.draft = saved.draft;
+    this.changed();
+  }
   enter() {
     this.epoch++;
     this.reset();
@@ -303,6 +330,7 @@ class PulsarPanel extends HTMLElement {
       case "music_setup":
         this.musicSetup = new MusicSetup(this);
         if (!s.music_setup) this.musicSetup.edit(true);
+        this.restoreDraft();
         this.refresh();
         this.musicSetup.load();
         return;
@@ -334,6 +362,7 @@ class PulsarPanel extends HTMLElement {
         return;
     }
     this.baseline = JSON.stringify(this.draft);
+    this.restoreDraft();
     this.refresh();
   }
   async save(action, values) {

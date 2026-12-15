@@ -14,7 +14,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import entity_id
 from .language import PACKS, language_code
-from .sentences import async_action
+from .sentences import async_action, async_can_read
 from .weather_report import build_report, forecast_time
 from .weather_units import display_units, system_units
 
@@ -134,12 +134,16 @@ async def async_load(
         phrase_language = language_code(trigger.get("phrase_language"), "ru")
         speech = PACKS[language_code(trigger.get("language"), phrase_language)].weather
         weather_entity = entity_id(hass, binding)
-        if not weather_entity or not _available(hass.states.get(weather_entity)):
+        if (
+            not weather_entity
+            or not await async_can_read(hass, context, weather_entity)
+            or not _available(hass.states.get(weather_entity))
+        ):
             return speech.UNAVAILABLE
 
         try:
             daily = await async_forecast(hass, weather_entity, "daily", context)
-            if not daily:
+            if not daily or not await async_can_read(hass, context, weather_entity):
                 return speech.UNAVAILABLE
             hourly = await async_forecast(hass, weather_entity, "hourly", context)
             if not hourly:
@@ -147,6 +151,8 @@ async def async_load(
         except (HomeAssistantError, TimeoutError):
             return speech.UNAVAILABLE
 
+        if not await async_can_read(hass, context, weather_entity):
+            return speech.UNAVAILABLE
         state = hass.states.get(weather_entity)
         if not _available(state):
             return speech.UNAVAILABLE

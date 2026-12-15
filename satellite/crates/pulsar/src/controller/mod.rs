@@ -200,6 +200,8 @@ pub struct Controller {
     /// Another station answers the wake word just heard.
     commands_blocked_until_ms: i64,
     bt_voice_until_ms: i64,
+    /// Даже без клиента Assist обращение к нему не становится локальной оценкой трека.
+    assist_words_until_ms: i64,
     run: RunBinding,
     /// voice_request_stop already sent for this dialog's run.
     stop_sent: bool,
@@ -624,6 +626,7 @@ impl Controller {
             arb_command: String::new(),
             commands_blocked_until_ms: 0,
             bt_voice_until_ms: 0,
+            assist_words_until_ms: 0,
             run: RunBinding::default(),
             stop_sent: false,
             voice_run: 0,

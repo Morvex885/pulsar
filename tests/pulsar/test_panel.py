@@ -531,7 +531,7 @@ async def test_city_weather_preference_survives_old_clients_and_skill_toggle(
     for item in (weather, replacement):
         hass.states.async_set(item.entity_id, "sunny")
     legacy = {"weather": True, "weather_entity": weather.id}
-    entry = MockConfigEntry(domain=DOMAIN, minor_version=2, options=legacy)
+    entry = MockConfigEntry(domain=DOMAIN, options=legacy)
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     client = await hass_ws_client()
@@ -954,7 +954,7 @@ async def test_music_status_speakers_and_groups_follow_live_registry(hass, panel
         "candidates": [{
             "id": ordinary.id, "label": "Kitchen speaker", "device_id": ordinary.device_id,
         }],
-        "exposed": False, "event": False, "button": False, "led": False, "clock": False,
+        "exposed": False, "event": False, "led": False, "clock": False,
         "pulsar": False,
     }]
     assert "private-" not in json.dumps(first)

@@ -4,7 +4,7 @@ import asyncio
 from datetime import UTC, datetime
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import probatio as p
 import pytest
@@ -293,7 +293,7 @@ def _mock_http(monkeypatch, provider, *payloads):
     responses = []
     for payload in payloads:
         response = MagicMock(status=200, headers={})
-        response.json = AsyncMock(return_value=payload)
+        response.content.iter_chunked.return_value.__aiter__.return_value = [json.dumps(payload).encode()]
         request = MagicMock()
         request.__aenter__.return_value = response
         responses.append(request)
@@ -823,6 +823,24 @@ async def test_music_context_assist_targets_only_the_current_microphone(hass, mu
     api = await _music_api(hass, other_device, "en-GB")
     assert "Music Assistant player at the microphone" not in api.api_prompt
     assert {tool.name for tool in api.tools} == tool_names[other_device]
+
+
+async def test_music_context_requires_read_access_to_player(hass, music_context):
+    _, speakers, _, _, _, _, _ = music_context
+    device, _, player = speakers[0]
+    user = MockUser().add_to_hass(hass)
+    user.mock_policy(
+        {CAT_ENTITIES: {ENTITY_ENTITY_IDS: {player.entity_id: {POLICY_READ: True}}}}
+    )
+
+    context = Context(user_id=user.id)
+    assert player.unique_id in (await _assist(hass, context, device_id=device.id)).api_prompt
+    user.mock_policy({})
+
+    for user_id in (user.id, MockUser(is_active=False).add_to_hass(hass).id, "missing-user"):
+        api = await _assist(hass, Context(user_id=user_id), device_id=device.id)
+        assert "уточни комнату или плеер, не угадывай" in api.api_prompt
+        assert player.unique_id not in api.api_prompt
 
 
 async def test_music_context_does_not_use_exposure_to_resolve_ambiguity(hass, music_context):

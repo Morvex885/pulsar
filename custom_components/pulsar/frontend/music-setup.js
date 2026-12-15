@@ -535,7 +535,7 @@ export class MusicSetup {
       for (const s of this.status.speakers) {
         if (s.like_update) continue;
         const item = el("li", s.name);
-        const rate = !s.pulsar ? "like_other_platform" : !s.event ? "like_no_event" : !s.player ? "like_no_player" : !s.button ? "like_no_button" : "like_ready";
+        const rate = !s.pulsar ? "like_other_platform" : !s.event ? "like_no_event" : !s.player ? "like_no_player" : "like_ready";
         item.append(el("small", this.t(`music_${rate}`)), this.feedbackInfo(s));
         list.append(item);
       }
@@ -567,7 +567,7 @@ export class MusicSetup {
     line("review_default", available(values.default, values.default !== "resume"));
     line("review_everywhere", available(values.everywhere, values.default !== "resume"));
     const likes = enabled && values.like;
-    const canLike = data?.speakers.some((s) => s.event && s.button);
+    const canLike = data?.speakers.some((s) => s.event && s.player);
     line("review_like", likes && data && !canLike ? this.t("offline") : mark(likes));
     line("review_feedback", likes && values.feedback && data && !canLike ? this.t("offline") : mark(likes && values.feedback));
     root.append(list);

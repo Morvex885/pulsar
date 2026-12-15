@@ -29,6 +29,7 @@ from wyoming.tts import Synthesize, SynthesizeStopped
 
 from custom_components.pulsar import voice
 from custom_components.pulsar.const import DOMAIN
+from custom_components.pulsar.settings import music_setup_defaults
 
 HOST = "127.0.0.1"
 VOICE = "ru_RU-alisa-medium"
@@ -68,6 +69,10 @@ class Supervisor:
     install_entered: asyncio.Event = field(default_factory=asyncio.Event)
     install_cancelled: asyncio.Event = field(default_factory=asyncio.Event)
     release_install: asyncio.Event | None = None
+
+    def seed_app(self):
+        self.repositories = [repository()]
+        self.installed[OWN] = app(OWN, REPO)
 
     @property
     def client(self):
@@ -123,7 +128,7 @@ class Supervisor:
         )
 
     async def availability(self, slug):
-        assert slug in (OWN, LOCAL)
+        assert slug == OWN
         if self.fault == "availability":
             raise SupervisorBadRequestError("Not available")
 
@@ -145,7 +150,7 @@ class Supervisor:
         return {}
 
     async def install(self, slug):
-        assert slug in (OWN, LOCAL) and slug not in self.installed
+        assert slug == OWN and slug not in self.installed
         self.mutations.append(("install", slug))
         self.install_entered.set()
         if self.release_install is not None:
@@ -156,17 +161,17 @@ class Supervisor:
                 raise
         if self.fault == "install":
             raise SupervisorBadRequestError("Image unavailable")
-        self.installed[slug] = app(slug, "local" if slug == LOCAL else REPO, AddonState.STOPPED)
+        self.installed[slug] = app(slug, REPO, AddonState.STOPPED)
 
     async def uninstall(self, slug, options):
-        assert slug in (OWN, LOCAL) and options.remove_config
+        assert slug == OWN and options.remove_config
         self.mutations.append(("uninstall", slug))
         if self.fault == "uninstall":
             raise SupervisorBadRequestError("Busy")
         del self.installed[slug]
 
     async def start(self, slug):
-        assert slug in (OWN, LOCAL) and self.installed[slug].state == AddonState.STOPPED
+        assert slug == OWN and self.installed[slug].state == AddonState.STOPPED
         self.mutations.append(("start", slug))
         if self.fault == "start":
             raise SupervisorBadRequestError("Startup refused")
@@ -398,12 +403,18 @@ def tts_entity(hass, entry):
     return entity.entity_id
 
 
-@pytest.mark.parametrize("local_catalog", [False, True])
+@pytest.mark.parametrize("foreign", [None, "local_catalog", "local_installed", "third_party"])
 async def test_install_remove_reinstall_without_assist(
-    hass, panel, supervisor, wyoming, local_catalog
+    hass, panel, supervisor, wyoming, foreign
 ):
-    supervisor.local_catalog = local_catalog
-    slug = LOCAL if local_catalog else OWN
+    supervisor.local_catalog = foreign in {"local_catalog", "local_installed"}
+    if foreign == "local_installed":
+        supervisor.installed[LOCAL] = app(LOCAL, "local", AddonState.STOPPED)
+    elif foreign == "third_party":
+        supervisor.repositories = [repository("https://example.invalid/pulsar", "third")]
+        slug = "third_pulsar_alisa"
+        supervisor.installed[slug] = app(slug, "third", AddonState.STOPPED)
+    foreign_apps = supervisor.installed.copy()
     assert (await panel.status())["target"] is None
     assert not supervisor.mutations
     await provision(panel)
@@ -415,12 +426,12 @@ async def test_install_remove_reinstall_without_assist(
     assert (await panel.remove(status["target"]))["success"]
     removed = await panel.finish()
     assert removed["target"] is None and not removed["ready"]
-    assert not wyoming_entries(hass) and not supervisor.installed
+    assert not wyoming_entries(hass) and supervisor.installed == foreign_apps
     await provision(panel)
     assert (await panel.finish())["ready"]
-    assert supervisor.mutations == ([] if local_catalog else [("repository",)]) + [
-        ("install", slug), ("start", slug), ("uninstall", slug),
-        ("install", slug), ("start", slug),
+    assert supervisor.mutations == [
+        ("repository",), ("install", OWN), ("start", OWN), ("uninstall", OWN),
+        ("install", OWN), ("start", OWN),
     ]
 
 
@@ -490,10 +501,61 @@ async def test_install_once_across_tabs(
     assert supervisor.mutations == [("repository",), ("install", OWN), ("start", OWN)]
 
 
+async def test_save_and_voice_operations_do_not_interrupt_each_other(
+    hass, hass_ws_client, panel, supervisor, wyoming, monkeypatch
+):
+    other = Panel(await hass_ws_client(), panel.entry)
+    snapshot = await other.result(f"{DOMAIN}/get")
+    values = {**music_setup_defaults(), "agent_context": True}
+    save = {
+        "entry_id": panel.entry.entry_id,
+        "revision": snapshot["revision"],
+        "action": "music_setup",
+        "values": values,
+    }
+
+    supervisor.release_install = asyncio.Event()
+    try:
+        await provision(panel)
+        async with asyncio.timeout(3):
+            await supervisor.install_entered.wait()
+        assert_ws_error(await other.send(f"{DOMAIN}/save", **save), "conflict")
+        assert (await other.result(f"{DOMAIN}/get")) == snapshot
+    finally:
+        supervisor.release_install.set()
+    status = await panel.finish()
+    assert status["ready"]
+
+    reload_entry = hass.config_entries.async_reload
+    reload_entered = asyncio.Event()
+    release_reload = asyncio.Event()
+
+    async def hold_reload(entry_id):
+        applied = await reload_entry(entry_id)
+        reload_entered.set()
+        await release_reload.wait()
+        return applied
+
+    monkeypatch.setattr(hass.config_entries, "async_reload", hold_reload)
+    saving = asyncio.create_task(other.send(f"{DOMAIN}/save", **save))
+    try:
+        async with asyncio.timeout(3):
+            await reload_entered.wait()
+        assert_ws_error(await panel.install(), "conflict")
+        assert_ws_error(await panel.remove(status["target"]), "conflict")
+    finally:
+        release_reload.set()
+        saved = await saving
+    assert saved["success"] and saved["result"]["applied"]
+    assert (await panel.remove(status["target"]))["success"]
+    assert (await panel.finish())["target"] is None
+    assert not wyoming_entries(hass)
+
+
 async def test_preview_metadata_tracks_installed_app_and_available_voice(
     hass, panel, supervisor, wyoming
 ):
-    supervisor.installed[LOCAL] = app(LOCAL, "local")
+    supervisor.seed_app()
     wyoming.language = "ru-RU"
     await add_wyoming(hass, wyoming)
     status = await panel.status()
@@ -501,13 +563,13 @@ async def test_preview_metadata_tracks_installed_app_and_available_voice(
     assert (status["model"], status["language"]) == (VOICE, "ru-RU")
     assert not wyoming.requests
 
-    supervisor.installed[LOCAL].state = AddonState.STOPPED
+    supervisor.installed[OWN].state = AddonState.STOPPED
     stopped = await panel.status()
     assert stopped["target"] and not stopped["ready"] and "language" not in stopped
 
 
 async def test_status_rejects_another_model_for_preview(hass, panel, supervisor, wyoming):
-    supervisor.installed[LOCAL] = app(LOCAL, "local")
+    supervisor.seed_app()
     wyoming.voice_id = "ru_RU-other"
     await add_wyoming(hass, wyoming)
     status = await panel.status()
@@ -541,7 +603,7 @@ async def test_remove_preserves_external_alisa_and_unrelated_piper(
 async def test_other_saved_voice_blocks_removal_without_showing_alisa_in_use(
     hass, assist, supervisor, wyoming
 ):
-    supervisor.installed[LOCAL] = app(LOCAL, "local")
+    supervisor.seed_app()
     engine = tts_entity(hass, await add_wyoming(hass, wyoming))
     other = await assist.create(
         "ru", "Other voice", tts_engine=engine, tts_language="ru", tts_voice="ru_RU-other"
@@ -561,11 +623,13 @@ async def test_other_saved_voice_blocks_removal_without_showing_alisa_in_use(
     assert set(status["engine_users"]) == {"Default", "Explicit", other["name"]}
 
 
-async def test_existing_local_app_blocks_remove_until_manual_switch(
+async def test_app_blocks_remove_until_manual_switch(
     hass, assist, russian, supervisor, wyoming
 ):
-    supervisor.installed[LOCAL] = app(LOCAL, "local")
-    entry = await add_wyoming(hass, wyoming)
+    supervisor.seed_app()
+    await provision(assist)
+    await assist.finish()
+    (entry,) = wyoming_entries(hass)
     er.async_get(hass).async_update_entity(tts_entity(hass, entry), new_entity_id="tts.other")
     await hass.async_block_till_done()
     before = await assist.status()
@@ -583,12 +647,14 @@ async def test_existing_local_app_blocks_remove_until_manual_switch(
     await assist.update(other, tts_engine=None, tts_language=None)
     assert (await assist.remove(before["target"]))["success"]
     assert (await assist.finish())["target"] is None
-    assert supervisor.mutations == [("uninstall", LOCAL)]
+    assert supervisor.mutations == [("uninstall", OWN)]
     assert not wyoming_entries(hass)
     assert await assist.get(russian) == russian
 
 
-async def test_reconnect_stopped_app_keeps_custom_entity_name(hass, panel, supervisor, wyoming):
+async def test_reconnect_and_remove_preserves_manually_added_connection(
+    hass, panel, supervisor, wyoming
+):
     supervisor.repositories = [repository("https://GITHUB.COM/morvex885/PULSAR.git/")]
     supervisor.installed[OWN] = app(OWN, REPO, AddonState.STOPPED)
     supervisor.starting = True
@@ -597,29 +663,66 @@ async def test_reconnect_stopped_app_keeps_custom_entity_name(hass, panel, super
     registry.async_update_entity(tts_entity(hass, entry), name="My Piper")
     assert not (await panel.status())["ready"]
     await provision(panel)
-    assert (await panel.finish())["ready"]
+    status = await panel.finish()
+    assert status["ready"]
     assert registry.async_get(tts_entity(hass, entry)).name == "My Piper"
-    assert supervisor.mutations == [("start", OWN)]
+    assert (await panel.remove(status["target"]))["success"]
+    assert (await panel.finish())["target"] is None
+    assert wyoming_entries(hass) == [entry]
+    assert supervisor.mutations == [("start", OWN), ("uninstall", OWN)]
 
 
-async def test_different_local_package_cannot_be_removed(panel, supervisor):
+async def test_duplicate_created_during_wyoming_flow_preserves_manual_connection(
+    hass, panel, supervisor, wyoming, monkeypatch
+):
+    supervisor.seed_app()
+    entries = hass.config_entries
+    init = entries.flow.async_init
+    manual = MockConfigEntry(
+        domain="wyoming", title="Manual Alisa", data={"host": HOST, "port": wyoming.port}
+    )
+
+    async def overlap(handler, **kwargs):
+        result = await init(handler, **kwargs)
+        if handler == "wyoming" and result["type"] is FlowResultType.CREATE_ENTRY:
+            manual.add_to_hass(hass)
+            assert await entries.async_setup(manual.entry_id)
+        return result
+
+    monkeypatch.setattr(entries.flow, "async_init", overlap)
+    await provision(panel)
+    status = await panel.finish()
+    assert status["ready"] and status["entity_id"] == tts_entity(hass, manual)
+    assert wyoming_entries(hass) == [manual]
+    assert (await panel.remove(status["target"]))["success"]
+    assert (await panel.finish())["target"] is None
+    assert wyoming_entries(hass) == [manual]
+
+
+async def test_forged_target_cannot_remove_local_app_or_wyoming(
+    hass, panel, supervisor, wyoming
+):
     supervisor.installed[LOCAL] = app(LOCAL, "local")
-    target = (await panel.status())["target"]
-    supervisor.installed[LOCAL].url = "https://example.invalid"
-    assert (await panel.remove(target))["success"]
-    await panel.finish("conflict")
-    assert supervisor.mutations == []
+    entry = await add_wyoming(hass, wyoming)
+    assert (await panel.remove(f"{LOCAL}:{entry.entry_id}"))["success"]
+    assert (await panel.finish("conflict"))["target"] is None
+    assert not supervisor.mutations and wyoming_entries(hass) == [entry]
 
 
 async def test_stale_removal_cannot_delete_replacement(hass, panel, supervisor, wyoming):
-    supervisor.installed[LOCAL] = app(LOCAL, "local")
-    first = await add_wyoming(hass, wyoming)
-    target = (await panel.status())["target"]
+    supervisor.seed_app()
+    await provision(panel)
+    target = (await panel.finish())["target"]
+    (first,) = wyoming_entries(hass)
     await hass.config_entries.async_remove(first.entry_id)
     replacement = await add_wyoming(hass, wyoming)
     assert (await panel.remove(target))["success"]
     await panel.finish("conflict")
     assert not supervisor.mutations and wyoming_entries(hass) == [replacement]
+    current = await panel.status()
+    assert (await panel.remove(current["target"]))["success"]
+    assert (await panel.finish())["target"] is None
+    assert wyoming_entries(hass) == [replacement]
 
 
 async def test_retry_remove_after_supervisor_failure(hass, panel, supervisor, wyoming):
@@ -627,12 +730,12 @@ async def test_retry_remove_after_supervisor_failure(hass, panel, supervisor, wy
     status = await panel.finish()
     supervisor.fault = "uninstall"
     assert (await panel.remove(status["target"]))["success"]
-    partial = await panel.finish("removing")
-    assert partial["target"] and not partial["ready"] and not wyoming_entries(hass)
+    pending = await panel.finish("removing")
+    assert pending["target"] == status["target"] and pending["ready"]
     supervisor.fault = None
-    assert (await panel.remove(partial["target"]))["success"]
+    assert (await panel.remove(pending["target"]))["success"]
     assert (await panel.finish())["target"] is None
-    assert not supervisor.installed
+    assert not supervisor.installed and not wyoming_entries(hass)
 
 
 @pytest.mark.parametrize("fault", [None, "repository_timeout"])
@@ -695,7 +798,7 @@ async def test_supervisor_failure_leaves_pipeline_unchanged(
 async def test_matching_unusable_wyoming_is_not_duplicated(
     hass, assist, russian, supervisor, wyoming, condition
 ):
-    supervisor.installed[LOCAL] = app(LOCAL, "local")
+    supervisor.seed_app()
     if condition == "disabled":
         original = await add_wyoming(hass, wyoming)
         await hass.config_entries.async_set_disabled_by(
@@ -729,10 +832,10 @@ async def test_matching_unusable_wyoming_is_not_duplicated(
         ("timeout", "connecting"),
     ],
 )
-async def test_local_app_validation_failure_never_falls_back(
+async def test_app_validation_failure_never_falls_back(
     hass, assist, russian, supervisor, wyoming, monkeypatch, condition, error
 ):
-    supervisor.installed[LOCAL] = app(LOCAL, "local")
+    supervisor.seed_app()
     if condition == "foreign_voice":
         wyoming.voice_id = "ru_RU-someone-else"
     elif condition == "english_voice":
@@ -815,7 +918,7 @@ async def test_retry_resumes_from_installed_app_and_connection(
 async def test_admin_can_change_assistant_during_installation(
     hass, hass_ws_client, assist, russian, supervisor, wyoming
 ):
-    supervisor.installed[LOCAL] = app(LOCAL, "local")
+    supervisor.seed_app()
     wyoming.release_synth = asyncio.Event()
     alternate = {
         "tts_engine": "tts.another",
@@ -867,7 +970,7 @@ async def test_english_assistant_still_runs_with_original_voice(
     wyoming,
 ):
     hass.config.language = "en"
-    supervisor.installed[LOCAL] = app(LOCAL, "local")
+    supervisor.seed_app()
     async with wyoming_server(
         language="en", voice_id="original", name="English test"
     ) as english_peer:

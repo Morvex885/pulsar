@@ -13,8 +13,7 @@ if TYPE_CHECKING:
 
 _REPOSITORY_URL = "https://github.com/Morvex885/pulsar"
 _REPOSITORY_KEY = _REPOSITORY_URL.casefold()
-_LOCAL_SLUG = "local_pulsar_alisa"
-_VOICES_URL = "https://github.com/Morvex885/pulsar-voices"
+_APP_SUFFIX = "_pulsar_alisa"
 _INSTALL_TIMEOUT = 15 * 60
 _START_TIMEOUT = 120
 _POLL_INTERVAL = 2
@@ -86,34 +85,23 @@ async def _async_add_repository(
 def _check_app(app, slug: str, repository: str) -> None:
     if app.slug != slug or app.repository != repository:
         raise VoiceError("conflict")
-    if repository == "local" and (
-        slug != _LOCAL_SLUG or app.url != _VOICES_URL or app.build
-    ):
-        raise VoiceError("conflict")
 
 
 async def async_installed_app(client: SupervisorClient) -> InstalledAddonComplete | None:
     from aiohasupervisor.exceptions import SupervisorError
 
     try:
-        candidates = [
-            app for app in await client.addons.list()
-            if app.slug.endswith("_pulsar_alisa")
-        ]
-        if not candidates:
+        installed = await client.addons.list()
+        if not any(app.slug.endswith(_APP_SUFFIX) for app in installed):
             return None
-        sources = {_LOCAL_SLUG: "local"}
-        if any(app.slug != _LOCAL_SLUG for app in candidates):
-            if repository := await _async_find_repository(client):
-                sources[f"{repository.slug}_pulsar_alisa"] = repository.slug
-        matches = [app for app in candidates if app.slug in sources]
-        if len(matches) > 1:
-            raise VoiceError("conflict")
-        if not matches:
+        repository = await _async_find_repository(client)
+        if repository is None:
             return None
-        slug = matches[0].slug
+        slug = f"{repository.slug}{_APP_SUFFIX}"
+        if not any(app.slug == slug for app in installed):
+            return None
         app = await client.addons.addon_info(slug)
-        _check_app(app, slug, sources[slug])
+        _check_app(app, slug, repository.slug)
         return app
     except (SupervisorError, TimeoutError) as err:
         raise VoiceError("repository") from err
@@ -153,24 +141,15 @@ async def _async_install_app(
         raise VoiceError("installing") from err
 
 
-async def _async_install_source(hass: HomeAssistant, client: SupervisorClient) -> tuple[str, str]:
-    from aiohasupervisor.exceptions import (
-        AppNotFoundError,
-        SupervisorError,
-        SupervisorNotFoundError,
-    )
+async def _async_install_source(
+    hass: HomeAssistant, client: SupervisorClient
+) -> Repository:
+    from aiohasupervisor.exceptions import SupervisorError
 
     try:
-        # Локальная карточка Supervisor может быть установлена до публикации каталога.
-        try:
-            local = await client.store.addon_info(_LOCAL_SLUG)
-        except (AppNotFoundError, SupervisorNotFoundError):
-            repository = await _async_find_repository(client)
-            if repository is None:
-                repository = await _async_add_repository(hass, client)
-            return f"{repository.slug}_pulsar_alisa", repository.slug
-        _check_app(local, _LOCAL_SLUG, "local")
-        return _LOCAL_SLUG, "local"
+        return await _async_find_repository(client) or await _async_add_repository(
+            hass, client
+        )
     except (SupervisorError, TimeoutError) as err:
         raise VoiceError("repository") from err
 
@@ -182,7 +161,8 @@ async def async_ensure_app(
 
     app = await async_installed_app(client)
     if app is None:
-        slug, repository = await _async_install_source(hass, client)
+        repository = (await _async_install_source(hass, client)).slug
+        slug = f"{repository}{_APP_SUFFIX}"
         stage("installing")
         await _async_install_app(client, slug, repository)
     else:

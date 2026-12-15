@@ -24,6 +24,7 @@ from .voice import VoiceError, async_start_voice, async_voice_status
 
 _LOGGER = logging.getLogger(__name__)
 _FRONTEND = Path(__file__).parent / "frontend"
+_SAVING = f"{DOMAIN}_panel_saving"
 
 
 def _build_id() -> str:
@@ -208,6 +209,9 @@ async def _voice_remove(hass, connection, msg):
 async def _voice_action(hass, connection, msg, action):
     if not (entry := _entry(hass, connection, msg)):
         return
+    if _SAVING in hass.data:
+        connection.send_error(msg["id"], "conflict", "Settings are being applied")
+        return
     try:
         status = await async_start_voice(hass, entry, action, msg.get("target"))
     except VoiceError as err:
@@ -230,6 +234,10 @@ async def _voice_action(hass, connection, msg, action):
 async def _save(hass, connection, msg):
     if not (entry := _entry(hass, connection, msg)):
         return
+    voice = entry.runtime_data.get("voice")
+    if _SAVING in hass.data or (voice and voice.task):
+        connection.send_error(msg["id"], "conflict", "Another panel operation is active")
+        return
     # До записи не отдаём управление циклу HA: другая вкладка не вклинится.
     if revision(entry) != msg["revision"]:
         connection.send_error(msg["id"], "conflict", "Settings changed")
@@ -241,6 +249,8 @@ async def _save(hass, connection, msg):
         return
     applied = True
     if hass.config_entries.async_update_entry(entry, options=options):
+        # Перезагрузка заменяет runtime_data, поэтому флаг живёт в hass.data.
+        hass.data[_SAVING] = True
         try:
             applied = await hass.config_entries.async_reload(entry.entry_id)
         except Exception:  # Перезагрузка сторонних платформ не отменяет запись options.
@@ -248,6 +258,8 @@ async def _save(hass, connection, msg):
                 "Не удалось применить сохранённые настройки Pulsar"
             )
             applied = False
+        finally:
+            del hass.data[_SAVING]
         applied = applied and entry.state is ConfigEntryState.LOADED
         if hass.config_entries.async_get_entry(entry.entry_id) is not entry:
             connection.send_error(msg["id"], "conflict", "Entry replaced")

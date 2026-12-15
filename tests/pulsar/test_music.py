@@ -56,15 +56,16 @@ def queue_on(player, item="current"):
         "queue_id": player,
         "current_item": {
             "queue_item_id": item,
-            "media_item": {"media_type": "track", "name": "Кино"},
+            "media_item": {"media_type": "track", "name": "Кино", "uri": f"library://track/{item}"},
         },
     }
 
 
 def setup_state(hass, player, state="idle", kind="player"):
-    hass.states.async_set(
-        player, state, {"supported_features": _PLAYABLE, "mass_player_type": kind}
-    )
+    attrs = {"supported_features": _PLAYABLE, "mass_player_type": kind}
+    if state == "playing":
+        attrs["media_content_id"] = "library://track/current"
+    hass.states.async_set(player, state, attrs)
 
 
 @pytest.fixture
@@ -186,7 +187,7 @@ async def test_music_setup_resolves_non_esphome_satellite_and_rejects_mic_room_c
     assert await speak(hass, "play music", echo.entity_id, language="en") == "Done."
     assert actions.played()[-1]["entity_id"] == pb
     row = next(row for row in speakers(hass) if row["device_id"] == device_b)
-    assert row["status"] == "ready" and not any(row[key] for key in ("event", "button", "led", "clock"))
+    assert row["status"] == "ready" and not any(row[key] for key in ("event", "led", "clock"))
     actions.calls.clear()
     result = await async_converse(
         hass, "play music", None, Context(), language="en",
@@ -358,7 +359,12 @@ async def music_setup_ratings(hass, music_setup_house):
     await configure_music_setup(hass, entry, like=True, feedback=True)
     for service in ("den_speaker_led_show", "den_speaker_clock_show_face"):
         hass.services.async_register("esphome", service, actions.handle)
-    hass.services.async_register("button", "press", actions.handle)
+
+    async def favorite(uri):
+        actions.calls.append(("music_assistant", "favorite", {"uri": uri}))
+
+    (ma,) = hass.config_entries.async_entries("music_assistant")
+    ma.runtime_data.mass.music = SimpleNamespace(add_item_to_favorites=favorite)
 
     # Вторая очередь не принадлежит ни одному микрофону.
     devices.async_update_device(registry.async_get(b).device_id, area_id=None)
@@ -377,18 +383,8 @@ async def music_setup_ratings(hass, music_setup_house):
         )
         hass.states.async_set(event.entity_id, "unknown")
         events.append(event.entity_id)
-    buttons = []
-    for player in (pa, pb, group):
-        item = registry.async_get(player)
-        button = registry.async_get_or_create(
-            "button", "music_assistant", f"favorite-{item.unique_id}",
-            config_entry=hass.config_entries.async_get_entry(item.config_entry_id),
-            device_id=item.device_id, translation_key="favorite_now_playing",
-        )
-        hass.states.async_set(button.entity_id, "unknown")
-        buttons.append(button.entity_id)
     await hass.async_block_till_done()
-    yield entry, actions, (pa, pb, group), tuple(events), tuple(buttons)
+    yield entry, actions, (pa, pb, group), tuple(events)
     foreign_esp.mock_state(hass, ConfigEntryState.NOT_LOADED)
     esp.mock_state(hass, ConfigEntryState.NOT_LOADED)
 
@@ -404,7 +400,7 @@ def rating_effects(actions):
 
 
 async def test_music_setup_like_rechecks_renamed_event_and_ignores_duplicates(hass, music_setup_ratings):
-    entry, actions, (pa, pb, _), (event, unsupported), (_, leader_button, _) = music_setup_ratings
+    entry, actions, (pa, pb, _), (event, unsupported) = music_setup_ratings
     registry = er.async_get(hass)
     registry.async_update_entity(event, new_entity_id="event.renamed_rating")
     await hass.async_block_till_done()
@@ -425,7 +421,7 @@ async def test_music_setup_like_rechecks_renamed_event_and_ignores_duplicates(ha
     setup_emit(hass, renamed)
     await hass.async_block_till_done(wait_background_tasks=True)
     assert rating_effects(actions) == [
-        ("press", {"entity_id": leader_button}),
+        ("favorite", {"uri": "library://track/current"}),
         ("den_speaker_led_show", {"effect": "", "color": "#00FF44", "seconds": 2}),
         ("den_speaker_clock_show_face", {"face": "Love", "seconds": 2}),
     ]
@@ -446,18 +442,27 @@ async def test_music_setup_like_rechecks_renamed_event_and_ignores_duplicates(ha
     "cause",
     [
         "track_changed", "competing_queue", "follower_switched", "no_feedback",
-        "removed", "shared", "duplicate_event", "disabled",
+        "removed", "shared", "duplicate_event", "disabled", "disabled_during_read", "new_uri",
     ],
 )
 async def test_music_setup_like_never_writes_without_one_verified_source(
     hass, music_setup_ratings, cause
 ):
-    entry, actions, (pa, pb, _), (event, _), (button, _, _) = music_setup_ratings
+    entry, actions, (pa, pb, _), (event, _) = music_setup_ratings
     setup_state(hass, pa, "playing")
     actions.queue[pa] = queue_on("a")
     if cause == "competing_queue":
         setup_state(hass, pb, "playing")
         actions.queue[pb] = queue_on("b")
+    elif cause == "new_uri":
+        actions.queue[pa] = queue_on("a", "next")
+    elif cause == "disabled_during_read":
+        def disable(player):
+            er.async_get(hass).async_update_entity(event, disabled_by=er.RegistryEntryDisabler.USER)
+            actions.queue_hook = None
+            return actions.queue[player]
+
+        actions.queue_hook = disable
     elif cause == "track_changed":
         tracks = iter([queue_on("a"), queue_on("a", "new-track")])
         actions.queue_hook = lambda _entity: next(tracks)
@@ -499,11 +504,13 @@ async def test_music_setup_like_never_writes_without_one_verified_source(
     setup_emit(hass, event)
     await hass.async_block_till_done(wait_background_tasks=True)
 
-    if cause in ("track_changed", "competing_queue", "follower_switched", "shared"):
+    if cause == "disabled_during_read":
+        assert actions.calls and not rating_effects(actions)
+    elif cause in ("track_changed", "competing_queue", "follower_switched", "shared", "new_uri"):
         assert rating_effects(actions) == [
             ("den_speaker_led_show", {"effect": "", "color": "#FFAA00", "seconds": 2})
         ]
     elif cause == "no_feedback":
-        assert rating_effects(actions) == [("press", {"entity_id": button})]
+        assert rating_effects(actions) == [("favorite", {"uri": "library://track/current"})]
     else:
         assert not actions.calls

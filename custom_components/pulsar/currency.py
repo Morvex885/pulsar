@@ -20,8 +20,9 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util import dt
 
 from .const import entity_id
+from .http import read_json
 from .language import PACKS, language_code
-from .sentences import async_action
+from .sentences import async_action, async_can_read
 from .speech.models import CurrencyQuery, CurrencyReport
 
 PHRASES = {code: pack.currency.PHRASES for code, pack in PACKS.items()}
@@ -138,9 +139,11 @@ class RatesSource:
             return "RUB"
         return self._hass.config.currency.upper()
 
-    async def async_rates(self) -> _Rates | _Table | None:
+    async def async_rates(self, context: Context | None = None) -> _Rates | _Table | None:
         if not self._builtin:
-            if not (sensor_id := entity_id(self._hass, self._sensor)):
+            if not (sensor_id := entity_id(self._hass, self._sensor)) or (
+                context is not None and not await async_can_read(self._hass, context, sensor_id)
+            ):
                 return None
             state = self._hass.states.get(sensor_id)
             if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
@@ -154,9 +157,12 @@ class RatesSource:
                 return self._cached
             try:
                 session = async_get_clientsession(self._hass)
-                async with session.get(_RATES_URL, timeout=_RATES_TIMEOUT) as response:
-                    response.raise_for_status()
-                    rates = _Rates.from_data(await response.json(content_type=None))
+                async with session.get(
+                    _RATES_URL, timeout=_RATES_TIMEOUT, allow_redirects=False
+                ) as response:
+                    if response.status != 200:
+                        return None
+                    rates = _Rates.from_data(await read_json(response))
             except (ClientError, TimeoutError, ValueError):
                 return None
             if rates is not None:
@@ -349,7 +355,7 @@ async def async_load(
         speech = PACKS[language].currency
         if _FALLBACK_ACTIVE.get():
             return speech.UNKNOWN
-        if (rates := await source.async_rates()) is None:
+        if (rates := await source.async_rates(context)) is None:
             return speech.UNAVAILABLE
         if (query := PACKS[phrase_language].currency.parse(trigger)) is not None:
             quote = query.quote or source.default_quote(rates)

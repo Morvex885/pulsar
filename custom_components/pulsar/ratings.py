@@ -6,8 +6,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntry
-from homeassistant.const import STATE_UNAVAILABLE
+from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntry, ConfigEntryState
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
@@ -16,7 +15,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.util.dt import parse_datetime, utcnow
 
-from .const import entity_id, entry_for
+from .const import entity_id
 from .music import MA
 
 if TYPE_CHECKING:
@@ -31,7 +30,6 @@ class RatingStation:
     player: str | None
     config_entry: str | None
     ma_id: str | None
-    favorite_button: str | None
     event: str | None
     actions: dict[str, str]
 
@@ -77,11 +75,17 @@ class Ratings:
             now = asyncio.get_running_loop().time()
             if self.busy or now < self.until:
                 return
+            stations = self.music.rating_stations()
+            target = next((row for row in stations if row.event == state.entity_id), None)
+            if target is None:
+                return
+            player = self.music.state(target.player)
+            uri = player.attributes.get("media_content_id") if player and player.state == "playing" else None
             self.busy = True
             self.until = now + DEDUP_SECONDS
             self.entry.async_create_background_task(
                 self.hass,
-                self.handle(state.entity_id, event.context),
+                self.handle(stations, target, binding, uri, event.context),
                 f"Pulsar like from {state.entity_id}",
             )
 
@@ -140,23 +144,20 @@ class Ratings:
         )
         track()
 
-    async def handle(self, source, context):
+    async def handle(self, stations, target, binding, uri, context):
         try:
-            stations = self.music.rating_stations()
-            target = next((row for row in stations if row.event == source), None)
+            liked = False
+            if uri:
+                with suppress(HomeAssistantError, TimeoutError):
+                    liked = await self.favorite(stations, target, binding, uri, context)
+            source = entity_id(self.hass, binding)
+            if not source:
+                return
+            target = next(
+                (row for row in self.music.rating_stations() if row.event == source), None
+            )
             if target is None:
                 return
-            liked = False
-            with suppress(HomeAssistantError, TimeoutError):
-                liked = await self.press(stations, target, context)
-            if not liked:
-                # После запроса к MA источник или его сервисы могли измениться.
-                target = next(
-                    (row for row in self.music.rating_stations() if row.event == source),
-                    None,
-                )
-                if target is None:
-                    return
             await self.feedback(
                 target, "led_show", context, effect="",
                 color="#00FF44" if liked else "#FFAA00", seconds=2,
@@ -207,14 +208,12 @@ class Ratings:
             None,
         )
 
-    async def press(self, stations, target, context):
-        """True только после фактического вызова связанной кнопки."""
-        state = self.music.state(target.player)
-        if not state or state.state != "playing":
+    async def favorite(self, stations, target, binding, uri, context):
+        queue = await self.music.queue(target.player, context)
+        item = (queue.get("current_item") or {}).get("media_item") or {}
+        if item.get("uri") != uri:
             return False
-        initial = self.queue_identity(
-            target, await self.music.queue(target.player, context)
-        )
+        initial = self.queue_identity(target, queue)
         if (
             not initial
             or not (leader := self.leader(stations, initial))
@@ -231,7 +230,7 @@ class Ratings:
                 )
                 if initial != current:
                     return False
-        # get_queue и button.press не атомарны. Наблюдаемая смена трека до нажатия — отказ.
+        # Пока проверяли группу, ведущий мог сменить трек.
         latest = self.queue_identity(
             leader, await self.music.queue(leader.player, context)
         )
@@ -242,24 +241,26 @@ class Ratings:
             target, await self.music.queue(target.player, context)
         ):
             return False
-        if self.playing(stations) != playing:
-            return False
-        button = entry_for(self.hass, leader.favorite_button)
-        player = entry_for(self.hass, leader.player_id)
+        current = self.music.rating_stations()
         if (
-            not button
-            or not player
-            or button.disabled
-            or not player.device_id
-            or button.device_id != player.device_id
-            or button.platform != MA
-            or button.translation_key != "favorite_now_playing"
+            entity_id(self.hass, binding) != target.event
+            or target not in current
+            or self.leader(current, initial) != leader
+            or self.playing(current) != playing
         ):
             return False
-        state = self.hass.states.get(button.entity_id)
-        if not state or state.state == STATE_UNAVAILABLE:
+        server = self.hass.config_entries.async_get_entry(leader.config_entry)
+        if not server or server.domain != MA or server.state is not ConfigEntryState.LOADED:
             return False
-        await self.music.call("button", "press", context, entity_id=button.entity_id)
+
+        from music_assistant_models.errors import MusicAssistantError
+
+        # Кнопка favorite_now_playing выбрала бы трек заново уже на сервере MA.
+        try:
+            async with asyncio.timeout(10):
+                await server.runtime_data.mass.music.add_item_to_favorites(uri)
+        except (MusicAssistantError, OSError):
+            return False
         return True
 
     def playing(self, stations):

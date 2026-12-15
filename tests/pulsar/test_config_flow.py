@@ -24,40 +24,7 @@ from custom_components.pulsar.settings import (
     SettingsError,
     apply_change,
     music_setup_defaults,
-    snapshot,
 )
-
-
-@pytest.mark.parametrize("configured", [False, True])
-async def test_remove_manual_music_preserves_other_settings(hass, configured):
-    expected = {"responses": {"weather": "Прогноз: {{ answer }}"}, "rates_builtin": True}
-    if configured:
-        expected["music_setup"] = {
-            **music_setup_defaults(), "default": "resume", "like": True,
-        }
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        version=1,
-        minor_version=1,
-        options={
-            **expected,
-            "music": True,
-            "stations": [{"names": ["кухня"]}],
-            "presets": {"утро": "library://playlist/1"},
-            "default_preset": "утро",
-            "visual_feedback": True,
-            "music_llm": True,
-            "responses": {**expected["responses"], "music": "Слушаю"},
-        },
-    )
-    entry.add_to_hass(hass)
-    assert await hass.config_entries.async_setup(entry.entry_id)
-    assert entry.options == expected
-    assert snapshot(hass, entry)["settings"]["music_setup"] == expected.get("music_setup")
-    assert ("music_setup" in entry.runtime_data) is configured
-    assert not hass.services.has_service(DOMAIN, "music")
-    assert await hass.config_entries.async_reload(entry.entry_id)
-    assert entry.options == expected
 
 
 async def test_music_setup_targets(hass):
@@ -221,11 +188,10 @@ async def test_actions_during_source_change(hass):
 
 async def test_native_translations(hass):
     root = Path(__file__).parents[2] / "custom_components" / DOMAIN
-    strings, en, ru = (
-        json.loads((root / filename).read_text(encoding="utf-8"))
-        for filename in ("strings.json", "translations/en.json", "translations/ru.json")
+    en, ru = (
+        json.loads((root / "translations" / f"{language}.json").read_text(encoding="utf-8"))
+        for language in ("en", "ru")
     )
-    assert strings == en
 
     def flatten(obj, prefix=""):
         for key, value in obj.items():

@@ -4,12 +4,25 @@ import asyncio
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
+from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.components.conversation.agent_manager import get_agent_manager
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
 from .language import language_code
+
+
+async def async_can_read(
+    hass: HomeAssistant, context: Context, entity: str | None
+) -> bool:
+    if context.user_id is None:
+        return True
+    user = await hass.auth.async_get_user(context.user_id)
+    return bool(
+        user and user.is_active
+        and (entity is None or user.permissions.check_entity(entity, POLICY_READ))
+    )
 
 
 async def async_action(

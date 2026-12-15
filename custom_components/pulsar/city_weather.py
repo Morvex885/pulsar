@@ -3,6 +3,8 @@
 import asyncio
 import logging
 from collections import defaultdict, deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from decimal import Decimal, ROUND_DOWN
@@ -11,11 +13,12 @@ from math import isfinite
 from time import monotonic
 from unicodedata import category, combining, normalize
 
-from aiohttp import ClientError, ClientSession, ClientTimeout
+from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util import dt as dt_util
 
+from .http import read_json
 from .language import language_code
 
 _LOGGER = logging.getLogger(__name__)
@@ -26,6 +29,9 @@ _MET = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
 _USER_AGENT = "Pulsar https://github.com/Morvex885/pulsar"
 _TIMEOUT = ClientTimeout(total=4)
 _HTTP_ERRORS = (ClientError, TimeoutError, ValueError)
+_DEFAULT_RETRY_DELAY = timedelta(minutes=10)
+_OPEN_METEO_CONCURRENT_REQUESTS = 2
+_OPEN_METEO_REQUESTS_PER_MINUTE = 60
 _MET_MAX_LOCATIONS = 32
 _MET_DEFAULT_TTL = timedelta(minutes=10)
 _MET_REQUESTS_PER_SECOND = 19
@@ -443,7 +449,38 @@ def _retry_at(value: str | None, now: datetime) -> datetime:
             return now + timedelta(seconds=int(value))
         except (ValueError, OverflowError):
             pass
-    return _http_date(value) or now + _MET_DEFAULT_TTL
+    return _http_date(value) or now + _DEFAULT_RETRY_DELAY
+
+
+class _OpenMeteoLimit:
+    def __init__(self, url: str) -> None:
+        self._url = url
+        self._active = 0
+        self._attempts: deque[float] = deque(maxlen=_OPEN_METEO_REQUESTS_PER_MINUTE)
+        self._retry_at = _MIN_UTC
+
+    @asynccontextmanager
+    async def request(self, client: ClientSession, params: dict) -> AsyncIterator[ClientResponse | None]:
+        if self._active == _OPEN_METEO_CONCURRENT_REQUESTS or dt_util.utcnow() < self._retry_at:
+            yield None
+            return
+        tick = monotonic()
+        if len(self._attempts) == self._attempts.maxlen and tick - self._attempts[0] < 60:
+            yield None
+            return
+        self._attempts.append(tick)
+        self._active += 1
+        try:
+            async with client.get(self._url, params=params, timeout=_TIMEOUT, allow_redirects=False) as response:
+                if response.status == 429:
+                    self._retry_at = max(
+                        self._retry_at, _retry_at(response.headers.get("Retry-After"), dt_util.utcnow())
+                    )
+                    yield None
+                else:
+                    yield response
+        finally:
+            self._active -= 1
 
 
 def _truncate_coordinate(value: int | float) -> str:
@@ -464,6 +501,9 @@ class _MetCache:
 class CityWeather:
     def __init__(self, hass: HomeAssistant) -> None:
         self._hass = hass
+        # При перегрузке прогноза геокодирование должно работать для резерва MET Norway.
+        self._open_geocoding = _OpenMeteoLimit(_GEOCODING)
+        self._open_forecast = _OpenMeteoLimit(_OPEN_METEO)
         self._met_cache: dict[tuple[str, str], _MetCache] = {}
         self._met_retry_at = _MIN_UTC
         self._met_attempts = deque(maxlen=_MET_REQUESTS_PER_SECOND)
@@ -483,19 +523,15 @@ class CityWeather:
     async def _async_weather(self, city: str, period: str, day: int, language: str) -> dict:
         client = async_get_clientsession(self._hass)
         try:
-            async with client.get(
-                _GEOCODING,
-                params={
-                    "name": city,
-                    "language": language_code(language),
-                    "count": 10,
-                    "format": "json",
-                },
-                timeout=_TIMEOUT,
-            ) as response:
-                if response.status != 200:
+            async with self._open_geocoding.request(client, {
+                "name": city,
+                "language": language_code(language),
+                "count": 10,
+                "format": "json",
+            }) as response:
+                if response is None or response.status != 200:
                     return {"error": "unavailable"}
-                record, error = _select_city(await response.json(), city)
+                record, error = _select_city(await read_json(response), city)
         except _HTTP_ERRORS:
             return {"error": "unavailable"}
         if error is not None:
@@ -524,13 +560,14 @@ class CityWeather:
         }
         rows = None
         try:
-            async with client.get(_OPEN_METEO, params=params, timeout=_TIMEOUT) as response:
-                if 400 <= response.status < 500 and response.status != 429:
-                    return {"error": "unavailable"}
-                if response.status == 200:
-                    body = await response.json()
-                    now = dt_util.utcnow().astimezone(zone)
-                    rows = _open_rows(body, period, day, now)
+            async with self._open_forecast.request(client, params) as response:
+                if response is not None:
+                    if 400 <= response.status < 500:
+                        return {"error": "unavailable"}
+                    if response.status == 200:
+                        body = await read_json(response)
+                        now = dt_util.utcnow().astimezone(zone)
+                        rows = _open_rows(body, period, day, now)
         except (*_HTTP_ERRORS, OverflowError):
             pass
         source = "open_meteo"
@@ -592,7 +629,8 @@ class CityWeather:
                 headers["If-Modified-Since"] = cached.last_modified
             try:
                 async with client.get(
-                    _MET, params={"lat": key[0], "lon": key[1]}, headers=headers, timeout=_TIMEOUT
+                    _MET, params={"lat": key[0], "lon": key[1]}, headers=headers, timeout=_TIMEOUT,
+                    allow_redirects=False,
                 ) as response:
                     if response.status == 429:
                         self._met_retry_at = max(
@@ -605,7 +643,7 @@ class CityWeather:
                     elif response.status in (200, 203):
                         if response.status == 203:
                             _LOGGER.warning("MET Norway предупреждает об устаревшей версии API прогноза")
-                        points = _met_points(await response.json())
+                        points = _met_points(await read_json(response))
                         if not points:
                             return []
                         cached.last_modified = response.headers.get("Last-Modified")

@@ -5,13 +5,15 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from hassil import is_match, parse_sentence
+from homeassistant.auth.permissions.const import CAT_ENTITIES, POLICY_READ
+from homeassistant.auth.permissions.entities import ENTITY_ENTITY_IDS
 from homeassistant.components.conversation import async_converse
 from homeassistant.core import Context, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
-from pytest_homeassistant.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry, MockUser
 
 from custom_components.pulsar.const import DOMAIN
 from custom_components.pulsar.weather import (
@@ -379,6 +381,43 @@ async def test_weather_through_assist(
 
     result = await async_converse(hass, sentence, None, context, language=language)
     assert result.as_dict()["response"]["speech"]["plain"]["speech"] == expected
+    assert calls == ["daily", "hourly"]
+
+
+async def test_local_weather_checks_read_access_before_and_after_forecast(hass, fixed_time):
+    entity = "weather.test_assist"
+    hass.states.async_set(entity, "cloudy", CURRENT)
+    entry = MockConfigEntry(domain=DOMAIN, options={"weather": True, "weather_entity": entity})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+
+    user = MockUser().add_to_hass(hass)
+    policy = {CAT_ENTITIES: {ENTITY_ENTITY_IDS: {entity: {POLICY_READ: True}}}}
+    context = Context(user_id=user.id)
+    calls = []
+
+    async def get_forecasts(call):
+        assert call.context is context
+        period = call.data["type"]
+        calls.append(period)
+        if period == "hourly":
+            user.mock_policy({})
+        return {entity: {"forecast": FORECASTS[period]}}
+
+    hass.services.async_register(
+        "weather", "get_forecasts", get_forecasts, supports_response=SupportsResponse.ONLY
+    )
+
+    async def say():
+        result = await async_converse(hass, "Какая влажность на улице?", None, context, language="ru")
+        return result.as_dict()["response"]["speech"]["plain"]["speech"]
+
+    user.mock_policy({})
+    assert await say() == UNAVAILABLE
+    assert not calls
+
+    user.mock_policy(policy)
+    assert await say() == UNAVAILABLE
     assert calls == ["daily", "hourly"]
 
 

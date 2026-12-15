@@ -1,16 +1,19 @@
 """Ответы исходного навыка и источники курсов валют."""
 
 import asyncio
+import json
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 from aiohttp import ClientError, ClientTimeout
+from homeassistant.auth.permissions.const import CAT_ENTITIES, POLICY_READ
+from homeassistant.auth.permissions.entities import ENTITY_ENTITY_IDS
 from homeassistant.components.conversation import async_converse
 from homeassistant.core import Context, SupportsResponse
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt
-from pytest_homeassistant.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry, MockUser
 
 from custom_components.pulsar import currency
 from custom_components.pulsar.const import DOMAIN
@@ -330,6 +333,33 @@ async def test_english_currency_routes_through_assist(hass, sensor):
     assert (await say("Put the books in the cupboard", "en"))["response_type"] == "error"
 
 
+async def test_local_currency_requires_read_access_to_sensor(hass, sensor):
+    registry = er.async_get(hass)
+    renamed = registry.async_update_entity(sensor.entity_id, new_entity_id="sensor.rates")
+    hass.states.async_set(renamed.entity_id, "on", {"Date": TODAY, "Valute": VALUTE})
+    entry = MockConfigEntry(
+        domain=DOMAIN, options={"currency": True, "rates_sensor": sensor.id}
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+
+    user = MockUser().add_to_hass(hass)
+    user.mock_policy(
+        {CAT_ENTITIES: {ENTITY_ENTITY_IDS: {renamed.entity_id: {POLICY_READ: True}}}}
+    )
+    context = Context(user_id=user.id)
+
+    async def say():
+        result = await async_converse(
+            hass, "Convert two hundred yen to rubles", None, context, language="en"
+        )
+        return result.as_dict()["response"]["speech"]["plain"]["speech"]
+
+    assert await say() == "200 yen is 123 rubles at the Bank of Russia rate."
+    user.mock_policy({})
+    assert await say() == UNAVAILABLE_EN
+
+
 @pytest.mark.parametrize(
     ("state", "attrs"),
     [
@@ -463,7 +493,12 @@ async def test_fallback_without_answer_cannot_reenter(hass, sensor, trigger, unk
 
 def http_fixture(monkeypatch):
     client = MagicMock()
-    response = Mock(json=AsyncMock())
+    response = Mock(status=200, payload=AsyncMock())
+
+    async def chunks(size):
+        yield json.dumps(await response.payload()).encode()
+
+    response.content.iter_chunked = chunks
     client.get.return_value.__aenter__.return_value = response
     session = Mock(return_value=client)
     monkeypatch.setattr(currency, "async_get_clientsession", session)
@@ -489,7 +524,7 @@ async def test_builtin_fetches_once_concurrently_and_refreshes_at_expiry(
         await release.wait()
         return {"Date": TODAY, "Valute": VALUTE}
 
-    response.json.side_effect = json
+    response.payload.side_effect = json
     async with asyncio.timeout(1), asyncio.TaskGroup() as tasks:
         first = tasks.create_task(handler(RATE_TODAY, Context()))
         await fetching.wait()
@@ -499,20 +534,21 @@ async def test_builtin_fetches_once_concurrently_and_refreshes_at_expiry(
         client.get.assert_called_once_with(
             "https://www.cbr-xml-daily.ru/daily_json.js",
             timeout=ClientTimeout(total=10),
+            allow_redirects=False,
         )
         time += 5
         release.set()
     assert first.result() == RATE_CURRENT
     assert second.result() == "Двести иен — это сто двадцать три рубля по курсу ЦБ."
     assert exchange.result()["converted"] == 122.50
-    response.json.assert_awaited_once_with(content_type=None)
+    response.payload.assert_awaited_once_with()
 
     time += 3599
     assert await handler(RATE_TODAY, Context()) == RATE_CURRENT
     assert client.get.call_count == 1
     time += 1
-    response.json.side_effect = None
-    response.json.return_value = {"Date": TOMORROW, "Valute": VALUTE}
+    response.payload.side_effect = None
+    response.payload.return_value = {"Date": TOMORROW, "Valute": VALUTE}
     assert await handler(RATE_TODAY, Context()) == RATE_WITH_PREVIOUS
     assert client.get.call_count == 2
 
@@ -521,6 +557,8 @@ async def test_builtin_fetches_once_concurrently_and_refreshes_at_expiry(
     ("http_error", "json_error", "payload"),
     [
         (ClientError, None, None),
+        (302, None, None),
+        (None, None, {"Date": TODAY, "Valute": VALUTE, "extra": " " * 1048576}),
         (TimeoutError, None, None),
         (None, ValueError, None),
         (None, None, []),
@@ -533,22 +571,22 @@ async def test_builtin_does_not_cache_failed_fetches(
 ):
     _, client, response = http_fixture(monkeypatch)
     enter = client.get.return_value.__aenter__
-    if http_error is TimeoutError:
-        enter.side_effect = http_error
+    if http_error == 302:
+        response.status = http_error
     else:
-        response.raise_for_status.side_effect = http_error
-    response.json.side_effect = json_error
-    response.json.return_value = payload
+        enter.side_effect = http_error
+    response.payload.side_effect = json_error
+    response.payload.return_value = payload
     handler = await load_currency(
         hass, MockConfigEntry(domain=DOMAIN, options={"rates_builtin": True})
     )
     assert await handler(RATE_TODAY, Context()) == UNAVAILABLE
     if http_error:
-        response.json.assert_not_awaited()
+        response.payload.assert_not_awaited()
     enter.side_effect = None
-    response.raise_for_status.side_effect = None
-    response.json.side_effect = None
-    response.json.return_value = {"Valute": VALUTE, "Date": TODAY}
+    response.status = 200
+    response.payload.side_effect = None
+    response.payload.return_value = {"Valute": VALUTE, "Date": TODAY}
     assert await handler(RATE_TODAY, Context()) == RATE_CURRENT
     assert client.get.call_count == 2
 

@@ -196,7 +196,6 @@ class _Inventory:
         self.by_area = defaultdict(list)
         self.satellites = defaultdict(list)
         self.events = defaultdict(list)
-        self.buttons = defaultdict(list)
         self.services = _esphome_service_index(hass)
         for item in er.async_get(hass).entities.values():
             if _is_player(item):
@@ -208,11 +207,6 @@ class _Inventory:
                     self.satellites[item.device_id].append(item)
                 elif _is_rating_event(item):
                     self.events[item.device_id].append(item)
-                elif (
-                    item.domain == "button" and item.platform == MA
-                    and item.translation_key == "favorite_now_playing"
-                ):
-                    self.buttons[item.device_id].append(item)
 
     def sources(self):
         for device_id, satellites in self.satellites.items():
@@ -237,15 +231,6 @@ class _Inventory:
             if _satellite_available(self.hass.states.get(sat.entity_id), runtime) else {}
         )
         return True, event, actions
-
-    def button(self, item):
-        buttons = self.buttons.get(item.device_id, ())
-        if len(buttons) == 1:
-            button = buttons[0]
-            state = self.hass.states.get(button.entity_id)
-            if state is not None and state.state != STATE_UNAVAILABLE:
-                return button.id
-        return None
 
 
 def _like_update(hass, device_id, satellites):
@@ -291,7 +276,6 @@ def speakers(hass: HomeAssistant) -> list[dict]:
             **result,
             "pulsar": pulsar,
             "event": bool(state and state.state != STATE_UNAVAILABLE),
-            "button": bool(player and inventory.button(inventory.players[player][0])),
             "led": "led_show" in actions,
             "clock": "clock_show_face" in actions,
         })
@@ -347,19 +331,19 @@ class MusicSetup(Music):
                 sources[player].append((event, actions))
             elif event:
                 # Известный источник отказа может дать отклик даже без плеера.
-                stations.append(RatingStation(None, None, None, None, None, event.entity_id, actions))
+                stations.append(RatingStation(None, None, None, None, event.entity_id, actions))
         for item, device in inventory.players.values():
             matches = sources.get(item.id, ())
             if len(matches) > 1:
                 # Событие не выбирает плеер, но известная станция может показать отказ.
                 stations.extend(
-                    RatingStation(None, None, None, None, None, event.entity_id, actions)
+                    RatingStation(None, None, None, None, event.entity_id, actions)
                     for event, actions in matches if event
                 )
             event, actions = matches[0] if len(matches) == 1 else (None, {})
             stations.append(RatingStation(
                 item.id, item.entity_id, item.config_entry_id, _player_id(item, device),
-                inventory.button(item), event.entity_id if event else None, actions,
+                event.entity_id if event else None, actions,
             ))
         return stations
 

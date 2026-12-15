@@ -1,6 +1,7 @@
 """Погода в городе на изолированных HTTP-ответах поставщиков."""
 
 import asyncio
+import json
 from collections import defaultdict, deque
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
@@ -69,6 +70,7 @@ def _point(instant, temperature, *, hourly=None, six_hourly=None):
 class _Response:
     def __init__(self, body, status, headers, entered, release):
         self.body = body
+        self.content = self
         self.status = status
         self.headers = headers
         self.entered = entered
@@ -85,10 +87,10 @@ class _Response:
     async def __aexit__(self, *_):
         pass
 
-    async def json(self):
+    async def iter_chunked(self, size):
         if isinstance(self.body, ValueError):
             raise self.body
-        return self.body
+        yield json.dumps(self.body).encode()
 
 
 class _HTTP:
@@ -99,7 +101,8 @@ class _HTTP:
     def reply(self, url, body=None, *, status=200, headers=None, entered=None, release=None):
         self.responses[url].append(_Response(body, status, headers or {}, entered, release))
 
-    def get(self, url, *, params, timeout, headers=None):
+    def get(self, url, *, params, timeout, allow_redirects, headers=None):
+        assert not allow_redirects
         assert urlparse(url).scheme == "https"
         assert timeout.total == 4
         self.calls.append((url, params, headers))
@@ -265,7 +268,7 @@ async def test_hourly_keeps_actual_dst_hours_and_unshifted_sparse_columns(hass, 
         "time": [int((start + timedelta(hours=i)).timestamp()) for i in range(-1, length + 1)],
         "temperature_2m": [i for i in range(-1, length + 1)],
         "precipitation_probability": [100, 0, None, 65],
-        "precipitation": [0, float("nan"), 0],
+        "precipitation": [0, "NaN", 0],
         "wind_speed_10m": [0, False, 4],
         "weather_code": [0, 3, 56, 80],
     }})
@@ -327,6 +330,88 @@ async def test_malformed_forecast_parameters_do_not_fall_back(hass, http):
     http.reply(_OPEN, status=400)
     assert await CityWeather(hass).async_weather("Paris", "daily", 0, "en") == {"error": "unavailable"}
     assert [url for url, *_ in http.calls] == [_GEOCODING, _OPEN]
+
+
+@pytest.mark.parametrize("endpoint", [_GEOCODING, _OPEN])
+@pytest.mark.parametrize("retry_after,seconds", [("120", 120), ("date", 180), (None, 600)])
+async def test_open_meteo_429_pauses_only_the_limited_endpoint(hass, http, clock, endpoint, retry_after, seconds):
+    service = CityWeather(hass)
+    if retry_after == "date":
+        retry_after = format_datetime(clock[0] + timedelta(seconds=seconds), usegmt=True)
+    if endpoint == _OPEN:
+        http.reply(_GEOCODING, {"results": [_place()]})
+        http.reply(_MET, _series(_point(clock[0], 11)))
+    http.reply(endpoint, status=429, headers={"Retry-After": retry_after} if retry_after else {})
+    first = await service.async_weather("Paris", "current", 0, "en")
+    if endpoint == _OPEN:
+        assert first["source"] == "met_no"
+        assert first["rows"][0]["temperature"] == 11
+    else:
+        assert first == {"error": "unavailable"}
+
+    clock[0] += timedelta(seconds=seconds - 1)
+    if endpoint == _OPEN:
+        http.reply(_GEOCODING, {"results": [_place()]})
+        assert (await service.async_weather("Paris", "current", 0, "en"))["source"] == "met_no"
+        assert [url for url, *_ in http.calls] == [_GEOCODING, _OPEN, _MET, _GEOCODING]
+    else:
+        assert await service.async_weather("Paris", "current", 0, "en") == {"error": "unavailable"}
+        assert [url for url, *_ in http.calls] == [_GEOCODING]
+
+    clock[0] += timedelta(seconds=1)
+    http.reply(_GEOCODING, {"results": [_place()]})
+    http.reply(_OPEN, {"current": {"time": int(clock[0].timestamp()), "temperature_2m": 14}})
+    assert (await service.async_weather("Paris", "current", 0, "en"))["rows"][0]["temperature"] == 14
+
+
+@pytest.mark.parametrize("endpoint", [_GEOCODING, _OPEN])
+async def test_open_meteo_rejects_excess_in_flight_requests(hass, http, clock, endpoint):
+    service = CityWeather(hass)
+    release = asyncio.Event()
+    place = {"results": [_place()]}
+    forecast = {"current": {"time": int(clock[0].timestamp()), "temperature_2m": 14}}
+    pending = []
+    try:
+        for _ in range(2):
+            entered = asyncio.Event()
+            blocked = {"entered": entered, "release": release}
+            http.reply(_GEOCODING, place, **(blocked if endpoint == _GEOCODING else {}))
+            http.reply(_OPEN, forecast, **(blocked if endpoint == _OPEN else {}))
+            pending.append(asyncio.create_task(service.async_weather("Paris", "current", 0, "en")))
+            await asyncio.wait_for(entered.wait(), timeout=2)
+
+        before = len(http.calls)
+        if endpoint == _OPEN:
+            http.reply(_GEOCODING, place)
+            http.reply(_MET, _series(_point(clock[0], 11)))
+            result = await service.async_weather("Paris", "current", 0, "en")
+            assert result["source"] == "met_no"
+            assert result["rows"][0]["temperature"] == 11
+            assert [url for url, *_ in http.calls[before:]] == [_GEOCODING, _MET]
+        else:
+            assert await service.async_weather("Paris", "current", 0, "en") == {"error": "unavailable"}
+            assert not http.calls[before:]
+    finally:
+        release.set()
+        completed = await asyncio.gather(*pending)
+    assert [result["source"] for result in completed] == ["open_meteo", "open_meteo"]
+
+
+async def test_open_meteo_rate_limit_expires_after_one_minute(hass, http, monkeypatch):
+    tick = [0]
+    monkeypatch.setattr(city_weather, "monotonic", lambda: tick[0])
+    monkeypatch.setattr(city_weather, "_OPEN_METEO_REQUESTS_PER_MINUTE", 2)
+    service = CityWeather(hass)
+    for _ in range(2):
+        http.reply(_GEOCODING, {"results": []})
+        assert await service.async_weather("Paris", "current", 0, "en") == {"error": "city_not_found"}
+
+    tick[0] = 59
+    assert await service.async_weather("Paris", "current", 0, "en") == {"error": "unavailable"}
+    assert [url for url, *_ in http.calls] == [_GEOCODING, _GEOCODING]
+    tick[0] = 60
+    http.reply(_GEOCODING, {"results": []})
+    assert await service.async_weather("Paris", "current", 0, "en") == {"error": "city_not_found"}
 
 
 async def test_met_current_uses_nearest_real_point_and_missing_day_has_no_forecast(hass, http, clock):
@@ -509,10 +594,11 @@ async def test_met_request_cap_does_not_block_cached_data(hass, http, clock, mon
 
 
 async def test_met_cache_limit_evicts_expired_not_fresh(hass, http, clock, monkeypatch):
-    tick = iter(range(100))
-    monkeypatch.setattr(city_weather, "monotonic", lambda: next(tick))
+    tick = [0]
+    monkeypatch.setattr(city_weather, "monotonic", lambda: tick[0])
     service = CityWeather(hass)
     for i in range(32):
+        tick[0] = i
         http.fallback(_place(longitude=i))
         headers = {"Expires": format_datetime(clock[0] + timedelta(hours=1), usegmt=True)} if i else {}
         http.reply(_MET, _series(_point(clock[0], i)), headers=headers)

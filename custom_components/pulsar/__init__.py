@@ -31,23 +31,6 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     return True
 
 
-async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    if entry.minor_version < 2:
-        # Старые привязки и разрешения не включают автоматический выбор или доступ ИИ.
-        options = dict(entry.options)
-        for key in (
-            "music", "stations", "presets", "default_preset", "music_llm", "visual_feedback"
-        ):
-            options.pop(key, None)
-        if "music" in options.get("responses", {}):
-            responses = dict(options.pop("responses"))
-            del responses["music"]
-            if responses:
-                options["responses"] = responses
-        hass.config_entries.async_update_entry(entry, options=options, minor_version=2)
-    return True
-
-
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # HA меняет options до перезагрузки. Старый источник нельзя читать с новыми правами.
     entry.runtime_data = {"options": entry.options}
