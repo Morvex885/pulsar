@@ -5,11 +5,13 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use log::warn;
+use pulsar_core::i18n::{Language, language};
 use pulsar_core::{Timers, actors, model::Model};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, timeout_at};
 
 use crate::bus::{Bus, Candidate, close_pairing};
+use crate::messages as msg;
 use crate::pcm::{Event as PcmEvent, Probe as PcmProbe, Worker};
 use crate::policy::Policy;
 use crate::stock::{Ownership, Stock, plugin_present};
@@ -47,8 +49,30 @@ enum Cmd {
     Admit(u64),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BtFailure {
+    ClosePairing,
+    SetPairing,
+    PcmOutput,
+    StockPlayer,
+    Service,
+}
+
+impl BtFailure {
+    fn render(self, lang: Language) -> &'static str {
+        match self {
+            Self::ClosePairing => msg::failure_close_pairing(lang),
+            Self::SetPairing => msg::failure_set_pairing(lang),
+            Self::PcmOutput => msg::failure_pcm_output(lang),
+            Self::StockPlayer => msg::failure_stock_player(lang),
+            Self::Service => msg::failure_service(lang),
+        }
+    }
+}
+
 struct Shared {
     state: RefCell<BtState>,
+    failure: Cell<Option<BtFailure>>,
     requested: Cell<bool>,
     preempt_before: Cell<u64>,
     pcm: Worker,
@@ -68,9 +92,27 @@ pub struct BtHandle {
 
 impl BtHandle {
     pub fn state(&self) -> BtState {
+        self.state_in(language())
+    }
+
+    fn state_in(&self, lang: Language) -> BtState {
         let mut state = self.shared.state.borrow().clone();
+        if let Some(status) = self.error_status_in(lang) {
+            state.status = status;
+        }
         state.admitted &= self.shared.eligible(state.starts);
         state
+    }
+
+    pub fn error_status(&self) -> Option<String> {
+        self.error_status_in(language())
+    }
+
+    fn error_status_in(&self, lang: Language) -> Option<String> {
+        self.shared
+            .failure
+            .get()
+            .map(|failure| format!("error: {}", failure.render(lang)))
     }
 
     pub fn playing(&self) -> bool {
@@ -125,13 +167,13 @@ pub async fn probe(model: &'static Model) -> Result<BtProbe, String> {
     let deadline = Instant::now() + PROBE;
     let (stock, ownership) = match tokio::task::spawn_blocking(Stock::load).await {
         Ok(Ok(Some(station))) => station,
-        Ok(Ok(None)) => return Err("stock player handoff is not enabled by the supervisor".into()),
-        Ok(Err(e)) => return Err(format!("cannot verify stock ownership: {e}")),
-        Err(e) => return Err(format!("cannot inspect stock ownership: {e}")),
+        Ok(Ok(None)) => return Err(msg::handoff_disabled(language()).into()),
+        Ok(Err(e)) => return Err(msg::verify_ownership(language(), e).to_string()),
+        Err(e) => return Err(msg::inspect_ownership(language(), e).to_string()),
     };
     if ownership == Ownership::PendingRestore {
         actors::spawn_actor("bluetooth stock restore", retry_stock_restore(stock));
-        return Err("stock player ownership recovery is still pending".into());
+        return Err(msg::recovery_pending(language()).into());
     }
     let owned = ownership == Ownership::Owned;
     let mut bus = connect_bus(deadline).await;
@@ -144,25 +186,25 @@ pub async fn probe(model: &'static Model) -> Result<BtProbe, String> {
                 match timeout_at(deadline, launched.wait_ready()).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
-                        warn!("bluetooth: cannot verify PCM output: {e}");
+                        warn!("{}", msg::verify_pcm(language(), e));
                         launched.cancel(&pcm);
                     }
                     Err(_) => {
-                        warn!("bluetooth: PCM output probe timed out");
+                        warn!("{}", msg::pcm_probe_timeout(language()));
                         launched.cancel(&pcm);
                     }
                 }
                 // В том числе отменённый поток жив до возврата из ALSA.
                 probe = Some(launched);
             }
-            Err(e) => warn!("bluetooth: cannot start PCM worker: {e}"),
+            Err(e) => warn!("{}", msg::start_pcm(language(), e)),
         }
     }
     if !owned {
         let taken = match (&mut bus, probe.as_ref().is_some_and(PcmProbe::ready)) {
             (Some(bus), true) => match stock.take(deadline, stock_flags(bus, deadline)).await {
                 Ok(true) => Ok(()),
-                Ok(false) => Err("could not refresh the original BlueZ flags".into()),
+                Ok(false) => Err(msg::flags_refresh_failed(language()).into()),
                 Err(e) => {
                     if e.kind() != std::io::ErrorKind::WouldBlock {
                         // Init-скрипт мог остановить player прежде, чем вернуть ошибку.
@@ -171,11 +213,11 @@ pub async fn probe(model: &'static Model) -> Result<BtProbe, String> {
                             retry_stock_restore(stock.clone()),
                         );
                     }
-                    Err(format!("could not take stock player ownership: {e}"))
+                    Err(msg::take_ownership(language(), e).to_string())
                 }
             },
-            (None, _) => Err("incoming A2DP capability probe failed".into()),
-            (Some(_), false) => Err("PCM output was not ready during the startup probe".into()),
+            (None, _) => Err(msg::capability_failed(language()).into()),
+            (Some(_), false) => Err(msg::startup_pcm_unready(language()).into()),
         };
         if let Err(reason) = taken {
             if let Some(probe) = probe {
@@ -215,6 +257,7 @@ pub fn spawn(
     let (cmds, cmd_rx) = unbounded_channel();
     let shared = Rc::new(Shared {
         state: RefCell::new(BtState::default()),
+        failure: Cell::new(None),
         requested: Cell::new(enabled),
         preempt_before: Cell::new(0),
         pcm,
@@ -256,14 +299,11 @@ async fn stock_flags(bus: &mut Bus, deadline: Instant) -> Option<[bool; 2]> {
     match timeout_at(deadline, bus.settle()).await {
         Ok(Ok(())) => bus.flags(),
         Ok(Err(e)) => {
-            warn!(
-                "bluetooth: cannot refresh stock adapter flags: {}",
-                error_name(&e)
-            );
+            warn!("{}", msg::refresh_flags(language(), error_name(&e)));
             None
         }
         Err(_) => {
-            warn!("bluetooth: stock adapter flags probe timed out");
+            warn!("{}", msg::flags_timeout(language()));
             None
         }
     }
@@ -300,11 +340,11 @@ async fn connect_bus(deadline: Instant) -> Option<Bus> {
     {
         Ok(Ok(bus)) => bus,
         Ok(Err(e)) => {
-            warn!("bluetooth: capability probe: {}", error_name(&e));
+            warn!("{}", msg::capability_probe(language(), error_name(&e)));
             None
         }
         Err(_) => {
-            warn!("bluetooth: capability probe timed out");
+            warn!("{}", msg::capability_timeout(language()));
             None
         }
     }
@@ -321,7 +361,7 @@ async fn retry_stock_restore(stock: Stock) {
                 stock.restore().await
             } => match result {
                 Ok(()) => return,
-                Err(e) => warn!("bluetooth: cannot restore stock ownership: {e}"),
+                Err(e) => warn!("{}", msg::restore_ownership(language(), e)),
             },
         }
         retry_at = Instant::now() + RETRY;
@@ -515,8 +555,8 @@ struct Service {
     probe: Option<PcmProbe>,
     reject_at: HashMap<String, Instant>,
     pcm_generation: Option<u64>,
-    pcm_error: Option<&'static str>,
-    flag_error: Option<&'static str>,
+    pcm_error: Option<BtFailure>,
+    flag_error: Option<BtFailure>,
     visibility_target: Option<bool>,
     retry_at: Instant,
     enable_order: Option<u64>,
@@ -666,7 +706,10 @@ impl Service {
                 .and_then(|c| c.player)
             && let Err(e) = bus.avr(player, action.method()).await
         {
-            warn!("bluetooth: AVRCP {}: {}", action.method(), error_name(&e));
+            warn!(
+                "{}",
+                msg::avrcp_failure(language(), action.method(), error_name(&e))
+            );
         }
     }
 
@@ -710,13 +753,13 @@ impl Service {
             match timeout_at(Instant::now() + PROBE, close_pairing()).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
-                    warn!("bluetooth: close pairing: {}", error_name(&e));
-                    self.flag_error = Some("cannot close pairing flags");
+                    warn!("{}", msg::close_pairing(language(), error_name(&e)));
+                    self.flag_error = Some(BtFailure::ClosePairing);
                     return;
                 }
                 Err(_) => {
-                    warn!("bluetooth: close pairing timed out");
-                    self.flag_error = Some("cannot close pairing flags");
+                    warn!("{}", msg::close_pairing_timeout(language()));
+                    self.flag_error = Some(BtFailure::ClosePairing);
                     return;
                 }
             }
@@ -846,10 +889,10 @@ impl Service {
                 self.frames.idle();
             }
             PcmEvent::Failed(g, reason) if self.pcm_generation == Some(g) => {
-                warn!("bluetooth: PCM: {reason}");
+                warn!("{}", msg::pcm_failed(language(), reason));
                 self.pcm_generation = None;
                 self.pcm_ready = false;
-                self.pcm_error = Some("PCM output unavailable");
+                self.pcm_error = Some(BtFailure::PcmOutput);
                 // Восстановление выхода не делает старый поток новым источником.
                 self.policy.generation += 1;
                 self.frames
@@ -883,7 +926,7 @@ impl Service {
                     self.stock_ready = true;
                     self.retry_at = Instant::now();
                 }
-                Err(e) => warn!("bluetooth: cannot keep stock player stopped: {e}"),
+                Err(e) => warn!("{}", msg::keep_stopped(language(), e)),
             }
             return;
         }
@@ -910,7 +953,7 @@ impl Service {
         if self.probe.is_none() {
             match self.shared.pcm.launch(self.model) {
                 Ok(probe) => self.probe = Some(probe),
-                Err(e) => warn!("bluetooth: cannot start PCM worker: {e}"),
+                Err(e) => warn!("{}", msg::start_pcm(language(), e)),
             }
         }
         if visibility_needs_write(self.visibility_target, bus.flags(), open) {
@@ -918,8 +961,8 @@ impl Service {
             match bus.visibility(open).await {
                 Ok(()) => self.flag_error = None,
                 Err(e) => {
-                    warn!("bluetooth: pairing flags: {}", error_name(&e));
-                    self.flag_error = Some("cannot set pairing flags");
+                    warn!("{}", msg::pairing_flags(language(), error_name(&e)));
+                    self.flag_error = Some(BtFailure::SetPairing);
                 }
             }
         } else {
@@ -941,7 +984,7 @@ impl Service {
             self.reject_at
                 .insert(device.to_owned(), Instant::now() + RETRY);
             if let Err(e) = bus.disconnect(device).await {
-                warn!("bluetooth: DisconnectProfile: {}", error_name(&e));
+                warn!("{}", msg::disconnect_profile(language(), error_name(&e)));
             }
         }
         self.publish();
@@ -967,18 +1010,13 @@ impl Service {
         let error = self
             .pcm_error
             .or(self.flag_error)
-            .or_else(|| (!self.stock_ready).then_some("stock player not verified stopped"))
+            .or_else(|| (!self.stock_ready).then_some(BtFailure::StockPlayer))
+            .or_else(|| self.bus.is_none().then_some(BtFailure::Service))
             .or_else(|| {
-                self.bus
-                    .is_none()
-                    .then_some("Bluetooth service unavailable")
-            })
-            .or_else(|| {
-                (!self.probe.as_ref().is_some_and(PcmProbe::ready))
-                    .then_some("PCM output unavailable")
+                (!self.probe.as_ref().is_some_and(PcmProbe::ready)).then_some(BtFailure::PcmOutput)
             });
-        let status = if let Some(error) = error {
-            format!("error: {error}")
+        let status = if error.is_some() {
+            String::new()
         } else if let Some(c) = &c {
             let suffix = match self.policy.playback {
                 Some(Playback::Playing) => " (playing)",
@@ -1005,7 +1043,8 @@ impl Service {
             starts: ready.unwrap_or(old.starts),
             connection: c.and(self.policy.connection),
         };
-        if *old != next {
+        let error_changed = self.shared.failure.replace(error) != error;
+        if *old != next || error_changed {
             let connection = next.connection;
             *old = next;
             let _ = self.events.send(BtEvent::Changed { connection });
@@ -1044,7 +1083,7 @@ fn error_name(error: &zbus::Error) -> &str {
     match error {
         zbus::Error::MethodError(name, _, _) => name.as_str(),
         zbus::Error::Failure(reason) => reason.as_str(),
-        _ => "invalid reply or disconnected bus",
+        _ => msg::invalid_reply(language()),
     }
 }
 
@@ -1052,6 +1091,47 @@ fn error_name(error: &zbus::Error) -> &str {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn cached_failure_renders_without_changing_the_connection_or_pcm_admission() {
+        let (pcm, _) = Worker::new();
+        let (cmds, mut commands) = unbounded_channel();
+        let handle = BtHandle {
+            shared: Rc::new(Shared {
+                state: RefCell::new(BtState {
+                    enabled: true,
+                    status: "connected: Phone (playing)".into(),
+                    playback: Some(Playback::Playing),
+                    admitted: true,
+                    starts: 3,
+                    connection: Some(5),
+                    ..BtState::default()
+                }),
+                failure: Cell::new(Some(BtFailure::ClosePairing)),
+                requested: Cell::new(true),
+                preempt_before: Cell::new(2),
+                pcm,
+            }),
+            cmds,
+        };
+        let en = handle.state_in(Language::En);
+        let mut ru = handle.state_in(Language::Ru);
+        assert_eq!(en.status, "error: cannot close pairing flags");
+        assert_eq!(ru.status, "error: не удалось выключить режим сопряжения");
+        assert_eq!(handle.state_in(Language::En), en);
+        assert_eq!(
+            handle.error_status().as_deref(),
+            Some(handle.state().status.as_str())
+        );
+        ru.status.clone_from(&en.status);
+        assert_eq!(ru, en);
+        assert!(handle.playing());
+        assert!(commands.try_recv().is_err());
+
+        handle.shared.failure.set(None);
+        assert_eq!(handle.error_status(), None);
+        assert_eq!(handle.state().status, "connected: Phone (playing)");
+    }
 
     fn selected_policy() -> Policy {
         let mut policy = Policy::restore(true, BTreeSet::from(["phone".into()]));

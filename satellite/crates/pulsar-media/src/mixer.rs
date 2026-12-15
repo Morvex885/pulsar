@@ -9,8 +9,11 @@
 
 use log::{debug, error, info};
 use pulsar_alsa::{Ctl, Pcm, Stream};
+use pulsar_core::i18n::language;
 use pulsar_core::model::Model;
 use pulsar_core::volume::{clamp_unit, from_raw, to_raw};
+
+use crate::messages;
 
 const MASTER: &str = "Master Playback Volume";
 
@@ -37,13 +40,16 @@ impl Mixer {
             muted: false,
         };
         if model.software_volume {
-            info!("mixer: software volume");
+            info!("{}", messages::mixer_software(language()));
             return mixer;
         }
         let ctl = match Ctl::open("hw:0") {
             Ok(ctl) => ctl,
             Err(rc) => {
-                error!("mixer: snd_ctl_open hw:0: {}", pulsar_alsa::strerror(rc));
+                error!(
+                    "{}",
+                    messages::mixer_open(language(), pulsar_alsa::strerror(rc))
+                );
                 return mixer;
             }
         };
@@ -51,7 +57,7 @@ impl Mixer {
             // Однократное открытие PCM со softvol создаёт регулятор.
             drop(Pcm::open(model.master_pcm, Stream::Playback, true));
             if !ctl.mixer_exists(MASTER) {
-                error!("mixer: control '{MASTER}' not found");
+                error!("{}", messages::mixer_missing_control(language(), MASTER));
                 return mixer;
             }
         }
@@ -59,7 +65,7 @@ impl Mixer {
             if raw > 0 {
                 mixer.volume = from_raw(model, raw);
             }
-            info!("mixer: master raw={raw} -> volume {:.2}", mixer.volume);
+            info!("{}", messages::mixer_master(language(), raw, mixer.volume));
         }
         mixer.ctl = Some(ctl);
         mixer
@@ -98,11 +104,13 @@ impl Mixer {
             to_raw(self.model, self.volume)
         };
         match ctl.write_integers(MASTER, &[raw, raw]) {
-            Err(rc) => error!("mixer: write {raw}: {}", pulsar_alsa::strerror(rc)),
+            Err(rc) => error!(
+                "{}",
+                messages::mixer_write(language(), raw, pulsar_alsa::strerror(rc))
+            ),
             Ok(()) => debug!(
-                "mixer: volume {:.2} muted={} -> raw {raw}",
-                self.volume,
-                i32::from(self.muted)
+                "{}",
+                messages::mixer_volume(language(), self.volume, i32::from(self.muted), raw)
             ),
         }
     }

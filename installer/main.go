@@ -17,35 +17,6 @@ const (
 	rkPath  = "/data/quasar/rootkeeper.sh"
 )
 
-const usage = `pulsar-install: finds rooted Yandex Stations on the local network and installs or updates pulsar.
-
-  pulsar-install [--list] [--scan] [--ssh] [--no-enable] [--yes] [ip[:port] ...]
-
-Without addresses: finds Yandex Stations via mDNS or, with --scan, by scanning the /24
-of the default-route interface for adb (port 5555); connects, identifies the model and offers
-the supported, rooted stations found. Per station:
-- copies the daemon + scripts to /data/pulsar (scripts via .new + mv; when the binary
-  differs from the installed one, the installed one is kept as .prev; an identical one is not
-  copied and leaves .prev alone);
-- --ssh also installs dropbear (static build from ssh/build.sh) to /data/dropbear;
-- writes /etc/init.d/S99zpulsar, which starts pulsar (and dropbear, if installed) at boot after the
-  firmware's quasar script; / is remounted read-write only for this write, and not at all when the
-  file is already current. Not written when the root filesystem is protected (dm-verity /
-  device-mapper, /etc not on it): pulsar then does not start by itself after a reboot (exit status 1
-  unless an older hook still starts it);
-- then removes the boot hook lines older versions added to /data/quasar/rootkeeper.sh (backup:
-  rootkeeper.sh.bak-<timestamp>), leaving the rest of the file as is, and shows the diff;
-- enables the satellite (stops the Yandex stack) unless --no-enable; an already running
-  satellite is restarted with the new binary and, after ~10 s, checked (process alive, no crash
-  report in the log); on failure the previous binary is put back (asked, or automatic with --yes).
-In a repository checkout (satellite/Makefile present) the daemon is built first
-(make; ssh/build.sh for --ssh). Outside /data only /etc/init.d/S99zpulsar is written. Re-running is safe.
-adb: from PATH, else platform-tools/ next to the installer, else downloaded there
-from dl.google.com (Android SDK Platform-Tools 37.0.1; Google's terms apply).
---list only shows what was found; --yes installs to every station found without asking.
---scan may reach other Android devices on the network, which can show an adb authorization prompt.
-`
-
 type options struct {
 	ssh, noEnable, yes, list, scan bool
 	targets                        []string
@@ -83,7 +54,7 @@ func parseArgs(args []string) (options, error) {
 		case a == "-h" || a == "--help":
 			return o, errHelp
 		case strings.HasPrefix(a, "-"):
-			return o, fmt.Errorf("unknown option %s", a)
+			return o, errors.New(tr("unknown_option", a))
 		case strings.Contains(a, ":"):
 			o.targets = append(o.targets, a)
 		default:
@@ -118,24 +89,46 @@ func findRoot() (string, error) {
 			d = p
 		}
 	}
-	return "", errors.New("payload not found: run pulsar-install from the unpacked release archive or inside the repository")
+	return "", errors.New(tr("payload_missing"))
 }
 
-// readLine prints prompt on stderr and returns the trimmed answer ("" on EOF).
-func readLine(prompt string) string {
+func readLine(prompt string) (string, error) {
 	fmt.Fprint(os.Stderr, prompt)
 	l, err := stdin.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return ""
+	answer := strings.TrimSpace(l)
+	if errors.Is(err, io.EOF) && answer != "" {
+		return answer, nil
 	}
-	return strings.TrimSpace(l)
+	return answer, err
+}
+
+func chooseStations(answer string, stations []station) ([]station, error) {
+	switch strings.ToLower(answer) {
+	case "a", "all", "все", "всё":
+		return stations, nil
+	}
+	var chosen []station
+	for _, n := range strings.Fields(answer) {
+		i, err := strconv.Atoi(n)
+		if err != nil || n[0] < '0' || n[0] > '9' || i < 1 || i > len(stations) {
+			return nil, errors.New(tr("bad_choice", n))
+		}
+		chosen = append(chosen, stations[i-1])
+	}
+	return chosen, nil
 }
 
 func run() int {
+	lang, args, valid := languageArgs(os.Args[1:], os.Getenv("PULSAR_LANG"))
+	installerLanguage = lang
+	if !valid {
+		fmt.Fprintln(os.Stderr, tr("invalid_language_option", languageChoices()))
+		return 1
+	}
 	var err error
-	if opts, err = parseArgs(os.Args[1:]); err != nil {
+	if opts, err = parseArgs(args); err != nil {
 		if err == errHelp {
-			fmt.Print(usage)
+			fmt.Print(tr("usage", languageChoices()))
 			return 0
 		}
 		fmt.Fprintln(os.Stderr, err)
@@ -152,7 +145,7 @@ func run() int {
 		return 1
 	}
 
-	fmt.Println("== looking for stations")
+	fmt.Println(tr("looking_for_stations"))
 	seen := map[string]bool{}
 	targets := opts.targets
 	if len(targets) == 0 {
@@ -180,7 +173,7 @@ func run() int {
 		probe(s, ours)
 	}
 	if len(found) == 0 {
-		fmt.Println("no supported rooted station found")
+		fmt.Println(tr("no_stations"))
 		return 1
 	}
 	if opts.list {
@@ -191,22 +184,21 @@ func run() int {
 	if opts.yes {
 		chosen = found
 	} else {
-		ans := readLine("install to which? (numbers separated by spaces, a = all, Enter = cancel): ")
-		if ans == "a" {
-			chosen = found
-		} else {
-			for _, n := range strings.Fields(ans) {
-				i, err := strconv.Atoi(n)
-				if err != nil || n[0] < '0' || n[0] > '9' || i < 1 || i > len(found) {
-					fmt.Fprintf(os.Stderr, "bad choice: %s\n", n)
-					return 1
-				}
-				chosen = append(chosen, found[i-1])
+		ans, err := readLine(tr("choose_stations"))
+		if err != nil && !errors.Is(err, io.EOF) {
+			fmt.Fprintln(os.Stderr, tr("input_error", err))
+			return 1
+		}
+		if err == nil {
+			chosen, err = chooseStations(ans, found)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
 			}
 		}
 	}
 	if len(chosen) == 0 {
-		fmt.Println("nothing to do")
+		fmt.Println(tr("nothing_to_do"))
 		return 0
 	}
 
@@ -222,7 +214,7 @@ func run() int {
 		}
 	}
 	if len(notes) > 0 {
-		fmt.Println("== autostart summary")
+		fmt.Println(tr("autostart_summary"))
 		for _, n := range notes {
 			fmt.Println(n)
 		}

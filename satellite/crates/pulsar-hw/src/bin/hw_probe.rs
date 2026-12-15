@@ -13,6 +13,7 @@
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::io::Write as _;
 use std::os::unix::fs::FileExt as _;
@@ -21,25 +22,28 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use pulsar_clock::ClockHandle;
+use pulsar_core::i18n::{init_from_env, language};
 use pulsar_core::model::{LedLayout, LedStrip, Model};
 use pulsar_core::{AmbientDimmer, ClockShot, MusicFrame, UiState, actors};
 use pulsar_hw::{Button, InputEvent, LedsHandle, Press, Rgb};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::LocalSet;
 
-const USAGE: &str = "usage: hw_probe leds [state_ms=2000] | input [seconds=15] | \
-                     clock [state_ms=2000] | light [seconds=10] | \
-                     all [input_seconds=15] [state_ms=2000]";
+#[path = "../probe_messages.rs"]
+mod messages;
+
+use messages as msg;
 
 /// Output byte of a full-brightness channel without ambient dimming: 255 x the 80 % cap.
 const FULL_FB: u8 = 204;
 
 /// stdout without panicking on a closed pipe.
-fn say(line: &str) {
+fn say(line: impl std::fmt::Display) {
     let _ = writeln!(std::io::stdout(), "{line}");
 }
 
 fn main() -> ExitCode {
+    init_from_env();
     pulsar_core::init_logger();
     pulsar_core::add_own_target(module_path!());
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -53,7 +57,7 @@ fn main() -> ExitCode {
         _ => (None, None),
     };
     let (Some(a), Some(b)) = (a, b) else {
-        eprintln!("{USAGE}");
+        eprintln!("{}", msg::usage(language()));
         return ExitCode::from(2);
     };
     let Some(model) = pulsar_core::model::detect_model() else {
@@ -66,7 +70,7 @@ fn main() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("tokio runtime: {e}");
+            eprintln!("{}", msg::runtime(language(), e));
             return ExitCode::FAILURE;
         }
     };
@@ -115,13 +119,13 @@ fn rgb_values(model: &Model, s: &LedStrip, i: i32) -> [i32; 3] {
 }
 
 /// Every LED of a short ring, every third of the Midi's; the first logo LED.
-fn ring_dump(model: &Model) -> String {
+fn ring_dump(model: &Model) -> Cow<'static, str> {
     if !model.ring.i2c_dev.is_empty() {
-        return "i2c (no read-back)".to_owned();
+        return msg::i2c_no_read(language()).into();
     }
     if model.led_prefix.is_empty() {
         // Нет поканальных sysfs-светодиодов (Станция 2): отсутствующие файлы читались бы как 0.
-        return "no sysfs LEDs".to_owned();
+        return msg::no_sysfs(language()).into();
     }
     let hex = |v: [i32; 3]| format!("{:02x}{:02x}{:02x}", v[0], v[1], v[2]);
     let step = if model.ring.count > 6 { 3 } else { 1 };
@@ -132,7 +136,7 @@ fn ring_dump(model: &Model) -> String {
     if model.logo.count > 0 {
         s += &format!("logo0:{}", hex(rgb_values(model, &model.logo, 0)));
     }
-    s
+    s.into()
 }
 
 /// Яркость в sysfs для байта фреймбуфера по каналу. led_ring_fb Лайт 2 масштабирует каждый канал
@@ -212,8 +216,9 @@ fn strip_fb(s: &LedStrip) -> Option<Vec<[u8; 3]>> {
 /// поканальных sysfs-светодиодов (`led_prefix` пуст, Станция 2) проверяется только framebuffer:
 /// отсутствующие файлы яркости читались бы как 0; если и framebuffer не годится — FAIL.
 fn check_strip(model: &Model, s: &LedStrip, what: &str, fb: [u8; 3]) -> bool {
+    let lang = language();
     if !s.i2c_dev.is_empty() {
-        say(&format!("   check {what}: I²C ring has no read-back, SKIP"));
+        say(msg::check_i2c(lang, what));
         return true;
     }
     // pulsar-hw uses the framebuffers only if the ring's and the logo's both qualify.
@@ -230,41 +235,42 @@ fn check_strip(model: &Model, s: &LedStrip, what: &str, fb: [u8; 3]) -> bool {
             ok &= v.iter().zip(want).all(|(g, w)| (g - w).abs() <= 3);
             got += &format!(" {},{},{}", v[0], v[1], v[2]);
         }
-    } else {
-        got = " (no sysfs LEDs)".to_owned();
     }
+    let got = if sysfs {
+        &got
+    } else {
+        msg::no_sysfs_values(lang)
+    };
     let fb_state = if !fb_output {
         if sysfs {
-            "fb not checked (sysfs output)".to_owned()
+            Cow::Borrowed(msg::fb_skipped_sysfs(lang))
         } else {
             // У панели без sysfs-светодиодов framebuffer — единственный проверяемый вывод:
             // если и он недоступен, панель не проверена и это ошибка, а не PASS.
             ok = false;
-            "fb not checked (no sysfs LEDs)".to_owned()
+            Cow::Borrowed(msg::fb_skipped_no_sysfs(lang))
         }
     } else {
         match strip_fb(s) {
-            Some(px) if px.iter().all(|p| *p == fb) => "fb ok".to_owned(),
+            Some(px) if px.iter().all(|p| *p == fb) => Cow::Borrowed(msg::fb_ok(lang)),
             Some(px) => {
                 ok = false;
-                format!("fb differs: {px:?}")
+                Cow::Owned(msg::fb_diff(lang, px).to_string())
             }
             None => {
                 ok = false;
-                "fb not readable".to_owned()
+                Cow::Borrowed(msg::fb_unreadable(lang))
             }
         }
     };
-    say(&format!(
-        "   check {what} ({}): fb {},{},{} {fb_state}; sysfs want {},{},{} got{got}: {}",
-        s.sysfs_kind,
-        fb[0],
-        fb[1],
-        fb[2],
-        want[0],
-        want[1],
-        want[2],
-        if ok { "PASS" } else { "FAIL" }
+    say(msg::check_strip(
+        lang,
+        format_args!("{what} ({})", s.sysfs_kind),
+        format_args!("{},{},{}", fb[0], fb[1], fb[2]),
+        &fb_state,
+        format_args!("{},{},{}", want[0], want[1], want[2]),
+        got,
+        if ok { "PASS" } else { "FAIL" },
     ));
     ok
 }
@@ -275,10 +281,7 @@ fn fb_rate(model: &Model) {
         return;
     }
     let Some(bytes_per_px) = fb_bytes_per_pixel(ring) else {
-        say(&format!(
-            "{}: unknown pixel format, skipping write benchmark",
-            ring.fb_dev
-        ));
+        say(msg::fb_unknown_format(language(), ring.fb_dev));
         return;
     };
     let Ok(fb) = std::fs::OpenOptions::new()
@@ -294,23 +297,19 @@ fn fb_rate(model: &Model) {
         match fb.write_at(&zero, 0) {
             Ok(n) if n == zero.len() => {}
             Ok(n) => {
-                say(&format!(
-                    "{}: short frame write ({n}/{})",
-                    ring.fb_dev,
-                    zero.len()
-                ));
+                say(msg::fb_short_write(language(), ring.fb_dev, n, zero.len()));
                 return;
             }
             Err(e) => {
-                say(&format!("{}: frame write failed: {e}", ring.fb_dev));
+                say(msg::fb_write_failed(language(), ring.fb_dev, e));
                 return;
             }
         }
     }
-    say(&format!(
-        "{}: 100 frame writes in {} ms",
+    say(msg::fb_rate(
+        language(),
         ring.fb_dev,
-        t0.elapsed().as_millis()
+        t0.elapsed().as_millis(),
     ));
 }
 
@@ -318,7 +317,7 @@ fn fb_rate(model: &Model) {
 type ClockCheck = Box<dyn Fn(&Model) -> bool>;
 
 struct Step {
-    name: String,
+    name: Cow<'static, str>,
     run: Box<dyn Fn()>,
     /// Ring colour checked at the 3/4 dump.
     check: Option<[u8; 3]>,
@@ -327,7 +326,7 @@ struct Step {
     half_check: Option<ClockCheck>,
 }
 
-fn step(name: impl Into<String>, run: impl Fn() + 'static) -> Step {
+fn step(name: impl Into<Cow<'static, str>>, run: impl Fn() + 'static) -> Step {
     Step {
         name: name.into(),
         run: Box::new(run),
@@ -377,6 +376,7 @@ fn feed_music(
 }
 
 fn led_steps(leds: &LedsHandle, music: &Rc<Cell<bool>>, model: &Model) -> Vec<Step> {
+    let lang = language();
     let l = leds.clone();
     let st = move |s: UiState| {
         let l = l.clone();
@@ -388,19 +388,16 @@ fn led_steps(leds: &LedsHandle, music: &Rc<Cell<bool>>, model: &Model) -> Vec<St
         step("SPEAKING", st(UiState::Speaking)),
         step("ERROR", st(UiState::Error)),
         // IDLE during the error is ignored: it runs its 3.54 s to the end, then the ring is off.
-        step(
-            "IDLE requested during ERROR (off once it ends)",
-            st(UiState::Idle),
-        ),
+        step(msg::idle_during_error(lang), st(UiState::Idle)),
         step("TIMER_RING", st(UiState::TimerRing)),
     ];
     let l = leds.clone();
-    steps.push(step("IDLE, mic muted", move || {
+    steps.push(step(msg::idle_muted(lang), move || {
         l.set_ui_state(UiState::Idle);
         l.set_muted(true);
     }));
     let l = leds.clone();
-    steps.push(step("mic unmuted", move || l.set_muted(false)));
+    steps.push(step(msg::unmuted(lang), move || l.set_muted(false)));
     for &e in pulsar_hw::effect_names(model.led_layout) {
         const WHITE: [&str; 7] = [
             "Rainbow",
@@ -425,13 +422,13 @@ fn led_steps(leds: &LedsHandle, music: &Rc<Cell<bool>>, model: &Model) -> Vec<St
             }
         };
         let l = leds.clone();
-        steps.push(step(format!("IDLE user {e}"), move || {
+        steps.push(step(msg::user_effect(lang, e).to_string(), move || {
             l.set_ui_state(UiState::Idle);
             l.set_user_light(true, col, 0.6, e.to_owned(), 0);
         }));
     }
     let l = leds.clone();
-    let mut red = step("solid red, full brightness", move || {
+    let mut red = step(msg::solid_red(lang), move || {
         l.set_user_light(true, Rgb { r: 255, g: 0, b: 0 }, 1.0, String::new(), 0);
     });
     red.check = Some([FULL_FB, 0, 0]);
@@ -442,11 +439,11 @@ fn led_steps(leds: &LedsHandle, music: &Rc<Cell<bool>>, model: &Model) -> Vec<St
         LedLayout::Ring => "Comet",
         LedLayout::Station2Panel => "Radar",
     };
-    steps.push(step(format!("led_show {show} green 3 s"), move || {
+    steps.push(step(msg::led_show(lang, show).to_string(), move || {
         l.show_temporary(show.into(), Rgb { r: 0, g: 255, b: 0 }, 3);
     }));
     let l = leds.clone();
-    steps.push(step("show_volume 0.2 (user light off)", move || {
+    steps.push(step(msg::volume_light_off(lang), move || {
         l.clear_temporary();
         l.set_user_light(false, Rgb { r: 0, g: 0, b: 0 }, 0.0, String::new(), 0);
         l.show_volume(0.2);
@@ -460,7 +457,7 @@ fn led_steps(leds: &LedsHandle, music: &Rc<Cell<bool>>, model: &Model) -> Vec<St
     for &style in &pulsar_hw::music_styles()[2..] {
         let l = leds.clone();
         let m = Rc::clone(music);
-        steps.push(step(format!("music {style}"), move || {
+        steps.push(step(msg::music(lang, style).to_string(), move || {
             m.set(true);
             l.set_media_playing(true);
             l.set_music_style(style.to_owned());
@@ -468,7 +465,8 @@ fn led_steps(leds: &LedsHandle, music: &Rc<Cell<bool>>, model: &Model) -> Vec<St
     }
     if let Some(c) = pulsar_hw::case_colors().into_iter().next() {
         let l = leds.clone();
-        steps.push(step(format!("solid white, case colour {c}"), move || {
+        let name = msg::solid_white(lang, &c).to_string();
+        steps.push(step(name, move || {
             l.set_media_playing(false);
             l.set_user_light(
                 true,
@@ -486,7 +484,7 @@ fn led_steps(leds: &LedsHandle, music: &Rc<Cell<bool>>, model: &Model) -> Vec<St
     }
     let l = leds.clone();
     let m = Rc::clone(music);
-    steps.push(step("music off, light off, no case colour", move || {
+    steps.push(step(msg::led_reset(lang), move || {
         m.set(false);
         l.set_media_playing(false);
         l.set_user_light(false, Rgb { r: 0, g: 0, b: 0 }, 0.0, String::new(), 0);
@@ -494,14 +492,12 @@ fn led_steps(leds: &LedsHandle, music: &Rc<Cell<bool>>, model: &Model) -> Vec<St
     }));
     // Shown above the lamp and music for 15 s: last of the LED steps.
     let l = leds.clone();
-    steps.push(step("timer started (15 s)", move || l.show_timer_started()));
+    steps.push(step(msg::led_timer(lang), move || l.show_timer_started()));
     // The 600 ms mute sweep shows over the countdown, which then goes on (green at the dumps).
     let l = leds.clone();
-    steps.push(step("mic muted during the countdown", move || {
-        l.set_muted(true)
-    }));
+    steps.push(step(msg::countdown_muted(lang), move || l.set_muted(true)));
     let l = leds.clone();
-    steps.push(step("mic unmuted during the countdown", move || {
+    steps.push(step(msg::countdown_unmuted(lang), move || {
         l.set_muted(false);
     }));
     steps
@@ -525,25 +521,25 @@ async fn run_steps(model: &Model, steps: Vec<Step>, state_ms: u64, dumps: Dumps)
         let start = i * state_ms;
         end = start + state_ms;
         at(start).await;
-        say(&format!("== {}", s.name));
+        say(format_args!("== {}", s.name));
         (s.run)();
         at(start + state_ms / 2).await;
         if dumps.ring {
-            say(&format!("   ring {}", ring_dump(model)));
+            say(format_args!("   ring {}", ring_dump(model)));
         }
         if dumps.clock {
-            say(&format!("   clock {}", clock_dump(model)));
-            say(&format!("   values {}", clock_values(model)));
+            say(format_args!("   clock {}", clock_dump(model)));
+            say(format_args!("   values {}", clock_values(model)));
         }
         if let Some(check) = &s.half_check {
             ok &= check(model);
         }
         at(start + state_ms * 3 / 4).await;
         if dumps.ring {
-            say(&format!("   ring {}", ring_dump(model)));
+            say(format_args!("   ring {}", ring_dump(model)));
         }
         if dumps.clock {
-            say(&format!("   values {}", clock_values(model)));
+            say(format_args!("   values {}", clock_values(model)));
         }
         if let Some(fb) = s.check {
             ok &= check_strip(model, &model.ring, &s.name, fb);
@@ -559,11 +555,13 @@ async fn run_steps(model: &Model, steps: Vec<Step>, state_ms: u64, dumps: Dumps)
 /// After the LED steps: every handle gone, the actor turns the ring and logo off.
 async fn leds_off_after_exit(model: &Model) -> bool {
     let stopped = actors::join_all(Duration::from_secs(3)).await;
-    say(&format!("== exit (actors stopped: {stopped})"));
-    say(&format!("   ring {}", ring_dump(model)));
-    let mut off = check_strip(model, &model.ring, "off after exit", [0; 3]);
+    let lang = language();
+    say(msg::exit(lang, stopped));
+    say(format_args!("   ring {}", ring_dump(model)));
+    let what = msg::off_after_exit(lang);
+    let mut off = check_strip(model, &model.ring, what, [0; 3]);
     if model.logo.count > 0 {
-        off &= check_strip(model, &model.logo, "off after exit", [0; 3]);
+        off &= check_strip(model, &model.logo, what, [0; 3]);
     }
     off && stopped
 }
@@ -597,16 +595,17 @@ async fn leds(model: &'static Model, state_ms: u64) -> bool {
 
 async fn input(model: &'static Model, seconds: u64) -> bool {
     let (input, rx) = pulsar_hw::spawn_input(model);
-    say(&format!(
+    say(format_args!(
         "open: input={} hw_muted={}",
         u8::from(input.is_available()),
         u8::from(input.hw_muted())
     ));
-    say(&format!(
-        "== monitoring input for {seconds} s (press buttons, toggle mute)"
-    ));
+    say(msg::monitor_input(language(), seconds));
     monitor(Some(rx), None, seconds).await;
-    say(&format!("final hw_muted={}", u8::from(input.hw_muted())));
+    say(format_args!(
+        "final hw_muted={}",
+        u8::from(input.hw_muted())
+    ));
     input.is_available()
 }
 
@@ -630,10 +629,10 @@ async fn monitor(
                         Button::VolumeDown => "VOLUME_DOWN",
                     };
                     let p = if p == Press::Long { "LONG" } else { "SHORT" };
-                    say(&format!("BUTTON {b} {p}"));
+                    say(format_args!("BUTTON {b} {p}"));
                 }
-                Some(InputEvent::Mute(m)) => say(&format!("MUTE {}", if m { "on" } else { "off" })),
-                Some(InputEvent::MuteSync(m)) => say(&format!("MUTE_SYNC {}", if m { "on" } else { "off" })),
+                Some(InputEvent::Mute(m)) => say(format_args!("MUTE {}", if m { "on" } else { "off" })),
+                Some(InputEvent::MuteSync(m)) => say(format_args!("MUTE_SYNC {}", if m { "on" } else { "off" })),
                 Some(InputEvent::MuteToggle) => say("MUTE_TOGGLE"),
                 Some(InputEvent::BluetoothPairing) => say("BLUETOOTH_PAIRING"),
                 Some(InputEvent::PlayPause) => say("PLAY_PAUSE"),
@@ -642,7 +641,7 @@ async fn monitor(
             lux = async { light.as_mut()?.recv().await }, if light.is_some() => match lux {
                 Some(lux) => {
                     readings += 1;
-                    say(&format!("lux {lux:.2}"));
+                    say(format_args!("lux {lux:.2}"));
                 }
                 None => light = None,
             },
@@ -751,15 +750,23 @@ fn utc_hhmm(secs: u64) -> [u8; 4] {
     [FONT[h / 10], FONT[h % 10], FONT[m / 10], FONT[m % 10]]
 }
 
-fn expect_masks(model: &Model, what: &str, want: &[[u8; 4]]) -> bool {
-    let (masks, colon) = clock_masks(model);
-    let ok = want.contains(&masks);
-    say(&format!(
-        "   check {what}: [{}] {}",
-        masks_str(masks, colon),
-        if ok { "ok" } else { "FAILED" }
+fn clock_check_result(ok: bool) -> &'static str {
+    if ok { "ok" } else { "FAILED" }
+}
+
+fn say_clock_check(what: &str, masks: [u8; 4], colon: bool, ok: bool) -> bool {
+    say(msg::check_masks(
+        language(),
+        what,
+        &masks_str(masks, colon),
+        clock_check_result(ok),
     ));
     ok
+}
+
+fn expect_masks(model: &Model, what: &str, want: &[[u8; 4]]) -> bool {
+    let (masks, colon) = clock_masks(model);
+    say_clock_check(what, masks, colon, want.contains(&masks))
 }
 
 fn expect_time(model: &Model) -> bool {
@@ -769,41 +776,39 @@ fn expect_time(model: &Model) -> bool {
     // The minute may have turned between the refresh and the readback.
     let want = [utc_hhmm(now), utc_hhmm(now - 60)];
     if std::env::var_os("TZ").is_none() {
-        return expect_masks(model, "time (UTC)", &want);
+        return expect_masks(model, msg::time_utc(language()), &want);
     }
     // Local time under TZ: only the minutes are compared (zone offsets are whole hours or
     // half hours; a half-hour zone fails here, so run without TZ).
     let (masks, colon) = clock_masks(model);
     let ok = want.iter().any(|w| w[2..] == masks[2..]);
-    say(&format!(
-        "   check time (TZ set, minutes only): [{}] {}",
-        masks_str(masks, colon),
-        if ok { "ok" } else { "FAILED" }
-    ));
-    ok
+    say_clock_check(msg::time_tz(language()), masks, colon, ok)
 }
 
 fn expect_dark(model: &Model) -> bool {
     let (masks, colon) = clock_masks(model);
     let ok = masks == [0; 4] && !colon;
-    say(&format!(
-        "   check dark: [{}] {}",
-        masks_str(masks, colon),
-        if ok { "ok" } else { "FAILED" }
-    ));
-    ok
+    say_clock_check(msg::dark(language()), masks, colon, ok)
 }
 
 /// Output level the clock applies for brightness 1 and `ambient`: chip current on the Midi,
 /// value of every lit segment on the Lite 2.
 fn expect_level(model: &Model, ambient: f32) -> bool {
     let want = ((255.0 * ambient).round() as i32).clamp(2, 255);
-    let (got, ok) = if model.clock_chip_current {
+    let lang = language();
+    if model.clock_chip_current {
         let cur: Vec<i32> = MIDI_CURRENT
             .iter()
             .map(|p| read_trimmed(p).and_then(|v| v.parse().ok()).unwrap_or(-1))
             .collect();
-        (format!("current {cur:?}"), cur.iter().all(|&c| c == want))
+        let ok = cur.iter().all(|&c| c == want);
+        say(msg::check_level(
+            lang,
+            want,
+            msg::clock_current(lang, cur),
+            clock_check_result(ok),
+        ));
+        ok
     } else {
         let lit: Vec<i32> = (0..4)
             .flat_map(|d| (0..7).map(move |s| (d, s)))
@@ -811,13 +816,14 @@ fn expect_level(model: &Model, ambient: f32) -> bool {
             .filter(|&v| v > 0)
             .collect();
         let ok = !lit.is_empty() && lit.iter().all(|&v| v == want);
-        (format!("lit segments {lit:?}"), ok)
-    };
-    say(&format!(
-        "   check level {want}: {got} {}",
-        if ok { "ok" } else { "FAILED" }
-    ));
-    ok
+        say(msg::check_level(
+            lang,
+            want,
+            msg::lit_segments(lang, lit),
+            clock_check_result(ok),
+        ));
+        ok
+    }
 }
 
 fn with_check(mut s: Step, check: impl Fn(&Model) -> bool + 'static) -> Step {
@@ -832,6 +838,7 @@ fn with_half_check(mut s: Step, check: impl Fn(&Model) -> bool + 'static) -> Ste
 
 /// The C++ probe's clock steps, plus text, face and code read back.
 fn clock_steps(clock: &ClockHandle, music: &Rc<Cell<bool>>, leds: Option<LedsHandle>) -> Vec<Step> {
+    let lang = language();
     // The levels the clock reaches for lux 0, 10, 1000 at brightness 1 (same smoothing).
     let mut dim = AmbientDimmer::new();
     let ambient: Vec<f32> = [0.0, 10.0, 1000.0]
@@ -847,24 +854,27 @@ fn clock_steps(clock: &ClockHandle, music: &Rc<Cell<bool>>, leds: Option<LedsHan
         move || c.set_ui_state(s)
     };
     let mut steps = Vec::new();
-    steps.push(with_check(step("clock time", || {}), expect_time));
-    steps.push(with_check(step("clock level at start", || {}), |m| {
+    steps.push(with_check(step(msg::clock_time(lang), || {}), expect_time));
+    steps.push(with_check(step(msg::clock_first_level(lang), || {}), |m| {
         expect_level(m, 1.0)
     }));
     let c = clock.clone();
     // Shown 1.5 s: checked at 1/2 of the slot.
     steps.push(with_half_check(
-        step("clock flash_number 42", move || c.flash_number(42)),
+        step(
+            msg::clock_state(lang, "flash_number 42").to_string(),
+            move || c.flash_number(42),
+        ),
         |m| expect_masks(m, "42", &[[0, 0, FONT[4], FONT[2]]]),
     ));
     let c = clock.clone();
-    steps.push(step("clock set_timer 125 s", move || {
+    steps.push(step(msg::clock_set_timer(lang), move || {
         c.set_timer(125_000, true)
     }));
     let c = clock.clone();
     let a = ambient[0];
     steps.push(with_check(
-        step("clock timer cleared, brightness 1.0 lux 0", move || {
+        step(msg::clock_timer_cleared(lang), move || {
             c.set_timer(0, true);
             c.set_brightness(1.0);
             c.set_ambient_lux(0.0);
@@ -874,63 +884,81 @@ fn clock_steps(clock: &ClockHandle, music: &Rc<Cell<bool>>, leds: Option<LedsHan
     let c = clock.clone();
     let a = ambient[1];
     steps.push(with_check(
-        step("clock lux 10", move || c.set_ambient_lux(10.0)),
+        step(msg::clock_lux(lang, 10).to_string(), move || {
+            c.set_ambient_lux(10.0)
+        }),
         move |m| expect_level(m, a),
     ));
     let c = clock.clone();
     let a = ambient[2];
     steps.push(with_check(
-        step("clock lux 1000", move || c.set_ambient_lux(1000.0)),
+        step(msg::clock_lux(lang, 1000).to_string(), move || {
+            c.set_ambient_lux(1000.0)
+        }),
         move |m| expect_level(m, a),
     ));
-    steps.push(step("clock LISTENING", st(UiState::Listening)));
-    steps.push(step("clock THINKING", st(UiState::Thinking)));
-    steps.push(step("clock SPEAKING", st(UiState::Speaking)));
+    steps.push(step(
+        msg::clock_state(lang, "LISTENING").to_string(),
+        st(UiState::Listening),
+    ));
+    steps.push(step(
+        msg::clock_state(lang, "THINKING").to_string(),
+        st(UiState::Thinking),
+    ));
+    steps.push(step(
+        msg::clock_state(lang, "SPEAKING").to_string(),
+        st(UiState::Speaking),
+    ));
     let c = clock.clone();
-    steps.push(step("clock voice indication off", move || {
+    steps.push(step(msg::clock_voice_off(lang), move || {
         c.set_voice_indication(false)
     }));
-    steps.push(step("clock TIMER_RING", st(UiState::TimerRing)));
+    steps.push(step(
+        msg::clock_state(lang, "TIMER_RING").to_string(),
+        st(UiState::TimerRing),
+    ));
     let c = clock.clone();
     steps.push(with_check(
-        step("clock IDLE", move || {
+        step(msg::clock_state(lang, "IDLE").to_string(), move || {
             c.set_voice_indication(true);
             c.set_ui_state(UiState::Idle);
         }),
         expect_time,
     ));
     for (name, shot) in [
-        ("clock BOOT", ClockShot::Boot),
-        ("clock PAUSE", ClockShot::Pause),
-        ("clock NEXT", ClockShot::Next),
-        ("clock PREVIOUS", ClockShot::Previous),
+        ("BOOT", ClockShot::Boot),
+        ("PAUSE", ClockShot::Pause),
+        ("NEXT", ClockShot::Next),
+        ("PREVIOUS", ClockShot::Previous),
     ] {
         let c = clock.clone();
-        steps.push(step(name, move || c.play(shot)));
+        steps.push(step(msg::clock_state(lang, name).to_string(), move || {
+            c.play(shot)
+        }));
     }
     let c = clock.clone();
     steps.push(with_check(
-        step("clock updating", move || c.set_updating(true)),
+        step(msg::clock_updating(lang), move || c.set_updating(true)),
         expect_dark,
     ));
     let c = clock.clone();
     steps.push(with_check(
-        step("clock update done", move || c.set_updating(false)),
+        step(msg::clock_update_done(lang), move || c.set_updating(false)),
         expect_time,
     ));
     let c = clock.clone();
     steps.push(with_check(
-        step("clock text 1234", move || c.set_text("1234".into())),
+        step(msg::clock_text(lang), move || c.set_text("1234".into())),
         |m| expect_masks(m, "1234", &[[FONT[1], FONT[2], FONT[3], FONT[4]]]),
     ));
     let c = clock.clone();
     steps.push(with_check(
-        step("clock face Smiley", move || c.set_face(0)),
+        step(msg::clock_face(lang), move || c.set_face(0)),
         |m| expect_masks(m, "Smiley", &[SMILEY]),
     ));
     let c = clock.clone();
     steps.push(with_check(
-        step("clock face cleared, code 123456", move || {
+        step(msg::clock_face_cleared(lang), move || {
             c.set_face(-1);
             c.show_code("123456".into());
         }),
@@ -938,7 +966,7 @@ fn clock_steps(clock: &ClockHandle, music: &Rc<Cell<bool>>, leds: Option<LedsHan
         |m| {
             expect_masks(
                 m,
-                "code",
+                msg::code(language()),
                 &[
                     [FONT[1], FONT[2], FONT[3], MINUS],
                     [MINUS, FONT[4], FONT[5], FONT[6]],
@@ -948,20 +976,23 @@ fn clock_steps(clock: &ClockHandle, music: &Rc<Cell<bool>>, leds: Option<LedsHan
     ));
     let c = clock.clone();
     steps.push(with_check(
-        step("clock code cleared", move || c.clear_code()),
+        step(msg::clock_code_cleared(lang), move || c.clear_code()),
         expect_time,
     ));
     let c = clock.clone();
     let m = Rc::clone(music);
-    steps.push(step("clock music Levels", move || {
-        m.set(true);
-        c.set_media_playing(true);
-        c.set_music_style("Levels".into());
-    }));
+    steps.push(step(
+        msg::clock_music(lang, "Levels").to_string(),
+        move || {
+            m.set(true);
+            c.set_media_playing(true);
+            c.set_music_style("Levels".into());
+        },
+    ));
     let c = clock.clone();
     let m = Rc::clone(music);
     steps.push(with_check(
-        step("clock music Off", move || {
+        step(msg::clock_music(lang, "Off").to_string(), move || {
             m.set(false);
             c.set_music_style("Off".into());
             c.set_media_playing(false);
@@ -970,12 +1001,12 @@ fn clock_steps(clock: &ClockHandle, music: &Rc<Cell<bool>>, leds: Option<LedsHan
     ));
     let c = clock.clone();
     steps.push(with_check(
-        step("clock disabled", move || c.set_enabled(false)),
+        step(msg::clock_disabled(lang), move || c.set_enabled(false)),
         expect_dark,
     ));
     let c = clock.clone();
     steps.push(with_check(
-        step("clock enabled, idle off", move || {
+        step(msg::clock_enabled(lang), move || {
             c.set_enabled(true);
             if let Some(l) = &leds {
                 l.set_ui_state(UiState::Idle);
@@ -1002,7 +1033,11 @@ fn restore_current(saved: Option<[String; 2]>) {
             pulsar_core::sysfs::write_file(p, v);
         }
     }
-    say(&format!("restored clock current {}/{}", saved[0], saved[1]));
+    say(msg::clock_current_restored(
+        language(),
+        &saved[0],
+        &saved[1],
+    ));
 }
 
 async fn clock(model: &'static Model, state_ms: u64) -> bool {
@@ -1022,7 +1057,7 @@ async fn clock(model: &'static Model, state_ms: u64) -> bool {
         clock: true,
     };
     let ok = run_steps(model, steps, state_ms, dumps).await;
-    say(&format!("final clock {}", clock_dump(model)));
+    say(format_args!("final clock {}", clock_dump(model)));
     done.set(true);
     drop(clock);
     let stopped = actors::join_all(Duration::from_secs(3)).await;
@@ -1037,11 +1072,11 @@ async fn light(seconds: u64) -> bool {
     let rx = match pulsar_clock::spawn_light_sensor(1000) {
         Ok(rx) => rx,
         Err(e) => {
-            say(&format!("open: light=0 ({e})"));
+            say(format_args!("open: light=0 ({e})"));
             return false;
         }
     };
-    say(&format!("== monitoring lux for {seconds} s"));
+    say(msg::monitor_light(language(), seconds));
     monitor(None, Some(rx), seconds).await > 0
 }
 
@@ -1057,7 +1092,7 @@ async fn all(model: &'static Model, input_s: u64, state_ms: u64) -> bool {
     let light_rx = match pulsar_clock::spawn_light_sensor(1000) {
         Ok(rx) => Some(rx),
         Err(e) => {
-            say(&format!("light: {e}"));
+            say(msg::light_failed(language(), e));
             None
         }
     };
@@ -1081,7 +1116,7 @@ async fn all(model: &'static Model, input_s: u64, state_ms: u64) -> bool {
             .exists()
         })
     });
-    say(&format!(
+    say(format_args!(
         "open: leds={} clock={} input={} light={} hw_muted={}",
         u8::from(leds_open),
         u8::from(clock_open),
@@ -1107,9 +1142,7 @@ async fn all(model: &'static Model, input_s: u64, state_ms: u64) -> bool {
         clock: clock_open,
     };
     let ok = run_steps(model, steps, state_ms, dumps).await;
-    say(&format!(
-        "== monitoring input/lux for {input_s} s (press buttons, toggle mute)"
-    ));
+    say(msg::monitor_input_light(language(), input_s));
     // Readings queued during the steps are dropped; the poll goes on every second.
     let mut light_rx = light_rx;
     if let Some(rx) = light_rx.as_mut() {
@@ -1117,7 +1150,7 @@ async fn all(model: &'static Model, input_s: u64, state_ms: u64) -> bool {
     }
     let light_opened = light_rx.is_some();
     let readings = monitor(Some(input_rx), light_rx, input_s).await;
-    say(&format!("final clock {}", clock_dump(model)));
+    say(format_args!("final clock {}", clock_dump(model)));
     done.set(true);
     drop(input);
     drop(clock);

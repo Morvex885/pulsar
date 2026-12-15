@@ -28,6 +28,7 @@ SelectInfo device_id=0 disabled_by_default=False entity_category=EntityCategory.
 SelectInfo device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:palette' key=29 name='Case color' object_id='case_color' options=['None', 'blue']
 SelectInfo device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:equalizer-outline' key=31 name='Clock music' object_id='clock_music' options=['Off', 'Levels']
 SelectInfo device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:hours-24' key=35 name='Clock format' object_id='clock_format' options=['24h', '12h']
+SelectInfo device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:translate' key=45 name='Language' object_id='language' options=['Русский', 'English']
 UpdateInfo device_class='firmware' device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='' key=19 name='Firmware' object_id='firmware'
 BinarySensorInfo device_class='' device_id=0 disabled_by_default=False entity_category=EntityCategory.DIAGNOSTIC icon='mdi:microphone-off' is_status_binary_sensor=False key=4 name='Hardware mic mute' object_id='hardware_mic_mute'
 SensorInfo accuracy_decimals=0 device_class='illuminance' device_id=0 disabled_by_default=False entity_category=EntityCategory.NONE force_update=False icon='' key=5 legacy_last_reset_type=LastResetType.NONE name='Illuminance' object_id='illuminance' state_class=SensorStateClass.MEASUREMENT unit_of_measurement='lx'
@@ -80,5 +81,6 @@ music_visualization: SelectState device_id=0 key=26 missing_state=False state='A
 case_color: SelectState device_id=0 key=29 missing_state=False state='None'
 clock_music: SelectState device_id=0 key=31 missing_state=False state='Off'
 clock_format: SelectState device_id=0 key=35 missing_state=False state='24h'
+language: SelectState device_id=0 key=45 missing_state=False state='Русский'
 zigbee_role: SelectState device_id=0 key=21 missing_state=False state='Coordinator'
 zigbee: TextSensorState device_id=0 key=24 missing_state=False state='coordinator: PAN 0x1234, channel 15'

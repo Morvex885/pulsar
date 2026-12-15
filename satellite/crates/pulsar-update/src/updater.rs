@@ -11,12 +11,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use pulsar_core::i18n::{Language, language};
 use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::Instant;
 
-use crate::https::{CA_BUNDLE, Cancel, HttpsResponse, Tls, https_get, os_text, sha256_hex};
+use crate::https::{CA_BUNDLE, Cancel, HttpsResponse, Locale, Tls, https_get, os_text, sha256_hex};
+use crate::messages as msg;
 use crate::sys;
 
 const MAX_BINARY: usize = 64 << 20;
@@ -147,6 +149,7 @@ struct Config {
     ca_bundle: PathBuf,
     /// "https://github.com/"; another origin in tests.
     origin: String,
+    locale: Locale,
 }
 
 /// `repo`: "owner/name" on GitHub. Call inside the controller's LocalSet.
@@ -160,6 +163,7 @@ pub fn spawn(
         current_version,
         ca_bundle: CA_BUNDLE.into(),
         origin: GITHUB.into(),
+        locale: language,
     })
 }
 
@@ -232,17 +236,20 @@ async fn run(
 }
 
 /// A finished response as the C++ messages put it: "HTTP <status>" or the transport error.
-fn failure(resp: &HttpsResponse) -> String {
-    if resp.status != 0 {
-        format!("HTTP {}", resp.status)
-    } else {
-        resp.error.clone()
-    }
+fn failure(resp: &HttpsResponse) -> impl std::fmt::Display {
+    std::fmt::from_fn(|f| {
+        if resp.status != 0 {
+            write!(f, "HTTP {}", resp.status)
+        } else {
+            f.write_str(&resp.error)
+        }
+    })
 }
 
 async fn load_tls(cfg: &Config) -> Result<Tls, String> {
     let path = cfg.ca_bundle.clone();
-    tokio::task::spawn_blocking(move || Tls::load(&path))
+    let locale = cfg.locale;
+    tokio::task::spawn_blocking(move || Tls::load_with_locale(&path, locale))
         .await
         .unwrap_or_else(|e| Err(e.to_string()))
 }
@@ -279,11 +286,11 @@ async fn latest_release(cfg: &Config, cancel: &Cancel) -> Result<Release, String
         return Err(format!("github.com: HTTP {}", resp.status));
     }
     let Some(at) = resp.location.find(MARKER) else {
-        return Err("no release published yet".into());
+        return Err(msg::no_release(tls.language()).into());
     };
     let version = &resp.location[at + MARKER.len()..];
     if !safe_tag(version) {
-        return Err(format!("unexpected release tag in {}", resp.location));
+        return Err(msg::bad_tag(tls.language(), &resp.location).to_string());
     }
     let sums_url = format!("{base}download/{version}/SHA256SUMS");
     let release_summary = if crate::release_newer(version, &cfg.current_version).0 {
@@ -451,19 +458,22 @@ async fn install_release(
         .await
         .map_err(|e| (format!("{asset}: {}", os_text(&e)), false))?;
     match expected_sha(&sums.body, &asset) {
-        None => return Err((format!("SHA256SUMS lists no {asset}"), true)),
+        None => return Err((msg::missing_sum(tls.language(), &asset).to_string(), true)),
         Some(want) if want != got.as_bytes() => {
-            return Err((format!("{asset}: checksum mismatch"), true));
+            return Err((
+                msg::checksum_mismatch(tls.language(), &asset).to_string(),
+                true,
+            ));
         }
         Some(_) => {}
     }
     // Teardown (every handle gone) starts no new step; a swap already under way completes.
     if cancel.is_set() {
-        return Err(cancelled());
+        return Err(cancelled(tls.language()));
     }
     if let Err(e) = write_file(staged.clone(), body, 0o755).await {
         return Err((
-            format!("cannot write {}: {}", staged.display(), os_text(&e)),
+            msg::write_file(tls.language(), staged.display(), os_text(&e)).to_string(),
             false,
         ));
     }
@@ -475,17 +485,20 @@ async fn install_release(
     };
     let Some(says) = says else {
         let _ = tokio::fs::remove_file(&staged).await;
-        return Err(cancelled());
+        return Err(cancelled(tls.language()));
     };
     if says != format!("pulsar {}", r.version) {
         let _ = tokio::fs::remove_file(&staged).await;
-        let reports = if says.is_empty() {
-            String::new()
-        } else {
-            format!(" (reports '{says}')")
-        };
+        let lang = tls.language();
+        let reports = std::fmt::from_fn(|f| {
+            if says.is_empty() {
+                Ok(())
+            } else {
+                write!(f, "{}", msg::reports(lang, &says))
+            }
+        });
         return Err((
-            format!("{asset} does not run here as {}{reports}", r.version),
+            msg::binary_version(lang, &asset, &r.version, reports).to_string(),
             true,
         ));
     }
@@ -509,22 +522,30 @@ async fn install_release(
         }
     }
     let cancel_set = cancel.is_set();
+    let locale = cfg.locale;
     let binary = binary.to_path_buf();
     let targets: Vec<PathBuf> = extras.iter().map(|x| x.path.clone()).collect();
     blocking(move || {
         if cancel_set {
             drop_staged(&staged, &extras_staged);
-            return Ok(Err(cancelled().0));
+            return Ok(Err(cancelled(locale()).0));
         }
-        Ok(swap(&binary, &dir, &staged, &targets, extras_staged))
+        Ok(swap(
+            &binary,
+            &dir,
+            &staged,
+            &targets,
+            extras_staged,
+            locale,
+        ))
     })
     .await
     .unwrap_or_else(|e| Err(os_text(&e)))
     .map_err(|e| (e, false))
 }
 
-fn cancelled() -> Failure {
-    ("cancelled".into(), false)
+fn cancelled(lang: Language) -> Failure {
+    (msg::cancelled(lang).into(), false)
 }
 
 /// Downloads, checks and writes `<path>.new` of one extra asset; None if the release has none.
@@ -548,9 +569,12 @@ async fn stage_extra(
         .await
         .map_err(|e| (format!("{}: {}", x.name, os_text(&e)), false))?;
     match expected_sha(sums, &x.name) {
-        None => return Err((format!("SHA256SUMS lists no {}", x.name), true)),
+        None => return Err((msg::missing_sum(tls.language(), &x.name).to_string(), true)),
         Some(want) if want != got.as_bytes() => {
-            return Err((format!("{}: checksum mismatch", x.name), true));
+            return Err((
+                msg::checksum_mismatch(tls.language(), &x.name).to_string(),
+                true,
+            ));
         }
         Some(_) => {}
     }
@@ -558,7 +582,7 @@ async fn stage_extra(
     match write_file(new.clone(), body, 0o644).await {
         Ok(()) => Ok(Some(new)),
         Err(e) => Err((
-            format!("cannot write {}: {}", new.display(), os_text(&e)),
+            msg::write_file(tls.language(), new.display(), os_text(&e)).to_string(),
             false,
         )),
     }
@@ -571,6 +595,7 @@ fn swap(
     staged: &Path,
     targets: &[PathBuf],
     mut extras_staged: Vec<Option<PathBuf>>,
+    locale: Locale,
 ) -> Result<(), String> {
     // supervise.sh restores .prev if the new binary crash-loops.
     let tmp = dir.join("pulsar.prev.tmp");
@@ -580,10 +605,7 @@ fn swap(
         // /data on the Lite 2 is small: no partial copy is left behind.
         let _ = fs::remove_file(&tmp);
         drop_staged(staged, &extras_staged);
-        return Err(format!(
-            "cannot keep the current binary as .prev: {}",
-            os_text(&e)
-        ));
+        return Err(msg::keep_previous(locale(), os_text(&e)).to_string());
     }
     for (i, target) in targets.iter().enumerate() {
         let Some(new) = &extras_staged[i] else {
@@ -591,21 +613,13 @@ fn swap(
         };
         if let Err(e) = fs::rename(new, target) {
             drop_staged(staged, &extras_staged);
-            return Err(format!(
-                "cannot replace {}: {}",
-                target.display(),
-                os_text(&e)
-            ));
+            return Err(msg::replace_file(locale(), target.display(), os_text(&e)).to_string());
         }
         extras_staged[i] = None;
     }
     if let Err(e) = fs::rename(staged, binary) {
         let _ = fs::remove_file(staged);
-        return Err(format!(
-            "cannot replace {}: {}",
-            binary.display(),
-            os_text(&e)
-        ));
+        return Err(msg::replace_file(locale(), binary.display(), os_text(&e)).to_string());
     }
     sys::sync();
     Ok(())

@@ -1,22 +1,11 @@
 #!/usr/bin/env python3
-"""Read-only deCONZ client for pulsar's coordinator (docs/stations.md, "Радио Zigbee").
-
-Raw SLIP over TCP, only these commands: 0x0D version, 0x07 device state, 0x0A read parameter
-(MAC address, PAN ID, extended PAN ID, current channel, NWK update id, protocol version). It never
-writes a parameter or changes the network state. Output: one "name=value" line each, stable for
-diff between two builds (e.g. a test instance and zigbee_probe).
-
-Connecting replaces the server's current deCONZ host (Zigbee2MQTT / ZHA get disconnected): use it
-only against the test instance (16638) or a zigbee_probe port with the service stopped, never
-against the live daemon's 6638.
-
-usage: deconz_read.py --host <ip> --port <port>
-"""
 
 import argparse
 import socket
 import struct
 import sys
+
+from i18n import tr
 
 END, ESC, ESC_END, ESC_ESC = 0xC0, 0xDB, 0xDC, 0xDD
 VERSION, DEVICE_STATE, READ_PARAMETER = 0x0D, 0x07, 0x0A
@@ -75,7 +64,7 @@ class Client:
                 yield bytes(f[:-2])
             data = self.sock.recv(4096)
             if not data:
-                raise ConnectionError("connection closed (radio not ready?)")
+                raise ConnectionError(tr("deconz_closed"))
             self.buf += data
 
     def request(self, cmd: int, payload: bytes) -> tuple[int, bytes]:
@@ -89,7 +78,7 @@ class Client:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(description=tr("deconz_help"), formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--host", required=True)
     ap.add_argument("--port", type=int, required=True)
     args = ap.parse_args()

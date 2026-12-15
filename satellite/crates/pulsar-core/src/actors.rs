@@ -52,9 +52,15 @@ pub async fn join_all(timeout: Duration) -> bool {
         for (name, handle) in actors {
             match tokio::time::timeout_at(deadline, handle).await {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => log::error!("actor {name}: {e}"),
+                Ok(Err(e)) => log::error!(
+                    "{}",
+                    crate::messages::actor_failed(crate::i18n::language(), name, e)
+                ),
                 Err(_) => {
-                    log::warn!("actor {name} did not stop");
+                    log::warn!(
+                        "{}",
+                        crate::messages::actor_timeout(crate::i18n::language(), name)
+                    );
                     all = false;
                 }
             }

@@ -9,6 +9,9 @@ use pulsar_core::model::Model;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
 
+use pulsar_core::i18n::{Language, language};
+
+use crate::messages as msg;
 const RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
 const FRAMES: usize = 480;
@@ -16,7 +19,8 @@ const WAIT_MS: i32 = 10;
 const IDLE_AFTER: Duration = Duration::from_millis(250);
 const UNITY: [f32; CHANNELS] = [1.0; CHANNELS];
 
-type PcmError = (&'static str, i32);
+type PcmOperation = fn(Language) -> &'static str;
+type PcmError = (PcmOperation, i32);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Event {
@@ -217,7 +221,8 @@ impl Worker {
                     }
                     Err((op, errno)) => {
                         status_tx.send_replace(ProbeState::Failed(format!(
-                            "{op}: {}",
+                            "{}: {}",
+                            op(language()),
                             pulsar_alsa::strerror(errno)
                         )));
                     }
@@ -353,7 +358,7 @@ impl Probe {
                 ProbeState::Failed(reason) => Err(io::Error::other(reason.clone())),
                 ProbeState::Pending => unreachable!(),
             },
-            Err(_) => Err(io::Error::other("PCM worker stopped during output probe")),
+            Err(_) => Err(io::Error::other(msg::pcm_stopped(language()))),
         }
     }
 
@@ -368,7 +373,7 @@ fn run(model: &Model, shared: &Shared, events: &UnboundedSender<Event>) {
         let event = match result {
             Err((op, errno)) if shared.gate(generation).is_some() => Event::Failed(
                 generation,
-                format!("{op}: {}", pulsar_alsa::strerror(errno)),
+                format!("{}: {}", op(language()), pulsar_alsa::strerror(errno)),
             ),
             _ => Event::Stopped(generation),
         };
@@ -392,7 +397,7 @@ fn capture_name(address: &str) -> Option<String> {
     .then(|| format!("bluealsa:DEV={address},PROFILE=a2dp"))
 }
 
-fn configure(pcm: &mut Pcm, stream: Stream, context: &'static str) -> Result<(), PcmError> {
+fn configure(pcm: &mut Pcm, stream: Stream, context: PcmOperation) -> Result<(), PcmError> {
     let result = (|| {
         let capture = matches!(stream, Stream::Capture);
         let hw = pcm.set_hw_params(&HwRequest {
@@ -418,12 +423,13 @@ fn open_output_if(model: &Model, still_needed: impl Fn() -> bool) -> Result<Opti
     if !still_needed() {
         return Ok(None);
     }
-    let mut output = pulsar_alsa::open_playback_nonblock(model).map_err(|e| ("выход ALSA", e))?;
+    let mut output = pulsar_alsa::open_playback_nonblock(model)
+        .map_err(|e| -> PcmError { (msg::pcm_output, e) })?;
     // Если отмена пришла во время snd_pcm_open, закрываем выход без настройки.
     if !still_needed() {
         return Ok(None);
     }
-    configure(&mut output, Stream::Playback, "формат выхода ALSA")?;
+    configure(&mut output, Stream::Playback, msg::pcm_output_format)?;
     Ok(Some(output))
 }
 
@@ -437,9 +443,10 @@ fn session(
     if shared.gate(generation).is_none() {
         return Ok(());
     }
-    let name = capture_name(address).ok_or(("адрес A2DP", -libc::EINVAL))?;
-    let mut capture = Pcm::open(&name, Stream::Capture, true).map_err(|e| ("вход A2DP", e))?;
-    configure(&mut capture, Stream::Capture, "формат входа A2DP")?;
+    let name = capture_name(address).ok_or((msg::pcm_address as PcmOperation, -libc::EINVAL))?;
+    let mut capture =
+        Pcm::open(&name, Stream::Capture, true).map_err(|e| -> PcmError { (msg::pcm_input, e) })?;
+    configure(&mut capture, Stream::Capture, msg::pcm_input_format)?;
     if shared.gate(generation).is_none() {
         return Ok(());
     }
@@ -455,8 +462,8 @@ fn session(
     // Даже при ошибке не дожидаемся проигрывания оставшихся кадров.
     if let Err(e) = output.drop_frames() {
         log::warn!(
-            "bt: не удалось сбросить очередь ALSA: {}",
-            pulsar_alsa::strerror(e)
+            "{}",
+            msg::pcm_drop_failed(language(), pulsar_alsa::strerror(e))
         );
     }
     result
@@ -511,10 +518,12 @@ fn transfer(
     let mut idle_after_write = None;
     while let Some((gate, admitted)) = shared.gate(generation) {
         if queued_gate.is_some_and(|previous| previous != gate) {
-            output.drop_frames().map_err(|e| ("сброс выхода ALSA", e))?;
+            output
+                .drop_frames()
+                .map_err(|e| -> PcmError { (msg::pcm_output_drop, e) })?;
             output
                 .prepare()
-                .map_err(|e| ("подготовка выхода ALSA", e))?;
+                .map_err(|e| -> PcmError { (msg::pcm_output_prepare, e) })?;
             queued_gate = None;
         }
         if let Some(pending) = &first {
@@ -556,7 +565,8 @@ fn transfer(
         let slot = first.as_ref().map_or(0, |pending| pending.slot ^ 1);
         let result = capture.readi(&mut buffers[slot], FRAMES);
         let after_idle = matches!(activity, Activity::Idle);
-        let frames = finish_io(capture, result).map_err(|e| ("чтение A2DP", e))?;
+        let frames =
+            finish_io(capture, result).map_err(|e| -> PcmError { (msg::pcm_input_read, e) })?;
         let now = Instant::now();
         if idle_after_write.is_some_and(|at| frames != 0 || now >= at) {
             idle_after_write = None;
@@ -646,7 +656,7 @@ fn write_frames(
         {
             done += n;
         } else if shared.admitted_gain(generation, gate).is_some() {
-            finish_io(output, result).map_err(|e| ("запись ALSA", e))?;
+            finish_io(output, result).map_err(|e| -> PcmError { (msg::pcm_output_write, e) })?;
         } else {
             // После отзыва не ждём и не восстанавливаем старый вывод:
             // очередь сбросит transfer при смене затвора или session при выходе.

@@ -11,6 +11,7 @@
 /// For update_probe only, not part of the crate's public API.
 #[doc(hidden)]
 pub mod https;
+mod messages;
 #[allow(unsafe_code)]
 mod sys;
 #[cfg(test)]

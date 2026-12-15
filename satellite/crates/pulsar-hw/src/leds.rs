@@ -33,6 +33,7 @@ use std::io;
 use std::os::fd::AsRawFd as _;
 
 use log::{error, info, warn};
+use pulsar_core::i18n::language;
 use pulsar_core::model::{LedLayout, LedStrip, Model};
 use pulsar_core::{AmbientDimmer, MUSIC_STALE_MS, MusicFrame, SENDSPIN_FRESH_MS, Timers, UiState};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -40,6 +41,7 @@ use tokio::time::Instant;
 
 use crate::led_fx::{self as fx, Col};
 use crate::led_panel as panel;
+use crate::messages as msg;
 use crate::sys::{Framebuffer, I2c};
 
 /// ~30 fps while animating (stock 20 ms frames resampled by time).
@@ -423,10 +425,10 @@ impl LedsHandle {
         let (matrix, ok) = if stem.is_empty() {
             (None, true)
         } else if let Some(m) = load_matrix(CASE_DIR, stem) {
-            info!("leds: case colour {stem}");
+            info!("{}", msg::case_color(language(), stem));
             (Some(m), true)
         } else {
-            warn!("leds: case colour {stem} unreadable");
+            warn!("{}", msg::case_color_unreadable(language(), stem));
             (None, false)
         };
         self.send(Cmd::CaseMatrix(matrix));
@@ -443,21 +445,21 @@ pub fn spawn_leds(model: &'static Model) -> LedsHandle {
         match open_i2c(model, n, nlogo) {
             Some(sink) => {
                 info!(
-                    "leds: driving {n} ring LEDs via i2c {}@0x{:02x}",
-                    model.ring.i2c_dev, model.ring.i2c_addr
+                    "{}",
+                    msg::leds_i2c(language(), n, model.ring.i2c_dev, model.ring.i2c_addr)
                 );
                 sink
             }
             None => Sink::None,
         }
     } else if let Some(fb) = open_fb(model, nlogo) {
-        info!("leds: driving {n} ring + {nlogo} logo LEDs via framebuffer");
+        info!("{}", msg::leds_framebuffer(language(), n, nlogo));
         fb
     } else if let Some(files) = open_sysfs(model, n, nlogo) {
-        info!("leds: driving {n} ring + {nlogo} logo LEDs via sysfs brightness");
+        info!("{}", msg::leds_sysfs(language(), n, nlogo));
         Sink::Sysfs(files)
     } else {
-        warn!("LEDs unavailable");
+        warn!("{}", msg::leds_unavailable(language()));
         Sink::None
     };
     let opened = !matches!(sink, Sink::None);
@@ -565,6 +567,13 @@ enum Sink {
 #[cfg(test)]
 type Captured = std::rc::Rc<std::cell::RefCell<Vec<(i64, Vec<u8>)>>>;
 
+#[derive(Clone, Copy)]
+enum WriteTarget {
+    Ring,
+    Logo,
+    I2c,
+}
+
 #[derive(Default)]
 struct WriteWarn {
     last: Option<i64>,
@@ -624,7 +633,7 @@ impl Output {
                         &px[..split],
                         &mut self.bgr,
                         &mut self.warn[0],
-                        "ring fb",
+                        WriteTarget::Ring,
                         now,
                     );
                 }
@@ -636,7 +645,7 @@ impl Output {
                         &px[split..],
                         &mut self.bgr,
                         &mut self.warn[1],
-                        "logo fb",
+                        WriteTarget::Logo,
                         now,
                     );
                 }
@@ -652,7 +661,7 @@ impl Output {
                         .write_register(*addr, 0x01, &bgr)
                         .and_then(|()| dev.write_register(*addr, 0x25, &[0xaa]));
                     if let Err(e) = r {
-                        warn_write(&mut self.warn[0], "i2c", &e, now);
+                        warn_write(&mut self.warn[0], WriteTarget::I2c, &e, now);
                         // Keep `last` as it was: the retry must send these pixels again.
                         return true;
                     }
@@ -684,7 +693,7 @@ fn write_fb(
     px: &[u8],
     bgr: &mut Vec<u8>,
     w: &mut WriteWarn,
-    what: &str,
+    what: WriteTarget,
     now: i64,
 ) -> bool {
     bgr.clear();
@@ -712,18 +721,22 @@ fn write_fb(
     ok
 }
 
-fn warn_write(w: &mut WriteWarn, what: &str, err: &io::Error, now: i64) {
+fn warn_write(w: &mut WriteWarn, what: WriteTarget, err: &io::Error, now: i64) {
     if let Some(t) = w.last
         && now - t < WARN_EVERY_MS
     {
         w.suppressed += 1;
         return;
     }
-    warn!(
-        "leds: {what} write: {} ({} similar suppressed)",
-        crate::errstr(err),
-        w.suppressed
-    );
+    warn!("{}", {
+        let lang = language();
+        let target = match what {
+            WriteTarget::Ring => msg::ring_fb(lang),
+            WriteTarget::Logo => msg::logo_fb(lang),
+            WriteTarget::I2c => msg::i2c_write_target(lang),
+        };
+        msg::leds_write(lang, target, crate::errstr(err), w.suppressed)
+    });
     w.last = Some(now);
     w.suppressed = 0;
 }
@@ -752,7 +765,7 @@ fn open_strip_fb(model: &Model, s: &LedStrip) -> Option<Framebuffer> {
     if !s.trigger.is_empty() {
         let red0 = led_name(model, s, "red", 0);
         if !trigger_is(&red0, s.trigger) {
-            warn!("leds: trigger {} not active on {red0}", s.trigger);
+            warn!("{}", msg::leds_trigger(language(), s.trigger, &red0));
             return None;
         }
     }
@@ -761,13 +774,19 @@ fn open_strip_fb(model: &Model, s: &LedStrip) -> Option<Framebuffer> {
         .unwrap_or_default();
     let name = pulsar_core::sysfs::trim(&name);
     if name != s.fb_name {
-        warn!("leds: {} is '{name}', expected '{}'", s.fb_dev, s.fb_name);
+        warn!(
+            "{}",
+            msg::leds_fb_name(language(), s.fb_dev, name, s.fb_name)
+        );
         return None;
     }
     match Framebuffer::open(s.fb_dev) {
         Ok(fb) => Some(fb),
         Err(e) => {
-            warn!("leds: open {}: {}", s.fb_dev, crate::errstr(&e));
+            warn!(
+                "{}",
+                msg::leds_open(language(), s.fb_dev, crate::errstr(&e))
+            );
             None
         }
     }
@@ -777,13 +796,16 @@ fn open_strip_fb(model: &Model, s: &LedStrip) -> Option<Framebuffer> {
 /// clear the PWM registers; the stock firmware sends the same three writes.
 fn open_i2c(model: &Model, n: usize, nlogo: usize) -> Option<Sink> {
     if n != 6 || nlogo != 0 {
-        warn!("leds: i2c backend expects 6 ring LEDs and no logo ({n} + {nlogo})");
+        warn!("{}", msg::leds_i2c_layout(language(), n, nlogo));
         return None;
     }
     let dev = match I2c::open(model.ring.i2c_dev) {
         Ok(dev) => dev,
         Err(e) => {
-            warn!("leds: open {}: {}", model.ring.i2c_dev, crate::errstr(&e));
+            warn!(
+                "{}",
+                msg::leds_open(language(), model.ring.i2c_dev, crate::errstr(&e))
+            );
             return None;
         }
     };
@@ -795,9 +817,8 @@ fn open_i2c(model: &Model, n: usize, nlogo: usize) -> Option<Sink> {
         .and_then(|()| dev.write_register(addr, 0x4b, &[1]))
     {
         warn!(
-            "leds: init {}@0x{addr:02x}: {}",
-            model.ring.i2c_dev,
-            crate::errstr(&e)
+            "{}",
+            msg::leds_i2c_init(language(), model.ring.i2c_dev, addr, crate::errstr(&e))
         );
         return None;
     }
@@ -834,7 +855,7 @@ fn open_sysfs(model: &Model, n: usize, nlogo: usize) -> Option<Vec<File>> {
             match std::fs::OpenOptions::new().write(true).open(&path) {
                 Ok(f) => files.push(f),
                 Err(_) => {
-                    error!("leds: cannot open {path}");
+                    error!("{}", msg::leds_cannot_open(language(), &path));
                     return None;
                 }
             }
@@ -1193,10 +1214,15 @@ impl Compositor {
                 };
                 if src != self.source && self.media {
                     self.source = src;
-                    info!(
-                        "leds: music source {}",
-                        if from_sendspin { "sendspin" } else { "speaker" }
-                    );
+                    info!("{}", {
+                        let lang = language();
+                        let source = if from_sendspin {
+                            "sendspin"
+                        } else {
+                            msg::speaker(lang)
+                        };
+                        msg::leds_music_source(lang, source)
+                    });
                 }
                 self.mus_in = f;
                 self.mus_in_ms = Some(now);

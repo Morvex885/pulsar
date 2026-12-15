@@ -12,7 +12,7 @@ from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
-from .language import language_code
+from .language import language_code, message
 
 
 async def async_can_read(
@@ -63,7 +63,7 @@ def register(
                 for phrase in phrases:
                     route = (language, group, handler)
                     if routes.setdefault(phrase, route) != route:
-                        raise ValueError(f"Дублирующийся шаблон Assist: {phrase}")
+                        raise ValueError(message(hass, "duplicate_sentence", phrase=phrase))
     if not routes:
         return
     registry = er.async_get(hass)

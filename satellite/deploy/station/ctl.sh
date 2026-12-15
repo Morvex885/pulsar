@@ -18,11 +18,134 @@ bt_test_dir=/tmp/pulsar-test
 
 bt_test_owner=$bt_test_dir/bt-owner
 
+msg() {
+  key=$1
+  shift
+  lang=ru
+  # Настройки — данные; последнее значение language имеет приоритет.
+  { while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        language=*)
+          line=${line#language=}
+          case "${line%%[-_]*}" in [Ee][Nn]) lang=en ;; *) lang=ru ;; esac ;;
+      esac
+    done < "$D/state.conf"; } 2>/dev/null
+  case "$key:$lang" in
+    # i18n-begin
+    meta_unavailable:ru) fmt='pulsar-meta недоступен: повторно запустите установщик Pulsar\n' ;;
+    meta_unavailable:en) fmt='pulsar-meta unavailable: run the Pulsar installer again\n' ;;
+    test_metadata:ru) fmt='Не удалось проверить метаданные тестового каталога Bluetooth\n' ;;
+    test_metadata:en) fmt='Could not check the Bluetooth test directory metadata\n' ;;
+    test_not_restored:ru) fmt='Bluetooth тестового экземпляра не восстановлен: выполните test-stop\n' ;;
+    test_not_restored:en) fmt='Bluetooth ownership for the test instance has not been restored: run test-stop\n' ;;
+    test_ctl:ru) fmt='bt-restore: требуется отдельный ctl.sh в закрытом тестовом каталоге\n' ;;
+    test_ctl:en) fmt='bt-restore: a separate ctl.sh in the private test directory is required\n' ;;
+    marker_metadata:ru) fmt='Не удалось проверить владельца маркера Bluetooth: %s\n' ;;
+    marker_metadata:en) fmt='Could not check the Bluetooth marker owner: %s\n' ;;
+    killing_daemon:ru) fmt='pulsar не завершился за 10 с; принудительная остановка\n' ;;
+    killing_daemon:en) fmt='did not exit in 10 s, killing\n' ;;
+    supervisor_without_daemon:ru) fmt='Супервизор ещё работает без демона: дождитесь завершения перехода и повторите ctl.sh enable\n' ;;
+    supervisor_without_daemon:en) fmt='The supervisor is still running without the daemon: wait for the transition to finish and retry ctl.sh enable\n' ;;
+    enabled:ru) fmt='Pulsar включён\n' ;;
+    enabled:en) fmt='enabled\n' ;;
+    startup_pending:ru) fmt='Запуск Pulsar ещё не подтверждён: проверьте ctl.sh status\n' ;;
+    startup_pending:en) fmt='Pulsar startup has not been confirmed yet: check ctl.sh status\n' ;;
+    supervisor_exited_early:ru) fmt='Супервизор завершился до запуска Pulsar\n' ;;
+    supervisor_exited_early:en) fmt='The supervisor exited before Pulsar started\n' ;;
+    disable_restore_failed:ru) fmt='Bluetooth не восстановлен; после устранения ошибки повторите ctl.sh disable\n' ;;
+    disable_restore_failed:en) fmt='Bluetooth ownership has not been restored; fix the error and retry ctl.sh disable\n' ;;
+    disabled:ru) fmt='Pulsar отключён, стек Яндекса запущен\n' ;;
+    disabled:en) fmt='disabled, Yandex stack started\n' ;;
+    supervisor_start_failed:ru) fmt='Супервизор не запустился\n' ;;
+    supervisor_start_failed:en) fmt='supervisor did not start\n' ;;
+    supervisor_started:ru) fmt='Супервизор не работал и теперь запущен\n' ;;
+    supervisor_started:en) fmt='no supervisor was running, started one\n' ;;
+    supervisor_restarts:ru) fmt='Супервизор перезапустит pulsar примерно через секунду\n' ;;
+    supervisor_restarts:en) fmt='supervisor restarts it in ~1 s\n' ;;
+    daemon_did_not_exit:ru) fmt='pulsar не завершился\n' ;;
+    daemon_did_not_exit:en) fmt='pulsar did not exit\n' ;;
+    supervisor_still_running:ru) fmt='Супервизор ещё работает\n' ;;
+    supervisor_still_running:en) fmt='supervisor is still running\n' ;;
+    bt_marker_owner:ru) fmt='bt-restore: не удалось проверить владельца маркера (снимок сохранён в %s)\n' ;;
+    bt_marker_owner:en) fmt='bt-restore: could not check the marker owner (snapshot saved in %s)\n' ;;
+    bt_flock_required:ru) fmt='bt-restore: для возврата владения нужен flock (снимок сохранён в %s)\n' ;;
+    bt_flock_required:en) fmt='bt-restore: flock is required to restore ownership (snapshot saved in %s)\n' ;;
+    bt_bluez_owner:ru) fmt='bt-restore: не удалось определить владельца org.bluez (снимок сохранён в %s)\n' ;;
+    bt_bluez_owner:en) fmt='bt-restore: could not determine the org.bluez owner (snapshot saved in %s)\n' ;;
+    bt_bluez_changed:ru) fmt='bt-restore: владелец org.bluez сменился или недоступен (снимок сохранён в %s)\n' ;;
+    bt_bluez_changed:en) fmt='bt-restore: the org.bluez owner changed or is unavailable (snapshot saved in %s)\n' ;;
+    bt_restore_flag:ru) fmt='bt-restore: не удалось вернуть %s (снимок сохранён в %s)\n' ;;
+    bt_restore_flag:en) fmt='bt-restore: could not restore %s (snapshot saved in %s)\n' ;;
+    bt_snapshot_metadata:ru) fmt='bt-restore: не удалось проверить файл снимка (снимок сохранён в %s)\n' ;;
+    bt_snapshot_metadata:en) fmt='bt-restore: could not check the snapshot file (snapshot saved in %s)\n' ;;
+    bt_foreign_test_snapshot:ru) fmt='bt-restore: чужой файл тестового снимка (снимок сохранён в %s)\n' ;;
+    bt_foreign_test_snapshot:en) fmt='bt-restore: the test snapshot is owned by someone else (snapshot saved in %s)\n' ;;
+    bt_invalid_snapshot_file:ru) fmt='bt-restore: некорректный файл снимка (снимок сохранён в %s)\n' ;;
+    bt_invalid_snapshot_file:en) fmt='bt-restore: invalid snapshot file (snapshot saved in %s)\n' ;;
+    bt_invalid_snapshot_format:ru) fmt='bt-restore: некорректный формат снимка (снимок сохранён в %s)\n' ;;
+    bt_invalid_snapshot_format:en) fmt='bt-restore: invalid snapshot format (snapshot saved in %s)\n' ;;
+    bt_daemon_running:ru) fmt='bt-restore: pulsar ещё работает (снимок сохранён в %s)\n' ;;
+    bt_daemon_running:en) fmt='bt-restore: pulsar is still running (snapshot saved in %s)\n' ;;
+    bt_not_sole_daemon:ru) fmt='bt-restore: запрос не от единственного процесса pulsar (снимок сохранён в %s)\n' ;;
+    bt_not_sole_daemon:en) fmt='bt-restore: the request did not come from the sole pulsar process (snapshot saved in %s)\n' ;;
+    bt_invalid_pending_file:ru) fmt='bt-restore: некорректный файл незавершённой передачи (снимок сохранён в %s)\n' ;;
+    bt_invalid_pending_file:en) fmt='bt-restore: invalid pending handover file (snapshot saved in %s)\n' ;;
+    bt_pending_metadata:ru) fmt='bt-restore: не удалось прочитать маркер незавершённой передачи (снимок сохранён в %s)\n' ;;
+    bt_pending_metadata:en) fmt='bt-restore: could not read the pending handover marker (snapshot saved in %s)\n' ;;
+    bt_create_pending:ru) fmt='bt-restore: не удалось отметить незавершённый возврат (снимок сохранён в %s)\n' ;;
+    bt_create_pending:en) fmt='bt-restore: could not mark the restore as pending (snapshot saved in %s)\n' ;;
+    bt_player_unavailable:ru) fmt='bt-restore: штатный bluealsa-aplay недоступен (снимок сохранён в %s)\n' ;;
+    bt_player_unavailable:en) fmt='bt-restore: the firmware bluealsa-aplay is unavailable (snapshot saved in %s)\n' ;;
+    bt_clear_dmix:ru) fmt='bt-restore: не удалось очистить зависший dmix (снимок сохранён в %s)\n' ;;
+    bt_clear_dmix:en) fmt='bt-restore: could not clear the stale dmix lock (snapshot saved in %s)\n' ;;
+    bt_player_start:ru) fmt='bt-restore: init-скрипт не запустил bluealsa-aplay (снимок сохранён в %s)\n' ;;
+    bt_player_start:en) fmt='bt-restore: the init script failed to start bluealsa-aplay (snapshot saved in %s)\n' ;;
+    bt_player_absent:ru) fmt='bt-restore: процесс bluealsa-aplay не появился (снимок сохранён в %s)\n' ;;
+    bt_player_absent:en) fmt='bt-restore: the bluealsa-aplay process did not appear (snapshot saved in %s)\n' ;;
+    bt_restore_incomplete:ru) fmt='bt-restore: не удалось завершить возврат владения (снимок сохранён в %s)\n' ;;
+    bt_restore_incomplete:en) fmt='bt-restore: could not finish restoring ownership (snapshot saved in %s)\n' ;;
+    rollback_start_failed:ru) fmt='rollback: супервизор не запустился\n' ;;
+    rollback_start_failed:en) fmt='rollback: supervisor did not start\n' ;;
+    supervisor_reloaded:ru) fmt='Супервизор перезапущен\n' ;;
+    supervisor_reloaded:en) fmt='supervisor reloaded\n' ;;
+    supervisor_stopped:ru) fmt='Супервизор остановлен (Pulsar отключён)\n' ;;
+    supervisor_stopped:en) fmt='supervisor stopped (not enabled)\n' ;;
+    rollback_replace_failed:ru) fmt='rollback: бинарь не заменён; перезапускаем текущий\n' ;;
+    rollback_replace_failed:en) fmt='rollback: the binary was not replaced; restarting the current one\n' ;;
+    rollback_flock_required:ru) fmt='rollback: требуется flock для безопасной замены бинаря\n' ;;
+    rollback_flock_required:en) fmt='rollback: flock is required to replace the binary safely\n' ;;
+    missing_executable:ru) fmt='%s/pulsar или supervise.sh отсутствуют или не исполняются, ничего не изменено\n' ;;
+    missing_executable:en) fmt='%s/pulsar or supervise.sh missing or not executable, nothing changed\n' ;;
+    hide_failed:ru) fmt='Не удалось отключить видимость и сопряжение Bluetooth; супервизор перезапускается для восстановления\n' ;;
+    hide_failed:en) fmt='Bluetooth hide failed; restarting the supervisor to recover\n' ;;
+    status_mode:ru) fmt='режим: %s\n' ;;
+    status_mode:en) fmt='mode: %s\n' ;;
+    status_pids:ru) fmt='PID pulsar: %s\nPID quasar: %s\n' ;;
+    status_pids:en) fmt='pulsar pid: %s\nquasar pid: %s\n' ;;
+    api_key_present:ru) fmt='Ключ API: задан\n' ;;
+    api_key_present:en) fmt='api key: set\n' ;;
+    api_key_absent:ru) fmt='Ключ API: не задан (API без шифрования)\n' ;;
+    api_key_absent:en) fmt='api key: not set (plaintext API)\n' ;;
+    api_key_removed:ru) fmt='Ключ API удалён\n' ;;
+    api_key_removed:en) fmt='api key removed\n' ;;
+    api_key_invalid:ru) fmt='Это не base64 от 32 байт (44 символа), ничего не изменено\n' ;;
+    api_key_invalid:en) fmt='not a base64 encoding of 32 bytes (44 characters), nothing changed\n' ;;
+    api_key_write_failed:ru) fmt='Не удалось записать %s/api_key\n' ;;
+    api_key_write_failed:en) fmt='cannot write %s/api_key\n' ;;
+    api_key_set:ru) fmt='Ключ API задан\n' ;;
+    api_key_set:en) fmt='api key set\n' ;;
+    usage:ru) fmt='Использование: %s enable|disable|restart|reload [--stop]|rollback|status|log [число строк]|api-key [base64|clear]|bt-restore\n' ;;
+    usage:en) fmt='usage: %s enable|disable|restart|reload [--stop]|rollback|status|log [lines]|api-key [base64|clear]|bt-restore\n' ;;
+    # i18n-end
+  esac
+  printf "$fmt" "$@"
+}
+
 require_meta() {
   if meta_id=$("$D/pulsar-meta" identity "$D" 2>/dev/null); then
     case "$meta_id" in *[!0-9:]*|:*|*:|*:*:*) ;; *:*) return 0 ;; esac
   fi
-  echo 'pulsar-meta недоступен: повторно запустите установщик Pulsar' >&2
+  msg meta_unavailable >&2
   return 1
 }
 
@@ -49,11 +172,11 @@ bt_test_clear() {
   bt_test_reserved || return 0
   bt_test_dir_trusted || {
     [ "$?" = 1 ] && return 0
-    echo 'Не удалось проверить метаданные тестового каталога Bluetooth' >&2
+    msg test_metadata >&2
     return 2
   }
   bt_test_reserved || return 0
-  echo 'Bluetooth тестового экземпляра не восстановлен: выполните test-stop' >&2
+  msg test_not_restored >&2
   return 1
 }
 
@@ -73,7 +196,7 @@ bt_test_wait() { bt_retry_metadata bt_test_clear; }
 
 bt_test_ctl() {
   if [ "$0" != "$bt_test_dir/ctl.sh" ] || ! bt_test_dir_trusted; then
-    echo 'bt-restore: требуется отдельный ctl.sh в закрытом тестовом каталоге' >&2
+    msg test_ctl >&2
     return 1
   fi
   bt_owner=$bt_test_owner
@@ -98,7 +221,7 @@ bt_check_owner_meta() {
       continue
     fi
     bt_exists "$start_marker" || continue
-    echo "Не удалось проверить владельца маркера Bluetooth: $start_marker" >&2
+    msg marker_metadata "$start_marker" >&2
     return 2
   done
 }
@@ -165,10 +288,10 @@ bt_no_lock() {
     bt_marker_uid=$("$D/pulsar-meta" uid "$bt_marker" 2>/dev/null) || {
       [ "$?" = 3 ] && continue
       bt_exists "$bt_marker" || continue
-      bt_error 'не удалось проверить владельца маркера'
+      bt_error bt_marker_owner
       return 2
     }
-    [ "$bt_marker_uid" != "$bt_lock_uid" ] || { bt_error 'для возврата владения нужен flock'; return 1; }
+    [ "$bt_marker_uid" != "$bt_lock_uid" ] || { bt_error bt_flock_required; return 1; }
   done
 }
 
@@ -230,7 +353,7 @@ stop_daemon() {
   i=0
   while [ $i -lt 10 ] && daemon_running; do sleep 1; i=$((i + 1)); done
   if daemon_running; then
-    echo "did not exit in 10 s, killing"
+    msg killing_daemon
     signal_daemon KILL
     i=0
     while [ $i -lt 5 ] && daemon_running; do sleep 1; i=$((i + 1)); done
@@ -268,7 +391,7 @@ start_supervisor_locked() {
 
 enable_ready() {
   if pidof supervise.sh >/dev/null 2>&1 && ! daemon_running; then
-    echo 'Супервизор ещё работает без демона: дождитесь завершения перехода и повторите ctl.sh enable' >&2
+    msg supervisor_without_daemon >&2
     return 1
   fi
 }
@@ -291,17 +414,17 @@ enable_wait() {
   i=0
   while [ -f "$D/enabled" ] && pidof supervise.sh >/dev/null 2>&1; do
     if daemon_running && ! pidof quasar_launcher2 maind >/dev/null 2>&1; then
-      echo 'enabled'
+      msg enabled
       return 0
     fi
     if [ "$i" -ge 3 ]; then
-      echo 'Запуск Pulsar ещё не подтверждён: проверьте ctl.sh status' >&2
+      msg startup_pending >&2
       return 76
     fi
     sleep 1
     i=$((i + 1))
   done
-  echo 'Супервизор завершился до запуска Pulsar' >&2
+  msg supervisor_exited_early >&2
   return 1
 }
 
@@ -310,20 +433,20 @@ disable_locked() {
   rm -f "$D/enabled" || return 1
   stop_service_locked || return 1
   bt_retry_metadata bt_for_owners bt_restore ||
-    { echo 'Bluetooth не восстановлен; после устранения ошибки повторите ctl.sh disable' >&2; return 1; }
+    { msg disable_restore_failed >&2; return 1; }
   bt_test_wait && [ ! -f "$D/enabled" ] || return 1
   pidof quasar_launcher2 >/dev/null 2>&1 || "$Q" start >/dev/null 2>&1 7>&- || return 1
   rm -f "$D/boot-error"
-  echo "disabled, Yandex stack started"
+  msg disabled
 }
 
 # After stopping the daemon: the supervisor restarts it; start one if `enabled` but none runs.
 restarted() {
   if [ -f "$D/enabled" ] && [ -x "$D/supervise.sh" ] && ! pidof supervise.sh >/dev/null 2>&1; then
-    start_supervisor || { echo 'supervisor did not start' >&2; return 1; }
-    echo "no supervisor was running, started one"
+    start_supervisor || { msg supervisor_start_failed >&2; return 1; }
+    msg supervisor_started
   else
-    echo "supervisor restarts it in ~1 s"
+    msg supervisor_restarts
   fi
 }
 
@@ -347,14 +470,14 @@ stop_service() {
 
 stop_service_locked() {
   stop_supervisors
-  stop_daemon || { echo "pulsar did not exit" >&2; return 1; }
-  wait_supervisors_gone || { echo "supervisor is still running" >&2; return 1; }
+  stop_daemon || { msg daemon_did_not_exit >&2; return 1; }
+  wait_supervisors_gone || { msg supervisor_still_running >&2; return 1; }
   # Старый supervisor не регистрирует ребёнка и не берёт блокировку запуска.
-  stop_daemon || { echo "pulsar did not exit" >&2; return 1; }
+  stop_daemon || { msg daemon_did_not_exit >&2; return 1; }
   rm -f "$D/.pulsar-daemon"
 }
 
-bt_error() { echo "bt-restore: $* (снимок сохранён в $bt_owner)" >&2; return 1; }
+bt_error() { msg "$@" "$bt_owner" >&2; return 1; }
 
 bt_effective_uid() { awk '$1 == "Uid:" { print $3; exit }' "$1/status" 2>/dev/null; }
 
@@ -382,11 +505,11 @@ bt_bluez_owner() {
 }
 
 bt_pin_bluez() {
-  bt_bluez=$(bt_bluez_owner) || bt_error 'не удалось определить владельца org.bluez'
+  bt_bluez=$(bt_bluez_owner) || bt_error bt_bluez_owner
 }
 
 bt_same_bluez() {
-  [ "$(bt_bluez_owner)" = "$bt_bluez" ] || bt_error 'владелец org.bluez сменился или недоступен'
+  [ "$(bt_bluez_owner)" = "$bt_bluez" ] || bt_error bt_bluez_changed
 }
 
 bt_restore_flag() {
@@ -394,7 +517,7 @@ bt_restore_flag() {
   [ "$2" = 0 ] || bt_value=true
   dbus-send --system --print-reply --reply-timeout=2000 "--dest=$bt_bluez" /org/bluez/hci0 \
     org.freedesktop.DBus.Properties.Set string:org.bluez.Adapter1 "string:$1" \
-    "variant:boolean:$bt_value" >/dev/null || bt_error "не удалось вернуть $1"
+    "variant:boolean:$bt_value" >/dev/null || bt_error bt_restore_flag "$1"
 }
 
 bt_read_owner() {
@@ -404,17 +527,17 @@ bt_read_owner() {
   bt_meta=$("$D/pulsar-meta" snapshot "$bt_owner" 2>/dev/null) || {
     [ "$?" = 3 ] && return 0
     bt_exists "$bt_owner" || return 0
-    bt_error 'не удалось проверить файл снимка'
+    bt_error bt_snapshot_metadata
     return 2
   }
   # Чужой объект по старому пути в /tmp не мог появиться при нашем захвате.
   if [ "${bt_meta%%:*}" != "$bt_uid" ]; then
-    [ "$bt_owner" != "$bt_test_owner" ] || { bt_error 'чужой файл тестового снимка'; return 1; }
+    [ "$bt_owner" != "$bt_test_owner" ] || { bt_error bt_foreign_test_snapshot; return 1; }
     return 0
   fi
   [ ! -L "$bt_owner" ] && [ -f "$bt_owner" ] &&
     { [ "$bt_meta" = "$bt_uid:600:6" ] || [ "$bt_meta" = "$bt_uid:600:9" ]; } ||
-    { bt_error 'некорректный файл снимка'; return 1; }
+    { bt_error bt_invalid_snapshot_file; return 1; }
   # Точка сохраняет перевод строки при подстановке; читаем не более девяти байт.
   bt_flags=$(head -c 9 "$bt_owner" && printf .) || return 1
   case "$bt_meta:$bt_flags" in
@@ -422,7 +545,7 @@ bt_read_owner() {
 .') bt_flags=${bt_flags#v2 }; bt_flags=${bt_flags%??} ;;
     "$bt_uid:600:6:"[01]' '[01]' '[01]'
 .') bt_flags=${bt_flags%??} ;;
-    *) bt_error 'некорректный формат снимка'; return 1 ;;
+    *) bt_error bt_invalid_snapshot_format; return 1 ;;
   esac
 }
 
@@ -434,7 +557,7 @@ bt_stopped() {
   if [ "$bt_owner" != "$bt_test_owner" ] && registered_daemon; then
     # PID известен и до exec, когда exe и имя ещё принадлежат оболочке.
     if [ "${1-}" != --self ] || [ "$daemon_pid" != "$PPID" ]; then
-      bt_error 'pulsar ещё работает'
+      bt_error bt_daemon_running
       return 1
     fi
   fi
@@ -449,9 +572,9 @@ bt_stopped() {
     bt_pids=${bt_pids:+$bt_pids }$bt_pid
   done
   if [ "${1-}" = --self ]; then
-    [ "$bt_pids" = "$PPID" ] || { bt_error 'запрос не от единственного процесса pulsar'; return 1; }
+    [ "$bt_pids" = "$PPID" ] || { bt_error bt_not_sole_daemon; return 1; }
   elif [ -n "$bt_pids" ]; then
-    bt_error 'pulsar ещё работает'
+    bt_error bt_daemon_running
     return 1
   fi
 }
@@ -470,10 +593,10 @@ bt_hide() {
 
 bt_restore_pending() {
   [ ! -L "$bt_pending" ] && [ -f "$bt_pending" ] ||
-    { bt_error 'некорректный файл незавершённой передачи'; return 1; }
+    { bt_error bt_invalid_pending_file; return 1; }
   pending_meta=$("$D/pulsar-meta" snapshot "$bt_pending" 2>/dev/null) ||
-    { bt_error 'не удалось прочитать маркер незавершённой передачи'; return 2; }
-  [ "$pending_meta" = "$bt_uid:600:0" ] || bt_error 'некорректный файл незавершённой передачи'
+    { bt_error bt_pending_metadata; return 2; }
+  [ "$pending_meta" = "$bt_uid:600:0" ] || bt_error bt_invalid_pending_file
 }
 
 # Те же ключи и проверка клиентов, что в supervise.sh перед запуском Pulsar.
@@ -505,7 +628,7 @@ bt_restore() {
       elif [ "$?" = 3 ] || ! bt_exists "$bt_pending"; then
         bt_pending=
       else
-        bt_error 'не удалось проверить владельца маркера'
+        bt_error bt_marker_owner
         return 2
       fi
     else
@@ -522,7 +645,7 @@ bt_restore() {
   if [ -n "$bt_pending" ]; then
     if [ "$bt_owner" != "$bt_legacy" ] && [ ! -e "$bt_pending" ] && [ ! -L "$bt_pending" ]; then
       (umask 077; set -C; : > "$bt_pending") ||
-        { bt_error 'не удалось отметить незавершённый возврат'; return 1; }
+        { bt_error bt_create_pending; return 1; }
     fi
     bt_restore_pending || return
   fi
@@ -532,7 +655,7 @@ bt_restore() {
   if [ "${bt_flags##* }" = 1 ]; then
     bt_player=$(readlink -f /usr/bin/bluealsa-aplay) &&
       [ -x "$bt_player" ] && [ -x "$bt_init" ] && [ -d "$bt_proc" ] ||
-      { bt_error 'штатный bluealsa-aplay недоступен'; return 1; }
+      { bt_error bt_player_unavailable; return 1; }
   fi
   bt_discover=${bt_flags#* }
   bt_pin_bluez &&
@@ -540,14 +663,14 @@ bt_restore() {
     bt_restore_flag Discoverable "${bt_discover%% *}" || return 1
   if [ "${bt_flags##* }" = 1 ] && ! bt_player_running; then
     if [ "${1-}" != --self ] && [ "$bt_owner" != "$bt_test_owner" ]; then
-      clear_dmix || { bt_error 'не удалось очистить зависший dmix'; return 1; }
+      clear_dmix || { bt_error bt_clear_dmix; return 1; }
     fi
     bt_same_bluez || return 1
     # Init-скрипт не должен передать блокировки запущенному проигрывателю.
-    "$bt_init" start 7>&- 8>&- 9>&- || { bt_error 'init-скрипт не запустил bluealsa-aplay'; return 1; }
+    "$bt_init" start 7>&- 8>&- 9>&- || { bt_error bt_player_start; return 1; }
     bt_wait=0
     while ! bt_player_running; do
-      [ "$bt_wait" -lt 3 ] || { bt_error 'процесс bluealsa-aplay не появился'; return 1; }
+      [ "$bt_wait" -lt 3 ] || { bt_error bt_player_absent; return 1; }
       sleep 1
       bt_wait=$((bt_wait + 1))
     done
@@ -556,12 +679,12 @@ bt_restore() {
   bt_same_bluez || return 1
   # При остановке между удалениями остаётся безопасный пустой маркер.
   rm -f "$bt_owner" && { [ -z "$bt_pending" ] || rm -f "$bt_pending"; } ||
-    bt_error 'не удалось завершить возврат владения'
+    bt_error bt_restore_incomplete
 }
 
 rollback_resume() {
   [ ! -f "$D/enabled" ] || start_supervisor_locked ||
-    { echo 'rollback: supervisor did not start' >&2; return 1; }
+    { msg rollback_start_failed >&2; return 1; }
 }
 
 rollback_locked() (
@@ -589,11 +712,11 @@ rollback_locked() (
     mv -f pulsar.bt-blocked.next pulsar.bt-blocked
     sync
     rollback_resume || exit 1
-    if [ -f "$D/enabled" ]; then echo "supervisor reloaded"
-    else echo "supervisor stopped (not enabled)"; fi
+    if [ -f "$D/enabled" ]; then msg supervisor_reloaded
+    else msg supervisor_stopped; fi
   else
     rm -f pulsar.bt-blocked.next
-    echo 'rollback: бинарь не заменён; перезапускаем текущий' >&2
+    msg rollback_replace_failed >&2
     rollback_resume
     exit 1
   fi
@@ -601,7 +724,7 @@ rollback_locked() (
 
 rollback() {
   command -v flock >/dev/null 2>&1 ||
-    { echo 'rollback: требуется flock для безопасной замены бинаря' >&2; return 1; }
+    { msg rollback_flock_required >&2; return 1; }
   service_try_locked rollback_locked
 }
 
@@ -630,10 +753,10 @@ case "$1" in
   enable)
     enable_ready && bt_retry_metadata enable_preflight || exit 1
     if [ ! -x "$D/pulsar" ] || [ ! -x "$D/supervise.sh" ]; then
-      echo "$D/pulsar or supervise.sh missing or not executable, nothing changed" >&2
+      msg missing_executable "$D" >&2
       exit 1
     fi
-    service_locked enable_locked || { echo 'supervisor did not start' >&2; exit 1; }
+    service_locked enable_locked || { msg supervisor_start_failed >&2; exit 1; }
     enable_wait
     ;;
   disable)
@@ -644,7 +767,7 @@ case "$1" in
     if restart_daemon; then
       restarted
     else
-      echo "pulsar did not exit" >&2
+      msg daemon_did_not_exit >&2
       exit 1
     fi
     ;;
@@ -660,12 +783,12 @@ case "$1" in
     if [ -f "$D/enabled" ] && [ -x "$D/supervise.sh" ]; then
       # Новый supervisor дождётся возврата владения или перезапустит демон для
       # восстановления BlueZ. Ошибка закрытия окна не должна оставить сервис выключенным.
-      service_locked bt_for_owners bt_hide || echo 'Bluetooth hide failed; restarting the supervisor to recover' >&2
-      start_supervisor || { echo 'supervisor did not start' >&2; exit 1; }
-      echo "supervisor reloaded"
+      service_locked bt_for_owners bt_hide || msg hide_failed >&2
+      start_supervisor || { msg supervisor_start_failed >&2; exit 1; }
+      msg supervisor_reloaded
     else
       service_locked bt_for_owners bt_hide || exit 1
-      echo "supervisor stopped (not enabled)"
+      msg supervisor_stopped
     fi
     ;;
   rollback)
@@ -677,9 +800,8 @@ case "$1" in
     require_meta && bt_service_clear
     ;;
   status)
-    [ -f "$D/enabled" ] && echo "mode: pulsar" || echo "mode: yandex"
-    echo "pulsar pid: $(pidof pulsar)"
-    echo "quasar pid: $(pidof quasar_launcher2 maind)"
+    if [ -f "$D/enabled" ]; then msg status_mode pulsar; else msg status_mode yandex; fi
+    msg status_pids "$(pidof pulsar)" "$(pidof quasar_launcher2 maind)"
     ;;
   log)
     if [ -f "$D/boot-error" ]; then
@@ -691,22 +813,22 @@ case "$1" in
   api-key)
     case "${2-}" in
       "")
-        [ -s "$D/api_key" ] && echo "api key: set" || echo "api key: not set (plaintext API)"
+        if [ -s "$D/api_key" ]; then msg api_key_present; else msg api_key_absent; fi
         ;;
       clear)
         bt_service_clear || exit 1
         rm -f "$D/api_key"
-        echo "api key removed"
-        restart_daemon || { echo "pulsar did not exit" >&2; exit 1; }
+        msg api_key_removed
+        restart_daemon || { msg daemon_did_not_exit >&2; exit 1; }
         restarted
         ;;
       *)
-        valid_key "$2" || { echo "not a base64 encoding of 32 bytes (44 characters), nothing changed" >&2; exit 1; }
+        valid_key "$2" || { msg api_key_invalid >&2; exit 1; }
         bt_service_clear || exit 1
         (umask 077; printf '%s' "$2" > "$D/api_key.tmp") && chmod 600 "$D/api_key.tmp" && mv "$D/api_key.tmp" "$D/api_key" \
-          || { rm -f "$D/api_key.tmp"; echo "cannot write $D/api_key" >&2; exit 1; }
-        echo "api key set"
-        restart_daemon || { echo "pulsar did not exit" >&2; exit 1; }
+          || { rm -f "$D/api_key.tmp"; msg api_key_write_failed "$D" >&2; exit 1; }
+        msg api_key_set
+        restart_daemon || { msg daemon_did_not_exit >&2; exit 1; }
         restarted
         ;;
     esac
@@ -736,7 +858,7 @@ case "$1" in
     esac
     ;;
   *)
-    echo "usage: $0 enable|disable|restart|reload [--stop]|rollback|status|log [lines]|api-key [base64|clear]|bt-restore"
+    msg usage "$0"
     exit 1
     ;;
 esac

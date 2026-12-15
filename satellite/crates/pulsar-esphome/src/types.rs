@@ -54,6 +54,8 @@ pub struct ApiConfig {
     pub clock_music_styles: Vec<String>,
     /// Варианты Select «Clock format».
     pub clock_formats: Vec<String>,
+    /// Варианты Select «Language»; пустой список отключает сущность.
+    pub station_languages: Vec<String>,
     /// Select «Zigbee role» options; empty: no Zigbee entities (no radio).
     pub zigbee_modes: Vec<String>,
     /// false: нет switch «Bluetooth speaker», text_sensor «Bluetooth» и действия `bt`
@@ -92,6 +94,7 @@ impl Default for ApiConfig {
             case_colors: Vec::new(),
             clock_music_styles: Vec::new(),
             clock_formats: Vec::new(),
+            station_languages: Vec::new(),
             zigbee_modes: Vec::new(),
             bluetooth: false,
             has_clock: true,
@@ -359,6 +362,7 @@ pub enum SelectId {
     CaseColor = 4,
     ClockMusic = 5,
     ClockFormat = 6,
+    Language = 7,
 }
 
 #[repr(u32)]

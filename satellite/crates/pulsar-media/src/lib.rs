@@ -6,6 +6,7 @@
 
 #[allow(unsafe_code)]
 mod gst;
+mod messages;
 pub mod mixer;
 mod pcm_out;
 mod player;

@@ -2,6 +2,7 @@
 //! (the firmware's, `CA_BUNDLE`), host names by rustls. The HTTP layer, its limits and its error
 //! texts are those of the C++ client this replaces (OpenSSL through dlopen).
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::io;
 use std::path::Path;
@@ -10,6 +11,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use pulsar_core::i18n::{Language, language};
 use rustls::{CertificateError, ClientConfig, RootCertStore};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, ServerName};
@@ -18,6 +20,8 @@ use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use tokio::time::{Instant, Sleep};
 use tokio_rustls::TlsConnector;
+
+use crate::messages as msg;
 
 /// The firmware's CA bundle (both models).
 pub const CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
@@ -30,8 +34,7 @@ const MAX_HEAD: usize = 65536;
 // Предел строки размера чанка, включая CRLF.
 const MAX_CHUNK_LINE: usize = 65536;
 const READ_CHUNK: usize = 16384;
-const CLOSED_IN_BODY: &str = "connection closed in the body";
-const TOO_LARGE: &str = "response too large";
+pub(crate) type Locale = fn() -> Language;
 
 #[derive(Debug, Default)]
 pub struct HttpsResponse {
@@ -49,12 +52,17 @@ pub struct HttpsResponse {
 #[derive(Clone)]
 pub struct Tls {
     connector: TlsConnector,
+    locale: Locale,
 }
 
 impl Tls {
     /// Reads and parses the bundle (blocking: call it off the runtime thread in the daemon).
     pub fn load(ca_bundle: &Path) -> Result<Tls, String> {
-        let fail = || format!("cannot load {}", ca_bundle.display());
+        Self::load_with_locale(ca_bundle, language)
+    }
+
+    pub(crate) fn load_with_locale(ca_bundle: &Path, locale: Locale) -> Result<Tls, String> {
+        let fail = || msg::ca_load(locale(), ca_bundle.display()).to_string();
         let pem = std::fs::read(ca_bundle).map_err(|_| fail())?;
         let mut roots = RootCertStore::empty();
         // Best effort, like OpenSSL's loader: bundles carry certificates webpki cannot parse.
@@ -66,16 +74,21 @@ impl Tls {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .map_err(|e| format!("TLS setup: {e}"))?
+            .map_err(|e| msg::tls_setup(locale(), e).to_string())?
             .with_root_certificates(roots)
             .with_no_client_auth();
         Ok(Tls {
             connector: TlsConnector::from(Arc::new(config)),
+            locale,
         })
+    }
+
+    pub(crate) fn language(&self) -> Language {
+        (self.locale)()
     }
 }
 
-/// Stops a running `https_get` at its next await point; it then fails with "cancelled".
+/// Stops a running `https_get` at its next await point; it then reports cancellation.
 #[derive(Default)]
 pub struct Cancel {
     set: Cell<bool>,
@@ -131,7 +144,7 @@ pub async fn https_get(
     };
     tokio::select! {
         biased;
-        () = cancel.cancelled() => HttpsResponse { error: "cancelled".into(), ..Default::default() },
+        () = cancel.cancelled() => HttpsResponse { error: msg::cancelled(tls.language()).into(), ..Default::default() },
         r = get => r,
     }
 }
@@ -149,7 +162,7 @@ async fn get(
     let mut hop = 0;
     loop {
         let Some(u) = parse_url(&url) else {
-            r.error = format!("not an https URL: {url}");
+            r.error = msg::bad_url(tls.language(), &url).to_string();
             return r;
         };
         let io = match connect(tls, &u).await {
@@ -160,7 +173,8 @@ async fn get(
             }
         };
         let follow = hop < max_redirects;
-        match exchange(io, &u, headers, max_bytes, follow, &mut progress, &mut r).await {
+        let conn = Conn::new(io, tls.locale);
+        match exchange(conn, &u, headers, max_bytes, follow, &mut progress, &mut r).await {
             Some(next) => {
                 url = next;
                 hop += 1;
@@ -226,7 +240,7 @@ async fn connect(
     let port: u16 = u
         .port
         .parse()
-        .map_err(|_| format!("resolve {host}: Servname not supported for ai_socktype"))?;
+        .map_err(|_| msg::resolve_service(tls.language(), host).to_string())?;
     let addrs = tokio::net::lookup_host((host.as_str(), port))
         .await
         .map_err(|e| {
@@ -235,9 +249,14 @@ async fn connect(
             let gai = text
                 .strip_prefix("failed to lookup address information: ")
                 .unwrap_or(&text);
-            format!("resolve {host}: {gai}")
+            msg::resolve(tls.language(), host, gai).to_string()
         })?;
-    let mut err = format!("connect {host}: no address");
+    enum ConnectFailure {
+        NoAddress,
+        TimedOut,
+        Io(io::Error),
+    }
+    let mut err = ConnectFailure::NoAddress;
     let mut tcp = None;
     for addr in addrs {
         match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
@@ -245,19 +264,27 @@ async fn connect(
                 tcp = Some(s);
                 break;
             }
-            Ok(Err(e)) => err = format!("connect {host}: {}", os_text(&e)),
-            Err(_) => err = format!("connect {host}: Connection timed out"),
+            Ok(Err(e)) => err = ConnectFailure::Io(e),
+            Err(_) => err = ConnectFailure::TimedOut,
         }
     }
-    let tcp = tcp.ok_or(err)?;
+    let tcp = tcp.ok_or_else(|| {
+        let lang = tls.language();
+        match err {
+            ConnectFailure::NoAddress => msg::connect_no_address(lang, host).to_string(),
+            ConnectFailure::TimedOut => msg::connect_timeout(lang, host).to_string(),
+            ConnectFailure::Io(e) => msg::connect(lang, host, os_text(&e)).to_string(),
+        }
+    })?;
     let name = ServerName::try_from(host.clone()).map_err(|e| format!("TLS {host}: {e}"))?;
     tls.connector
-        .connect(name, Timed::new(tcp))
+        .connect(name, Timed::new(tcp, tls.locale))
         .await
         .map_err(
             |e| match e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()) {
                 Some(rustls::Error::InvalidCertificate(c)) => {
-                    format!("TLS {host}: certificate: {}", certificate_text(c))
+                    let lang = tls.language();
+                    msg::tls_certificate(lang, host, certificate_text(lang, c)).to_string()
                 }
                 Some(tls_err) => format!("TLS {host}: {tls_err}"),
                 None => format!("TLS {host}: {}", os_text(&e)),
@@ -266,31 +293,32 @@ async fn connect(
 }
 
 /// OpenSSL's words (X509_verify_cert_error_string) for the common failures, as HA showed them.
-fn certificate_text(e: &CertificateError) -> String {
+fn certificate_text(lang: Language, e: &CertificateError) -> Cow<'static, str> {
     match e {
         CertificateError::Expired | CertificateError::ExpiredContext { .. } => {
-            "certificate has expired".into()
+            msg::certificate_expired(lang)
         }
         CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. } => {
-            "certificate is not yet valid".into()
+            msg::certificate_not_yet_valid(lang)
         }
         CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => {
-            "hostname mismatch".into()
+            msg::certificate_wrong_host(lang)
         }
-        CertificateError::UnknownIssuer => "unable to get local issuer certificate".into(),
-        CertificateError::BadSignature => "certificate signature failure".into(),
-        CertificateError::Revoked => "certificate revoked".into(),
+        CertificateError::UnknownIssuer => msg::certificate_unknown_issuer(lang),
+        CertificateError::BadSignature => msg::certificate_bad_signature(lang),
+        CertificateError::Revoked => msg::certificate_revoked(lang),
         CertificateError::InvalidPurpose | CertificateError::InvalidPurposeContext { .. } => {
-            "unsupported certificate purpose".into()
+            msg::certificate_wrong_purpose(lang)
         }
-        other => other.to_string(),
+        other => return Cow::Owned(other.to_string()),
     }
+    .into()
 }
 
 /// One request on a connected stream. Fills `r` and returns the next URL if the response is a
 /// redirect to follow.
 async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
-    io: S,
+    mut c: Conn<S>,
     u: &Url,
     headers: &[&str],
     max_bytes: usize,
@@ -298,10 +326,6 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     progress: &mut Option<&mut dyn FnMut(usize, usize)>,
     r: &mut HttpsResponse,
 ) -> Option<String> {
-    let mut c = Conn {
-        io,
-        buf: Vec::new(),
-    };
     let mut req = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept-Encoding: identity\r\n",
         u.path, u.host
@@ -312,7 +336,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     }
     req.push_str("\r\n");
     if let Err(e) = c.write_all(req.as_bytes()).await {
-        r.error = format!("write: {}", os_text(&e));
+        r.error = msg::request_write((c.locale)(), os_text(&e)).to_string();
         return None;
     }
     let head = match c.read_head().await {
@@ -325,7 +349,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     let head = match parse_head(&head) {
         Some(head) => head,
         None => {
-            r.error = "bad status line".into();
+            r.error = msg::bad_status((c.locale)()).into();
             return None;
         }
     };
@@ -467,6 +491,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 struct Conn<S> {
     io: S,
     buf: Vec<u8>,
+    locale: Locale,
 }
 
 enum Fill {
@@ -475,6 +500,14 @@ enum Fill {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
+    fn new(io: S, locale: Locale) -> Self {
+        Self {
+            io,
+            buf: Vec::new(),
+            locale,
+        }
+    }
+
     async fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         self.io.write_all(data).await?;
         self.io.flush().await
@@ -493,7 +526,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             // A close without TLS close_notify ends the stream like a clean close, as on the
             // C++ client's OpenSSL 1.1 (SSL_ERROR_SYSCALL with errno 0).
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(Fill::Closed),
-            Err(e) => Err(format!("read: {}", os_text(&e))),
+            Err(e) => Err(msg::response_read((self.locale)(), os_text(&e)).to_string()),
         }
     }
 
@@ -506,7 +539,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 return Ok(head);
             }
             if self.buf.len() > MAX_HEAD || matches!(self.fill(READ_CHUNK).await?, Fill::Closed) {
-                return Err("connection closed in the response header".into());
+                return Err(msg::closed_in_header((self.locale)()).into());
             }
         }
     }
@@ -515,7 +548,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     async fn more(&mut self, limit: usize) -> Result<(), String> {
         match self.fill(limit).await? {
             Fill::More => Ok(()),
-            Fill::Closed => Err(CLOSED_IN_BODY.into()),
+            Fill::Closed => Err(msg::closed_in_body((self.locale)()).into()),
         }
     }
 
@@ -529,7 +562,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         progress: &mut Option<&mut dyn FnMut(usize, usize)>,
     ) -> Result<(), String> {
         if length > 0 && length as u64 > max_bytes as u64 {
-            return Err(TOO_LARGE.into());
+            return Err(msg::too_large((self.locale)()).into());
         }
         if chunked {
             loop {
@@ -540,7 +573,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                         break start + eol;
                     }
                     if end == MAX_CHUNK_LINE {
-                        return Err(TOO_LARGE.into());
+                        return Err(msg::too_large((self.locale)()).into());
                     }
                     // Последний байт может быть началом CRLF на стыке чтений.
                     start = end.saturating_sub(1);
@@ -553,7 +586,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                     return Ok(());
                 }
                 if (out.len() as u64).saturating_add(n) > max_bytes as u64 {
-                    return Err(TOO_LARGE.into());
+                    return Err(msg::too_large((self.locale)()).into());
                 }
                 let n = n as usize;
                 while self.buf.len() < n + 2 {
@@ -576,7 +609,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         loop {
             out.append(&mut self.buf);
             if out.len() > max_bytes {
-                return Err(TOO_LARGE.into());
+                return Err(msg::too_large((self.locale)()).into());
             }
             if let Some(p) = progress {
                 p(out.len(), total);
@@ -589,7 +622,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 Fill::More => {}
                 // Without a length the body ends with the connection.
                 Fill::Closed if length < 0 => return Ok(()),
-                Fill::Closed => return Err(CLOSED_IN_BODY.into()),
+                Fill::Closed => return Err(msg::closed_in_body((self.locale)()).into()),
             }
         }
     }
@@ -604,19 +637,25 @@ struct Timed<S> {
 }
 
 impl<S> Timed<S> {
-    fn new(io: S) -> Self {
+    fn new(io: S, locale: Locale) -> Self {
         Timed {
             io,
-            read: Deadline::default(),
-            write: Deadline::default(),
+            read: Deadline {
+                sleep: None,
+                locale,
+            },
+            write: Deadline {
+                sleep: None,
+                locale,
+            },
         }
     }
 }
 
-#[derive(Default)]
 struct Deadline {
     /// Armed while an operation is pending.
     sleep: Option<Pin<Box<Sleep>>>,
+    locale: Locale,
 }
 
 impl Deadline {
@@ -636,7 +675,7 @@ impl Deadline {
         // tokio-rustls takes that for "not ready" and would wait without a wakeup.
         Poll::Ready(Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "Resource temporarily unavailable",
+            msg::io_timeout((self.locale)()),
         )))
     }
 }

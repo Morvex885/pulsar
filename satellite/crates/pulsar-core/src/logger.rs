@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use tokio::sync::Notify;
 
-use crate::sys;
+use crate::{i18n::language, messages, sys};
 
 /// The C++ daemon formatted into char[1024]: at most 1023 bytes of message survive.
 const MSG_MAX: usize = 1023;
@@ -292,7 +292,10 @@ impl Core {
         if self.sink_dropped > 0 {
             out.push(LogLine {
                 level: Level::Warn,
-                text: format!("[W][log.rs]: {} log lines dropped", self.sink_dropped),
+                text: format!(
+                    "[W][log.rs]: {}",
+                    messages::dropped(language(), self.sink_dropped)
+                ),
             });
             self.sink_dropped = 0;
         }
@@ -359,7 +362,7 @@ impl Core {
         };
         let mut notify = false;
         if last.repeats > 0 {
-            let msg = format!("last message repeated {} times", last.repeats);
+            let msg = messages::repeated(language(), last.repeats).to_string();
             notify = self.emit(
                 last.level,
                 basename(&last.file),
@@ -557,7 +560,7 @@ mod tests {
         assert_eq!(out.0, ["W a.rs:1 busy"]);
 
         core.write(30_000, 2, f, 1, "busy", false, &mut out);
-        assert_eq!(out.0[1..], ["W a.rs:1 last message repeated 3 times"]);
+        assert_eq!(out.0[1..], ["W a.rs:1 Повторов последнего сообщения: 3"]);
 
         // The next report window starts at the report.
         core.write(59_999, 2, f, 1, "busy", false, &mut out);
@@ -567,7 +570,7 @@ mod tests {
         core.write(60_000, 2, f, 2, "busy", false, &mut out);
         assert_eq!(
             out.0[2..],
-            ["W a.rs:1 last message repeated 1 times", "W a.rs:2 busy"]
+            ["W a.rs:1 Повторов последнего сообщения: 1", "W a.rs:2 busy"]
         );
 
         // Same text at another level is a different record, and nothing was pending.
@@ -588,7 +591,7 @@ mod tests {
             texts,
             [
                 "[I][a.rs:5]: tick",
-                "[I][a.rs:5]: last message repeated 1 times",
+                "[I][a.rs:5]: Повторов последнего сообщения: 1",
                 "[I][a.rs:6]: tock"
             ]
         );
@@ -646,7 +649,7 @@ mod tests {
             lines[0],
             LogLine {
                 level: Level::Warn,
-                text: "[W][log.rs]: 88 log lines dropped".into()
+                text: "[W][log.rs]: Пропущено строк журнала: 88".into()
             }
         );
         assert_eq!(lines[1].text, "[I][a.rs:1]: line 88");

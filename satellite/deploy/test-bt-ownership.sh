@@ -66,7 +66,7 @@ export REAL_DATE REAL_PIDOF REAL_MKTEMP
 export REAL_FLOCK
 export PULSAR_DIR=$BT_FIXTURE/data PULSAR_LOG=$BT_FIXTURE/supervise.log PULSAR_Q=$BT_FIXTURE/bin/quasar
 export PULSAR_BT_OWNER=$BT_FIXTURE/owner PULSAR_BT_PROC=$BT_FIXTURE/proc PULSAR_BT_INIT=$BT_FIXTURE/bin/init
-export PULSAR_TAG=isolated PULSAR_LITE2=station.invalid
+export PULSAR_TAG=isolated PULSAR_LITE2=station.invalid PULSAR_LANG=en
 export XDG_CONFIG_HOME=$BT_FIXTURE/config
 unset PULSAR_BT_MANAGED PULSAR_LONG
 mkdir -p "$BT_FIXTURE/bin" "$BT_FIXTURE/test" "$BT_FIXTURE/lock" "$PULSAR_BT_PROC" "$PULSAR_DIR"
@@ -527,7 +527,7 @@ sh "$station" lite2 status >/dev/null
 printf '%s\n' station.invalid > "$station_file"
 PULSAR_LITE2= sh "$station" lite2 status >/dev/null
 printf '%s\n' station.invalid extra > "$station_file"
-invalid=$(PULSAR_LITE2= sh "$station" lite2 status 2>&1) && fail 'accepted a multi-line destination'
+invalid=$(PULSAR_LANG=ru PULSAR_LITE2= sh "$station" lite2 status 2>&1) && fail 'accepted a multi-line destination'
 case "$invalid" in *'ожидается одна строка с SSH-назначением'*) ;; *) fail "$invalid" ;; esac
 
 # Пробник и восстановление без снимка ничего не мутируют.
@@ -920,11 +920,20 @@ chmod +x "$BT_FIXTURE/no-flock-binary"
 install_fixture "$BT_FIXTURE/no-flock-binary"
 trace
 touch "$BT_FIXTURE/test/bt-reserved"
-GONE_META_PATH="$BT_FIXTURE/test" MOCK_ENABLE_START=1 PATH="$no_flock" ctl enable
+printf 'language=ru\nlanguage=EN_gb' > "$PULSAR_DIR/state.conf"
+: > "$PULSAR_LOG"
+msg=$(GONE_META_PATH="$BT_FIXTURE/test" MOCK_ENABLE_START=1 PATH="$no_flock" ctl enable)
+[ "$msg" = enabled ] || fail "expected English enable result: $msg"
 GONE_META_PATH="$BT_FIXTURE/test" PATH="$no_flock" /bin/sh "$PULSAR_DIR/supervise.sh"
 expect 'quasar:stop
 supervisor:start
 unmanaged:no-flock'
+grep -q '^=== start ' "$PULSAR_LOG"
+grep -q '^=== exit 0 after [0-9][0-9]*s ' "$PULSAR_LOG"
+printf 'language=rU-RU\n' > "$PULSAR_DIR/state.conf"
+msg=$(PATH="$no_flock" ctl api-key)
+[ "$msg" = 'Ключ API: не задан (API без шифрования)' ] || fail "expected Russian API key status: $msg"
+rm "$PULSAR_DIR/state.conf"
 rm -f "$BT_FIXTURE/supervisor-running"
 rm "$BT_FIXTURE/test/bt-reserved"
 for identity_path in "$PULSAR_DIR" "$PULSAR_DIR/pulsar"; do
@@ -953,13 +962,20 @@ cp "$PULSAR_DIR/pulsar" "$PULSAR_DIR/pulsar.prev"
 mv "$PULSAR_DIR/pulsar-meta" "$BT_FIXTURE/meta.saved"
 printf '%s\n' 'existing test key' > "$PULSAR_DIR/api_key"
 for absent in missing non-executable empty-executable; do
+  meta_text='pulsar-meta недоступен: повторно запустите установщик Pulsar'
+  boot_text='штатный стек оставлен'
   case "$absent" in
     non-executable)
       cp "$BT_FIXTURE/meta.saved" "$PULSAR_DIR/pulsar-meta"
-      chmod 644 "$PULSAR_DIR/pulsar-meta" ;;
+      chmod 644 "$PULSAR_DIR/pulsar-meta"
+      printf 'language=EN-GB\n' > "$PULSAR_DIR/state.conf"
+      meta_text='pulsar-meta unavailable: run the Pulsar installer again'
+      boot_text='left the Yandex stack running' ;;
     empty-executable)
       : > "$PULSAR_DIR/pulsar-meta"
-      chmod 755 "$PULSAR_DIR/pulsar-meta" ;;
+      chmod 755 "$PULSAR_DIR/pulsar-meta"
+      printf '%s\n' 'language=en' "language=\$(touch '$BT_FIXTURE/state-executed')" \
+        "extra=\$(touch '$BT_FIXTURE/state-executed')" > "$PULSAR_DIR/state.conf" ;;
   esac
   trace
   rm -f "$PULSAR_DIR/enabled"
@@ -971,18 +987,27 @@ for absent in missing non-executable empty-executable; do
   reject ctl api-key clear
   reject ctl api-key AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
   [ "$(cat "$PULSAR_DIR/api_key")" = 'existing test key' ] || fail 'broken helper changed API key'
+  rc=0
+  msg=$(PATH="$no_flock" ctl boot-check 2>&1) || rc=$?
+  [ "$rc" = 1 ] && [ "$msg" = "$meta_text" ] || fail "boot-check: $rc ($msg)"
   rm -f "$PULSAR_DIR/boot-error"
   rm -f "$BT_FIXTURE/metadata-retry-held" "$BT_FIXTURE/metadata-retry-release"
-  HOLD_METADATA_RETRY=1 sh "$PULSAR_DIR/supervise.sh" &
+  HOLD_METADATA_RETRY=1 PATH="$no_flock" /bin/sh "$PULSAR_DIR/supervise.sh" &
   waiting_supervisor=$!
   await_file "$BT_FIXTURE/metadata-retry-held"
   kill -0 "$waiting_supervisor" || fail 'supervisor exited instead of waiting for metadata'
-  ctl log 1 | grep -q '^=== supervise: pulsar-meta недоступен'
+  [ "$(cat "$PULSAR_DIR/boot-error")" = "=== supervise: $meta_text" ] ||
+    fail 'supervisor localized its missing helper diagnostic incorrectly'
   rm "$PULSAR_DIR/enabled"
   touch "$BT_FIXTURE/metadata-retry-release"
-  reject wait "$waiting_supervisor"
+  rc=0
+  wait "$waiting_supervisor" || rc=$?
+  [ "$rc" = 1 ] || fail "supervisor status after disable: $rc"
   touch "$PULSAR_DIR/enabled"
-  reject sh "$BT_FIXTURE/boot.sh"
+  rc=0
+  PATH="$no_flock" /bin/sh "$BT_FIXTURE/boot.sh" || rc=$?
+  [ "$rc" = 1 ] && [ "$(cat "$PULSAR_DIR/boot-error")" = "=== boot: $boot_text: $meta_text" ] ||
+    fail "boot status or localized diagnostic: $rc ($(cat "$PULSAR_DIR/boot-error"))"
   ctl status >/dev/null
   ctl api-key >/dev/null
   [ -f "$PULSAR_DIR/enabled" ] && [ -f "$BT_FIXTURE/pulsar-running" ] &&
@@ -994,9 +1019,13 @@ for absent in missing non-executable empty-executable; do
   cmp "$PULSAR_DIR/pulsar.prev" "$BT_FIXTURE/no-flock-binary"
   expect ''
 done
-grep -q 'pulsar-meta недоступен' "$PULSAR_DIR/boot-error"
+[ ! -e "$BT_FIXTURE/state-executed" ] || fail 'station script executed contents of state.conf'
 rm -f "$PULSAR_LOG"
-sh "$station" lite2 log 1 | grep -q '^=== boot: .*pulsar-meta недоступен'
+printf 'language=en\n' > "$PULSAR_DIR/state.conf"
+expected_log=$(cat "$PULSAR_DIR/boot-error")
+[ "$(ctl log 1)" = "$expected_log" ] || fail 'ctl log changed the boot diagnostic'
+[ "$(sh "$station" lite2 log 1)" = "$expected_log" ] || fail 'station log changed the boot diagnostic'
+rm "$PULSAR_DIR/state.conf"
 mv -f "$BT_FIXTURE/meta.saved" "$PULSAR_DIR/pulsar-meta"
 rm "$PULSAR_BT_OWNER" "$PULSAR_DIR/pulsar.prev" "$BT_FIXTURE/pulsar-running" "$BT_FIXTURE/supervisor-running" "$PULSAR_DIR/api_key"
 touch "$BT_FIXTURE/test/bt-reserved"
@@ -1099,6 +1128,10 @@ for reservation in kept removed yandex startup-crash legacy; do
     "$BT_FIXTURE/metadata-supervisor-exited"
   launch_path=$no_flock
   owner_override=$PULSAR_BT_OWNER
+  if [ "$reservation" = kept ]; then
+    printf 'language=ru\n' > "$PULSAR_DIR/state.conf"
+    : > "$PULSAR_LOG"
+  fi
   if [ "$reservation" = legacy ]; then launch_path=$PATH; owner_override=; fi
   if [ "$reservation" = startup-crash ]; then
     launch_path=$PATH
@@ -1114,7 +1147,13 @@ for reservation in kept removed yandex startup-crash legacy; do
 supervisor:start'
   [ -f "$PULSAR_DIR/enabled" ] && [ -f "$BT_FIXTURE/test/bt-reserved" ] ||
     fail 'supervisor did not wait for Bluetooth metadata with the reservation in place'
-  if [ "$reservation" != kept ]; then rm "$BT_FIXTURE/test/bt-reserved"; fi
+  if [ "$reservation" = kept ]; then
+    grep -q '^=== supervise: Не удалось проверить метаданные тестового каталога Bluetooth' "$PULSAR_LOG"
+    printf 'language=en\n' > "$PULSAR_DIR/state.conf.new"
+    mv "$PULSAR_DIR/state.conf.new" "$PULSAR_DIR/state.conf"
+  else
+    rm "$BT_FIXTURE/test/bt-reserved"
+  fi
   if [ "$reservation" = yandex ]; then touch "$BT_FIXTURE/quasar-running"; fi
   if [ "$reservation" = legacy ]; then
     (umask 077; printf '1 1 1\n' > "$BT_FIXTURE/legacy-owner")
@@ -1134,8 +1173,9 @@ supervisor:start'
     kept)
     expect 'quasar:stop
 supervisor:start'
+    grep -q '^=== supervise: Bluetooth ownership for the test instance has not been restored: run test-stop' "$PULSAR_LOG"
     [ -f "$BT_FIXTURE/test/bt-reserved" ] || fail 'supervisor removed the active reservation'
-    rm "$BT_FIXTURE/test/bt-reserved" "$PULSAR_DIR/enabled" ;;
+    rm "$BT_FIXTURE/test/bt-reserved" "$PULSAR_DIR/enabled" "$PULSAR_DIR/state.conf" ;;
     removed)
     expect 'quasar:stop
 supervisor:start
@@ -1449,7 +1489,7 @@ EOF
 chmod +x "$t/pulsar-meta"
 mv "$PULSAR_DIR/pulsar-meta" "$BT_FIXTURE/meta.saved"
 # У старой установки без helper разрешён только системный stat.
-msg=$(sh "$station" lite2 stop 2>&1) && fail 'stop proceeded without a metadata provider'
+msg=$(PULSAR_LANG=En-gB sh "$station" lite2 stop 2>&1) && fail 'stop proceeded without a metadata provider'
 case "$msg" in *'pulsar-meta unavailable:'*) ;; *) fail "$msg" ;; esac
 [ -f "$BT_FIXTURE/pulsar-running" ] && [ -f "$BT_FIXTURE/supervisor-running" ] ||
   fail 'stop changed service state without a metadata provider'

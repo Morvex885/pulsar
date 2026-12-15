@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -30,13 +29,13 @@ func findAdb() bool {
 	}
 	pkg, ok := ptPackages[runtime.GOOS]
 	if !ok || (runtime.GOOS == "linux" && runtime.GOARCH != "amd64") {
-		fmt.Fprintln(os.Stderr, "adb not found (Android platform-tools): install it, e.g. sudo apt install adb")
+		fmt.Fprintln(os.Stderr, tr("adb_install"))
 		return false
 	}
 	url := ptBase + pkg.file
-	fmt.Fprintf(os.Stderr, "adb not found: downloading Android SDK Platform-Tools 37.0.1 from %s (terms: https://developer.android.com/studio/terms)\n", url)
+	fmt.Fprintln(os.Stderr, tr("adb_downloading", url))
 	if err := fetchPlatformTools(url, pkg.size, pkg.sha1, dest); err != nil {
-		fmt.Fprintf(os.Stderr, "platform-tools: %v; install adb yourself (Android platform-tools)\n", err)
+		fmt.Fprintln(os.Stderr, tr("adb_download_failed", err))
 		return false
 	}
 	adbPath = local
@@ -49,7 +48,7 @@ func startServer() bool {
 	cmd := exec.Command(adbPath, "start-server")
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	if err := cmd.Run(); err != nil {
-		fmt.Fprintln(os.Stderr, "adb start-server failed")
+		fmt.Fprintln(os.Stderr, tr("adb_start_failed"))
 		return false
 	}
 	return true
@@ -105,7 +104,7 @@ func isConnected(s string) bool {
 	return false
 }
 
-var errNoStatus = errors.New("no exit status")
+var errNoStatus = &diagnostic{key: "shell_no_status"}
 
 // shRaw runs cmd on the device and returns its output (newlines as sent) and an error for adb
 // failures or a non-zero remote status. adb shell on these firmwares always exits 0 and adds \r:
@@ -122,7 +121,7 @@ func shRaw(serial, cmd string) (string, error) {
 	}
 	out, rc := o[:i], o[i+len("__rc="):]
 	if rc != "0" {
-		return out, fmt.Errorf("exit %s", rc)
+		return out, &diagnostic{key: "shell_exit", args: []any{rc}}
 	}
 	return out, nil
 }

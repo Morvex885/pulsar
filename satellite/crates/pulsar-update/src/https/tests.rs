@@ -86,7 +86,7 @@ async fn exchange_script(
     let mut progress: Option<&mut dyn FnMut(usize, usize)> = Some(&mut record);
     let mut r = HttpsResponse::default();
     let next = exchange(
-        &mut script,
+        Conn::new(&mut script, || Language::En),
         &u,
         &["User-Agent: test/1"],
         max_bytes,
@@ -338,16 +338,16 @@ async fn chunk_line_limit_allows_split_crlf_and_large_payload() {
 #[tokio::test]
 async fn oversized_chunk_line_leaves_remaining_input_unread() {
     let line = format!("1;{}", "x".repeat(MAX_CHUNK_LINE - 3));
-    let mut conn = Conn {
-        io: Script {
+    let mut conn = Conn::new(
+        Script {
             pieces: pieces(&[&line, "\r\nx\r\n0\r\n\r\n"]).into(),
             written: Vec::new(),
         },
-        buf: Vec::new(),
-    };
+        || Language::En,
+    );
     let mut body = Vec::new();
     let result = conn.read_body(-1, true, 1, &mut body, &mut None).await;
-    assert_eq!(result.unwrap_err(), TOO_LARGE);
+    assert_eq!(result.unwrap_err(), "response too large");
     assert!(body.is_empty());
     assert_eq!(
         conn.io.pieces.front().unwrap().as_ref().unwrap().as_slice(),
@@ -408,7 +408,7 @@ async fn redirects_followed_or_returned() {
 #[tokio::test(start_paused = true)]
 async fn io_timeout_per_operation() {
     let (client, mut server) = tokio::io::duplex(4);
-    let mut io = Timed::new(client);
+    let mut io = Timed::new(client, || Language::En);
     let start = Instant::now();
     let mut buf = [0u8; 8];
     let (n, ()) = tokio::join!(io.read(&mut buf), async {
@@ -445,40 +445,42 @@ fn sha256() {
 #[test]
 fn ca_bundle_loading() {
     assert_eq!(
-        Tls::load(Path::new("/nonexistent/ca.pem")).err().as_deref(),
+        Tls::load_with_locale(Path::new("/nonexistent/ca.pem"), || Language::En)
+            .err()
+            .as_deref(),
         Some("cannot load /nonexistent/ca.pem")
     );
     // No certificate in it.
     let key = data("server.key");
     assert_eq!(
-        Tls::load(&key).err(),
+        Tls::load_with_locale(&key, || Language::En).err(),
         Some(format!("cannot load {}", key.display()))
     );
-    assert!(Tls::load(&data("ca.pem")).is_ok());
+    assert!(Tls::load_with_locale(&data("ca.pem"), || Language::En).is_ok());
 }
 
 #[test]
 fn certificate_words() {
     assert_eq!(
-        certificate_text(&CertificateError::Expired),
+        certificate_text(Language::En, &CertificateError::Expired),
         "certificate has expired"
     );
     assert_eq!(
-        certificate_text(&CertificateError::NotValidYet),
+        certificate_text(Language::En, &CertificateError::NotValidYet),
         "certificate is not yet valid"
     );
     assert_eq!(
-        certificate_text(&CertificateError::UnknownIssuer),
+        certificate_text(Language::En, &CertificateError::UnknownIssuer),
         "unable to get local issuer certificate"
     );
     assert_eq!(
-        certificate_text(&CertificateError::NotValidForName),
+        certificate_text(Language::En, &CertificateError::NotValidForName),
         "hostname mismatch"
     );
 }
 
 fn tls() -> Tls {
-    Tls::load(&data("ca.pem")).expect("test CA")
+    Tls::load_with_locale(&data("ca.pem"), || Language::En).expect("test CA")
 }
 
 async fn local<F: Future>(f: F) -> F::Output {
@@ -498,6 +500,14 @@ async fn get(url: &str, max_redirects: u32) -> HttpsResponse {
     .await
 }
 
+#[tokio::test]
+async fn invalid_url_keeps_the_input_and_status_in_russian() {
+    let tls = Tls::load_with_locale(&data("ca.pem"), || Language::Ru).expect("test CA");
+    let url = "http://localhost/путь";
+    let r = https_get(&tls, url, &[], 100, None, None, 5).await;
+    assert_eq!(r.status, 0);
+    assert_eq!(r.error, "Не является URL HTTPS: http://localhost/путь");
+}
 #[tokio::test]
 async fn over_tls() {
     local(async {
@@ -641,7 +651,8 @@ async fn connection_and_certificate_errors() {
         let r = get(&format!("https://127.0.0.1:{}/", s.port), 5).await;
         assert_eq!(r.error, "TLS 127.0.0.1: certificate: hostname mismatch");
 
-        let other = Tls::load(&data("other-ca.pem")).expect("other CA");
+        let other =
+            Tls::load_with_locale(&data("other-ca.pem"), || Language::En).expect("other CA");
         let r = https_get(&other, &s.url("/"), &[], 100, None, None, 5).await;
         assert_eq!(
             (r.status, r.error.as_str()),

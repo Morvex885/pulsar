@@ -59,6 +59,7 @@ fn spawn_test(server: &Server) -> (UpdaterHandle, UnboundedReceiver<UpdateEvent>
         current_version: "v1.0.0".into(),
         ca_bundle: data("ca.pem"),
         origin: server.url("/"),
+        locale: || Language::En,
     })
 }
 

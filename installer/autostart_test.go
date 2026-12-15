@@ -74,7 +74,7 @@ func TestRootfsGuard(t *testing.T) {
 	}
 	for _, c := range cases {
 		r := rootfsGuard(c.cmdline, c.mapper, c.df)
-		if (r == "") != c.ok {
+		if (r == nil) != c.ok {
 			t.Errorf("%s: got %q, want ok=%v", c.name, r, c.ok)
 		}
 	}

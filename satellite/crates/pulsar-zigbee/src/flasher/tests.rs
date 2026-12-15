@@ -54,7 +54,7 @@ fn crc_and_ybl_parse_match_cxx_golden() {
                 "ybl {name} ok version={:08x} manufacturer={:04x} image_type={:04x}",
                 i.version, i.manufacturer, i.image_type
             ),
-            Err(e) => format!("ybl {name} err {e}"),
+            Err(e) => format!("ybl {name} err {}", e.render(Language::En)),
         })
     };
     case("valid", &ybl(0x200, 0x5001_0203, 0x140A, 0x0580));
@@ -103,17 +103,31 @@ fn ybl_load_names_the_path() {
     let bad = dir.join("bad.ybl");
     std::fs::write(&bad, b"nope").unwrap();
     assert_eq!(
-        ybl_load(&bad).unwrap_err(),
+        ybl_load(&bad).unwrap_err().render(Language::En).to_string(),
         format!("{}: file too short", bad.display())
     );
     let missing = dir.join("missing.ybl");
     assert_eq!(
-        ybl_load(&missing).unwrap_err(),
+        ybl_load(&missing)
+            .unwrap_err()
+            .render(Language::En)
+            .to_string(),
         format!("cannot read {}", missing.display())
+    );
+    assert_eq!(
+        ybl_load(&bad).unwrap_err().render(Language::Ru).to_string(),
+        format!("{}: файл слишком короткий", bad.display())
+    );
+    assert_eq!(
+        ybl_load(&missing)
+            .unwrap_err()
+            .render(Language::Ru)
+            .to_string(),
+        format!("не удалось прочитать {}", missing.display())
     );
     // A directory opens and reads as nothing, as with the C++ stream.
     assert_eq!(
-        ybl_load(&dir).unwrap_err(),
+        ybl_load(&dir).unwrap_err().render(Language::En).to_string(),
         format!("{}: file too short", dir.display())
     );
 }
@@ -130,7 +144,7 @@ fn refuses_a_path_that_is_not_a_tty() {
     std::fs::write(&l.tty, "").unwrap();
     let err = radio_flash(&l, &[1, 2, 3], &mut |_| {}).unwrap_err();
     assert_eq!(
-        err,
+        err.render(Language::En).to_string(),
         format!("cannot open {}: Inappropriate ioctl for device", l.tty)
     );
     assert_eq!(std::fs::read(&l.tty).unwrap(), b"");
@@ -289,7 +303,7 @@ fn flash_case(s: Script) {
         format!("flash {}", s.name),
         match result {
             Ok(()) => "result ok".into(),
-            Err(e) => format!("result err {e}"),
+            Err(e) => format!("result err {}", e.render(Language::En)),
         },
         format!("progress{progress}"),
         format!("lines boot={boot} reset={reset}"),
@@ -383,7 +397,7 @@ fn flash_refuses_undrivable_lines() {
         boot: "/nonexistent/zb-boot/value".into(),
     };
     let err = radio_flash(&l, &[1, 2, 3], &mut |_| {}).unwrap_err();
-    assert_eq!(err, "cannot drive the radio's reset/boot lines");
+    assert!(matches!(err, FlashError::Lines));
     // Nothing reached the radio: the closed slave reads as EIO (or end), never as data.
     let mut buf = [0u8; 16];
     assert!(!matches!(std::io::Read::read(&mut master, &mut buf), Ok(n) if n > 0));

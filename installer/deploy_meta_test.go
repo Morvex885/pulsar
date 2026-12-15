@@ -17,8 +17,8 @@ func TestDeployMeta(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldRoot, oldADB, oldOpts := root, adbPath, opts
-	t.Cleanup(func() { root, adbPath, opts = oldRoot, oldADB, oldOpts })
+	oldRoot, oldADB, oldOpts, oldLang := root, adbPath, opts, installerLanguage
+	t.Cleanup(func() { root, adbPath, opts, installerLanguage = oldRoot, oldADB, oldOpts, oldLang })
 	const working = "#!/bin/sh\n[ \"$1\" = identity ] && [ -d \"$2\" ] && echo 12:345\n"
 	const nonzero = "#!/bin/sh\necho 12:345; exit 1\n"
 	const controller = `#!/bin/sh
@@ -39,7 +39,8 @@ if [ "$1" = enable ]; then exit "${META_ENABLE_STATUS:-0}"; fi
 		{"nonzero", nonzero, "old helper", "", 0o755, false, true},
 		{"identical-nonzero", nonzero, nonzero, "", 0o755, false, true},
 		{"bad-output", "#!/bin/sh\necho not-an-inode\n", "old helper", "", 0o755, false, true},
-		{"missing", "", "old helper", "", 0o755, false, false},
+		{"missing-ru", "", "old helper", "", 0o755, false, false},
+		{"missing-en", "", "old helper", "", 0o755, false, false},
 		{"interrupted-supervisor", working, "old helper", "supervise.sh.new", 0o755, false, true},
 		{"interrupted-after-supervisor", working, "old helper", "after-supervisor", 0o755, false, true},
 		{"interrupted-supervisor-sync", working, "old helper", "sync-supervisor", 0o755, false, true},
@@ -127,10 +128,36 @@ esac
 			remote := filepath.Join(device, "pulsar-meta")
 			write(remote, tc.existing, tc.mode)
 			var ok bool
+			var stderr *os.File
+			if strings.HasPrefix(tc.name, "missing-") {
+				installerLanguage = strings.TrimPrefix(tc.name, "missing-")
+				var err error
+				stderr, err = os.Create(filepath.Join(tmp, "stderr"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				oldStderr := os.Stderr
+				os.Stderr = stderr
+				t.Cleanup(func() {
+					os.Stderr = oldStderr
+					installerLanguage = oldLang
+					stderr.Close()
+				})
+			}
 			if tc.ok {
 				_, _, ok = deployFiles("fixture", bin, "armhf", "", false)
 			} else {
 				ok, _, _ = installOne(station{serial: "fixture", arch: "armhf"})
+			}
+			if stderr != nil {
+				want := "не удалось установить pulsar-meta: "
+				if installerLanguage == "en" {
+					want = "cannot install pulsar-meta: "
+				}
+				output := contents(stderr.Name())
+				if !strings.Contains(output, want+filepath.Join(build, "pulsar-meta")) {
+					t.Fatalf("missing localized error with the helper path: %q", output)
+				}
 			}
 			commands := contents(trace)
 			if ok != tc.ok || strings.Contains(commands, "push /data/pulsar/.pulsar-meta.") != tc.upload {

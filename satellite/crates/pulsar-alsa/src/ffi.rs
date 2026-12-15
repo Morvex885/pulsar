@@ -1,12 +1,16 @@
 //! libasound through dlopen: every symbol is resolved once into [`Lib`]; the safe wrappers below
 //! are the only callers of those pointers.
 
+use std::borrow::Cow;
 use std::error::Error as _;
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 
 use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_NOW};
+use pulsar_core::i18n::language;
+
+use crate::messages as msg;
 
 pub(crate) const SONAME: &str = "libasound.so.2";
 
@@ -235,7 +239,7 @@ pub(crate) fn lib() -> Result<&'static Lib, &'static str> {
     LIB.get_or_init(|| {
         let path = LIB_PATH.get().copied().unwrap_or_default();
         let path = if path.is_empty() { SONAME } else { path };
-        load_from(path).inspect_err(|e| log::error!("alsa: {e}"))
+        load_from(path).inspect_err(|e| log::error!("{}", msg::load_failed(language(), e)))
     })
     .as_ref()
     .map_err(String::as_str)
@@ -266,14 +270,14 @@ impl Lib {
         self.modern_aliases
     }
 
-    pub(crate) fn strerror(&self, err: i32) -> String {
+    pub(crate) fn strerror(&self, err: i32) -> Cow<'_, str> {
         // SAFETY: snd_strerror returns a static NUL-terminated string for any value.
         let s = unsafe { (self.strerror)(err) };
         if s.is_null() {
-            return format!("error {err}");
+            return Cow::Owned(msg::error_number(language(), err).to_string());
         }
         // SAFETY: non-null, NUL-terminated, static.
-        unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(s) }.to_string_lossy()
     }
 
     pub(crate) fn set_quiet_error_handler(&'static self) {
@@ -320,15 +324,17 @@ unsafe extern "C" fn quiet_handler(
     // calls themselves.
     // Only when stderr itself logs at debug level (as the C++ daemon); otherwise nothing reaches
     // the sink.
-    if pulsar_core::stderr_level() < log::LevelFilter::Debug {
+    if pulsar_core::stderr_level() < log::LevelFilter::Debug
+        || !log::log_enabled!(log::Level::Debug)
+    {
         return;
     }
     let text = |p: *const c_char| {
         if p.is_null() {
-            String::new()
+            Cow::Borrowed("")
         } else {
             // SAFETY: alsa-lib passes NUL-terminated strings (__FILE__, __func__).
-            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+            unsafe { CStr::from_ptr(p) }.to_string_lossy()
         }
     };
     let (file, function) = (text(file), text(function));

@@ -5,13 +5,35 @@
 # If /data/pulsar/enabled exists: stop the Yandex stack started by onboot.sh and run
 # pulsar under a restart loop. adbd and dropbear are never touched.
 D=/data/pulsar
+
+msg() {
+  key=$1
+  shift
+  lang=ru
+  # Настройки — данные; последнее значение language имеет приоритет.
+  { while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        language=*)
+          line=${line#language=}
+          case "${line%%[-_]*}" in [Ee][Nn]) lang=en ;; *) lang=ru ;; esac ;;
+      esac
+    done < "$D/state.conf"; } 2>/dev/null
+  case "$key:$lang" in
+    # i18n-begin
+    stack_left:ru) fmt='=== boot: штатный стек оставлен: %s\n' ;;
+    stack_left:en) fmt='=== boot: left the Yandex stack running: %s\n' ;;
+    # i18n-end
+  esac
+  printf "$fmt" "$@"
+}
+
 [ -f "$D/enabled" ] || exit 0
 # Never stop the Yandex stack when there is nothing to replace it with.
 [ -x "$D/pulsar" ] && [ -x "$D/supervise.sh" ] || exit 0
 boot_admitted() {
   if detail=$(PULSAR_DIR=$D "$D/ctl.sh" boot-check 2>&1); then return 0; fi
   # В общем /tmp нельзя безопасно открыть новый лог из root-скрипта.
-  printf '=== boot: штатный стек оставлен: %s\n' "$detail" > "$D/boot-error"
+  msg stack_left "$detail" > "$D/boot-error"
   return 1
 }
 boot_admitted || exit 1

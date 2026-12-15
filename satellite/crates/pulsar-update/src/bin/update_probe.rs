@@ -15,12 +15,17 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use pulsar_core::i18n::{init_from_env, language};
 use pulsar_update::https::{self, CA_BUNDLE, HttpsResponse, Tls};
 use pulsar_update::{Release, UpdateEvent};
+
+#[path = "../update_probe_messages.rs"]
+mod msg;
 
 const REPO: &str = pulsar_update::UPDATE_REPO;
 
 fn main() -> ExitCode {
+    init_from_env();
     let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let args: Vec<String> = raw
         .iter()
@@ -34,8 +39,11 @@ fn main() -> ExitCode {
         (Some("install"), 6) => run(install(&args[2..5], PathBuf::from(&raw[5]))),
         _ => {
             eprintln!(
-                "usage: {} versions | get <url> | check [owner/repo] | install <version> <bin_url> <sums_url> <binary>",
-                args.first().map_or("update_probe", String::as_str)
+                "{}",
+                msg::usage(
+                    language(),
+                    args.first().map_or("update_probe", String::as_str)
+                )
             );
             ExitCode::from(2)
         }
@@ -45,6 +53,10 @@ fn main() -> ExitCode {
 /// Lines to stdout; a closed pipe is not an error worth a panic here.
 fn out(bytes: &[u8]) {
     let _ = std::io::stdout().write_all(bytes);
+}
+
+fn out_line(text: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stdout(), "{text}");
 }
 
 fn versions() -> ExitCode {
@@ -78,7 +90,7 @@ fn run(fut: impl Future<Output = ExitCode>) -> ExitCode {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("tokio runtime: {e}");
+            eprintln!("{}", msg::runtime(language(), e));
             return ExitCode::FAILURE;
         }
     };
@@ -104,15 +116,21 @@ async fn get(url: &str) -> ExitCode {
             ..Default::default()
         },
     };
-    let error = if r.error.is_empty() { "" } else { ", error: " };
-    out(format!(
-        "status {}, {} bytes, sha256 {}{error}{}\n",
+    let lang = language();
+    let error = std::fmt::from_fn(|f| {
+        if r.error.is_empty() {
+            Ok(())
+        } else {
+            write!(f, "{}", msg::response_error(lang, &r.error))
+        }
+    });
+    out_line(msg::response(
+        lang,
         r.status,
         r.body.len(),
-        https::sha256_hex(&r.body),
-        r.error
-    )
-    .as_bytes());
+        &https::sha256_hex(&r.body),
+        error,
+    ));
     if r.status != 200 {
         // printf("%.400s"): up to 400 bytes, cut at a NUL.
         let body = &r.body[..r.body.len().min(400)];
@@ -142,7 +160,7 @@ async fn check(repo: &str) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    out(format!("error: {e}\n").as_bytes());
+                    out_line(msg::check_error(language(), &e));
                     ExitCode::FAILURE
                 }
             };
@@ -170,11 +188,11 @@ async fn install(args: &[String], binary: PathBuf) -> ExitCode {
             UpdateEvent::Installed { result, .. } => {
                 return match result {
                     Ok(()) => {
-                        out(b"installed\n");
+                        out_line(msg::installed(language()));
                         ExitCode::SUCCESS
                     }
                     Err((e, fatal)) => {
-                        out(format!("error (fatal={}): {e}\n", u8::from(fatal)).as_bytes());
+                        out_line(msg::install_error(language(), u8::from(fatal), &e));
                         ExitCode::FAILURE
                     }
                 };

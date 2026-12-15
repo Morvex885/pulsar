@@ -5,8 +5,10 @@
 
 #[allow(unsafe_code)]
 mod ffi;
+mod messages;
 
 use ffi::{HwParams, MixerValue, RawCtl, RawPcm, SwParams};
+use pulsar_core::i18n::language;
 use pulsar_core::model::Model;
 
 /// Applies the model's process-wide ALSA settings before any thread or audio library starts:
@@ -38,13 +40,13 @@ pub fn has_modern_aliases() -> bool {
 /// snd_strerror; without libasound, the C library's text for the errno.
 pub fn strerror(err: i32) -> String {
     match ffi::lib() {
-        Ok(lib) => lib.strerror(err),
+        Ok(lib) => lib.strerror(err).into_owned(),
         Err(_) => {
-            let s = std::io::Error::from_raw_os_error(err.saturating_neg()).to_string();
-            match s.find(" (os error") {
-                Some(i) => s[..i].to_owned(),
-                None => s,
+            let mut s = std::io::Error::from_raw_os_error(err.saturating_neg()).to_string();
+            if let Some(i) = s.find(" (os error") {
+                s.truncate(i);
             }
+            s
         }
     }
 }
@@ -280,7 +282,7 @@ impl Pcm {
 pub fn enable_output(model: &Model) {
     for path in model.amp_enable_paths {
         if !pulsar_core::sysfs::write_file(path, "1\n") {
-            log::warn!("amp: cannot write '{path}'");
+            log::warn!("{}", messages::amp_write(language(), path));
         }
     }
 }
@@ -360,5 +362,17 @@ mod tests {
         };
         assert!(err.contains("libasound-does-not-exist.so.2"), "{err}");
         assert!(err.contains("cannot open shared object file"), "{err}");
+        for (lang, prefix) in [
+            (pulsar_core::i18n::Language::En, "alsa: "),
+            (
+                pulsar_core::i18n::Language::Ru,
+                "alsa: не удалось загрузить libasound: ",
+            ),
+        ] {
+            assert_eq!(
+                super::messages::load_failed(lang, &err).to_string(),
+                format!("{prefix}{err}")
+            );
+        }
     }
 }

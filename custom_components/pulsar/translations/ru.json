@@ -45,7 +45,32 @@
       }
     }
   },
+  "selector": {
+    "period": {"options": {"current": "Текущая", "daily": "По дням", "hourly": "По часам"}},
+    "when": {"options": {"today": "Сегодня", "tomorrow": "Завтра"}}
+  },
   "panel": {
+    "version_notice": "Установлена версия {version}. [Настройки навыков]({settings_url}) · [Что нового]({release_url})",
+    "translations_failed": "Не удалось загрузить переводы.",
+    "messages": {
+      "entry_missing": "Запись Pulsar не найдена",
+      "entry_ambiguous": "Найдено несколько записей Pulsar",
+      "entry_mismatch": "Запись не соответствует запросу",
+      "entry_not_loaded": "Запись не загружена",
+      "pipeline_missing": "Конвейер Assist не найден",
+      "playlist_offset": "Ожидается целое неотрицательное число",
+      "music_server_unavailable": "Music Assistant не загружен",
+      "playlist_failed": "Не удалось прочитать плейлисты",
+      "settings_applying": "Настройки применяются",
+      "voice_failed": "Не удалось выполнить операцию с голосом",
+      "operation_active": "Уже выполняется другая операция панели",
+      "settings_changed": "Настройки изменились",
+      "settings_apply_failed": "Не удалось применить сохранённые настройки Pulsar",
+      "entry_replaced": "Запись была заменена",
+      "voice_stage_failed": "Ошибка настройки голоса на этапе {stage}",
+      "met_api_deprecated": "MET Norway предупреждает об устаревшей версии API прогноза",
+      "duplicate_sentence": "Дублирующийся шаблон Assist: {phrase}"
+    },
     "title_home": "Выберите навык",
     "title_music_setup": "Музыка",
     "music_home_summary": "Assist, быстрые команды и лайк с колонки.",
@@ -402,7 +427,8 @@
     "response_answer_warning": "Если не вставить исходный ответ, ваш текст заменит и обычные ответы, и сообщения об ошибках.",
     "response_insert_answer": "Вставить ответ",
     "response_insert_sentence": "Вставить вопрос",
-    "response_language_help": "Переменная language позволяет выбрать текст для русского или английского ответа, например:",
+    "response_language_help": "Переменная language позволяет выбрать текст для языка ответа, например:",
+    "response_example_prefix": "По моим данным, ",
     "response_preview": "Предпросмотр",
     "response_preview_failed": "Не удалось загрузить предпросмотр.",
     "response_preview_help": "Используются только вымышленные вопрос и ответ. Команды не выполняются, звук не воспроизводится, состояние дома не читается.",

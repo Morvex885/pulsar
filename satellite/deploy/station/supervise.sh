@@ -31,6 +31,67 @@ MINUP=5
 BACKOFF_MIN=3
 BACKOFF_MAX=30
 
+msg() {
+  key=$1
+  shift
+  lang=ru
+  # При каждом сообщении читаем последнее значение, не исполняя файл.
+  { while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        language=*)
+          line=${line#language=}
+          case "${line%%[-_]*}" in [Ee][Nn]) lang=en ;; *) lang=ru ;; esac ;;
+      esac
+    done < "$D/state.conf"; } 2>/dev/null
+  case "$key:$lang" in
+    # i18n-begin
+    meta_unavailable:ru) fmt='pulsar-meta недоступен: повторно запустите установщик Pulsar' ;;
+    meta_unavailable:en) fmt='pulsar-meta unavailable: run the Pulsar installer again' ;;
+    test_metadata:ru) fmt='Не удалось проверить метаданные тестового каталога Bluetooth' ;;
+    test_metadata:en) fmt='Could not check the Bluetooth test directory metadata' ;;
+    test_not_restored:ru) fmt='Bluetooth тестового экземпляра не восстановлен: выполните test-stop' ;;
+    test_not_restored:en) fmt='Bluetooth ownership for the test instance has not been restored: run test-stop' ;;
+    yandex_running:ru) fmt='Штатный стек уже запущен: для передачи управления выполните ctl.sh enable' ;;
+    yandex_running:en) fmt='The Yandex stack is already running: run ctl.sh enable to hand over control' ;;
+    marker_owner:ru) fmt='Не удалось определить владельца маркера Bluetooth: %s' ;;
+    marker_owner:en) fmt='could not read Bluetooth marker owner: %s' ;;
+    restore_failed:ru) fmt='Не удалось восстановить Bluetooth; другой бинарь и стек Яндекса не запускаются' ;;
+    restore_failed:en) fmt='Bluetooth restore failed; not starting another binary or the Yandex stack' ;;
+    marker_left:ru) fmt='После восстановления Bluetooth остался маркер владения' ;;
+    marker_left:en) fmt='Bluetooth restore left an ownership marker in place' ;;
+    no_binary:ru) fmt='Нет рабочего бинаря; Pulsar отключён, запускается стек Яндекса' ;;
+    no_binary:en) fmt='no usable binary; disabled, starting the Yandex stack' ;;
+    dmix_removed:ru) fmt='=== alsa: удалена зависшая блокировка dmix (%s) %s\n' ;;
+    dmix_removed:en) fmt='=== alsa: removed stale dmix lock (%s) %s\n' ;;
+    binary_missing:ru) fmt='%s отсутствует или не исполняется' ;;
+    binary_missing:en) fmt='%s missing or not executable' ;;
+    prev_restored:ru) fmt='Восстановлен бинарь .prev' ;;
+    prev_restored:en) fmt='restored .prev' ;;
+    binary_identity:ru) fmt='Не удалось определить inode %s; повторяем попытку' ;;
+    binary_identity:en) fmt='could not identify %s; retrying' ;;
+    snapshot_size:ru) fmt='Не удалось определить размер снимка Bluetooth: %s' ;;
+    snapshot_size:en) fmt='could not read Bluetooth snapshot size: %s' ;;
+    daemon_running:ru) fmt='pulsar ещё работает (PID %s); второй экземпляр не запускается' ;;
+    daemon_running:en) fmt='pulsar is still running (pid %s); not starting another instance' ;;
+    register_child:ru) fmt='Не удалось зарегистрировать дочерний процесс pulsar' ;;
+    register_child:en) fmt='could not register pulsar child' ;;
+    daemon_exit:ru) fmt='=== exit %d через %d с %s\n' ;;
+    daemon_exit:en) fmt='=== exit %d after %ds %s\n' ;;
+    close_pairing:ru) fmt='Не удалось сбросить флаги сопряжения Bluetooth после выхода демона' ;;
+    close_pairing:en) fmt='Bluetooth pairing flags could not be closed after daemon exit' ;;
+    rollback:ru) fmt='Сбоев подряд за короткое время: %d; восстановлен .prev (неисправный бинарь сохранён как .bad)' ;;
+    rollback:en) fmt='%d short crashes in a row, rolled back to .prev (bad binary kept as .bad)' ;;
+    rollback_api_key:ru) fmt='Сбоев подряд за короткое время: %d; восстановлен .prev (неисправный бинарь сохранён как .bad); задан api_key: предыдущий бинарь может не поддерживать шифрование API, поэтому Home Assistant (где сохранён ключ) может не подключиться — удалите ключ в HA или добавьте устройство заново' ;;
+    rollback_api_key:en) fmt='%d short crashes in a row, rolled back to .prev (bad binary kept as .bad); api_key is set: the previous binary may not support API encryption, so Home Assistant (which holds the key) may be unable to connect - remove the key in HA or re-add the device' ;;
+    crashes_after_rollback:ru) fmt='Сбоев подряд за короткое время: %d, в том числе с восстановленным .prev; Pulsar отключён, запускается стек Яндекса' ;;
+    crashes_after_rollback:en) fmt='%d short crashes in a row, also with the rolled-back .prev; disabled, starting the Yandex stack' ;;
+    crashes_no_previous:ru) fmt='Сбоев подряд за короткое время: %d, нет другого предыдущего бинаря для отката; Pulsar отключён, запускается стек Яндекса' ;;
+    crashes_no_previous:en) fmt='%d short crashes in a row, no different previous binary to fall back to; disabled, starting the Yandex stack' ;;
+    # i18n-end
+  esac
+  printf "$fmt" "$@"
+}
+
 # Seconds since boot: unaffected by clock steps (NTP / time from Home Assistant).
 uptime_s() { read -r u _ < /proc/uptime; echo "${u%%.*}"; }
 
@@ -41,14 +102,20 @@ rotate() {
   fi
 }
 
-say() { echo "=== supervise: $* $(date)" >> "$LOG"; }
+say() {
+  {
+    printf '=== supervise: '
+    msg "$@"
+    printf ' %s\n' "$(date)"
+  } >> "$LOG"
+}
 
 meta_ready() {
   meta_id=$("$D/pulsar-meta" identity "$D" 2>/dev/null) || return 1
   case "$meta_id" in *[!0-9:]*|:*|*:|*:*:*) return 1 ;; *:*) return 0 ;; *) return 1 ;; esac
 }
 if ! meta_ready; then
-  echo '=== supervise: pulsar-meta недоступен: повторно запустите установщик Pulsar' > "$D/boot-error"
+  { printf '=== supervise: '; msg meta_unavailable; printf '\n'; } > "$D/boot-error"
   # boot и ctl могли уже остановить штатный стек после успешной проверки.
   while :; do
     [ -f "$D/enabled" ] && ! pidof quasar_launcher2 maind >/dev/null 2>&1 || exit 1
@@ -95,11 +162,11 @@ bt_test_clear() {
   bt_test_mode=$("$D/pulsar-meta" mode "$bt_test_dir" 2>/dev/null) || {
     [ "$?" = 3 ] && return 0
     bt_exists "$bt_test_dir" || return 0
-    say 'Не удалось проверить метаданные тестового каталога Bluetooth'
+    say test_metadata
     return 2
   }
   [ "$bt_test_mode" = "$bt_test_uid:700" ] && bt_test_reserved || return 0
-  say 'Bluetooth тестового экземпляра не восстановлен: выполните test-stop'
+  say test_not_restored
   return 1
 }
 
@@ -114,7 +181,7 @@ bt_test_wait() {
 
 deferred_handoff_clear() {
   if [ "${PULSAR_WAIT_BT_ADMISSION:-0}" = 1 ] && pidof quasar_launcher2 maind >/dev/null 2>&1; then
-    say 'Штатный стек уже запущен: для передачи управления выполните ctl.sh enable'
+    say yandex_running
     # ctl сам берёт блокировку запуска перед возвратом снимка.
     exec 7>&-
     restore_legacy_bt && wait_restore_bt || return 1
@@ -172,7 +239,7 @@ our_marker() {
   marker_uid=$("$D/pulsar-meta" uid "$1" 2>/dev/null) || {
     [ "$?" = 3 ] && return 1
     bt_exists "$1" || return 1
-    say "could not read Bluetooth marker owner: $1"
+    say marker_owner "$1"
     return 2
   }
   [ "$marker_uid" = "$2" ]
@@ -182,7 +249,7 @@ restore_bt() {
   restore_owner=${1:-$bt_owner}
   if [ -n "$restore_owner" ] && { bt_exists "$restore_owner" || bt_exists "$restore_owner.pending"; }; then
     if ! PULSAR_BT_OWNER=$restore_owner "$D/ctl.sh" bt-restore >> "$LOG" 2>&1; then
-      say "Bluetooth restore failed; not starting another binary or the Yandex stack"
+      say restore_failed
       return 1
     fi
     # Старый ctl мог вернуть успех, не зная о снимке или маркере передачи.
@@ -190,7 +257,7 @@ restore_bt() {
     for marker in "$restore_owner" "$restore_owner.pending"; do
       our_marker "$marker" "$restore_uid"
       case $? in
-        0) say "Bluetooth restore left an ownership marker in place"; return 1 ;;
+        0) say marker_left; return 1 ;;
         2) return 1 ;;
       esac
     done
@@ -246,7 +313,7 @@ give_back() { # Возврат стека Яндекса, как в ctl.sh disab
   bt_test_wait || exit 1
   # Не прерываем переход из-за временной ошибки после снятия enabled.
   [ -f "$D/enabled" ] && rm -f "$D/enabled" || exit 1
-  say "$1; disabled, starting the Yandex stack"
+  say "$@"
   pidof quasar_launcher2 >/dev/null 2>&1 || "$Q" start >/dev/null 2>&1
   exit 1
 }
@@ -268,7 +335,7 @@ clear_dmix() {
       ipcrm -S "0x$k" && removed="$removed sem 0x$k"
     fi
   done
-  [ -z "$removed" ] || echo "=== alsa: removed stale dmix lock (${removed# }) $(date)" >> "$LOG"
+  [ -z "$removed" ] || msg dmix_removed "${removed# }" "$(date)" >> "$LOG"
 }
 
 # Запись находится в доверенном $D; starttime отличает ребёнка от повторно
@@ -336,16 +403,16 @@ while [ -f "$D/enabled" ]; do
   if [ -n "$bt_owner" ] && bt_exists "$bt_owner.pending"; then wait_restore_bt || exit 0; fi
   rotate
   if [ ! -x "$BIN" ]; then
-    say "$BIN missing or not executable"
+    say binary_missing "$BIN"
     if [ "$swapped" = 0 ] && [ -x "$BIN.prev" ]; then
       wait_restore_bt || exit 0
       [ ! -x "$BIN" ] || continue
-      install_prev && swapped=1 && fails=0 && say "restored .prev" && continue
+      install_prev && swapped=1 && fails=0 && say prev_restored && continue
     fi
-    give_back "no usable binary"
+    give_back no_binary
   fi
   inode=$("$D/pulsar-meta" identity "$BIN") || {
-    say "could not identify $BIN; retrying"
+    say binary_identity "$BIN"
     sleep "$BACKOFF_MIN"
     continue
   }
@@ -364,7 +431,7 @@ while [ -f "$D/enabled" ]; do
         if owner_size=$("$D/pulsar-meta" size "$bt_owner" 2>/dev/null); then
           if [ "$owner_size" = 6 ]; then wait_restore_bt || exit 0; fi
         elif [ "$?" != 3 ] && bt_exists "$bt_owner"; then
-          say "could not read Bluetooth snapshot size: $bt_owner"
+          say snapshot_size "$bt_owner"
           sleep "$BACKOFF_MIN"
           continue
         fi
@@ -422,7 +489,7 @@ while [ -f "$D/enabled" ]; do
   esac
   deferred_handoff_clear || exit 1
   if registered_daemon; then
-    say "pulsar is still running (pid $daemon_pid); not starting another instance"
+    say daemon_running "$daemon_pid"
     exit 1
   fi
   last_inode=$inode
@@ -436,17 +503,17 @@ while [ -f "$D/enabled" ]; do
       mv -f "$daemon_record.tmp" "$daemon_record"); then
     kill -KILL "$child" 2>/dev/null
     wait "$child"
-    say 'could not register pulsar child'
+    say register_child
     exit 1
   fi
   exec 7>&-
   wait "$child"
   rc=$?
   up=$(($(uptime_s) - t0))
-  echo "=== exit $rc after ${up}s $(date)" >> "$LOG"
+  msg daemon_exit "$rc" "$up" "$(date)" >> "$LOG"
   if bt_pending && ! bt_exists "$bt_owner.pending"; then
     "$D/ctl.sh" bt-restore --hide >> "$LOG" 2>&1 ||
-      say "Bluetooth pairing flags could not be closed after daemon exit"
+      say close_pairing
   fi
   if [ $up -ge $LONG ]; then
     # Короткий сбой запуска не завершает отложенную передачу управления.
@@ -467,13 +534,13 @@ while [ -f "$D/enabled" ]; do
       [ "$last_inode" = "$("$D/pulsar-meta" identity "$BIN")" ] || continue
       if { [ "$BIN" -ef "$BIN.bad" ] || ln -f "$BIN" "$BIN.bad"; } && install_prev; then
         swapped=1 fails=0 backoff=$BACKOFF_MIN
-        note=; [ -f "$D/api_key" ] && note="; api_key is set: the previous binary may not support API encryption, so Home Assistant (which holds the key) may be unable to connect - remove the key in HA or re-add the device"
-        say "$CRASHES short crashes in a row, rolled back to .prev (bad binary kept as .bad)$note"
+        if [ -f "$D/api_key" ]; then say rollback_api_key "$CRASHES"
+        else say rollback "$CRASHES"; fi
         continue
       fi
     fi
-    if [ "$swapped" = 1 ]; then give_back "$CRASHES short crashes in a row, also with the rolled-back .prev"
-    else give_back "$CRASHES short crashes in a row, no different previous binary to fall back to"; fi
+    if [ "$swapped" = 1 ]; then give_back crashes_after_rollback "$CRASHES"
+    else give_back crashes_no_previous "$CRASHES"; fi
   fi
   sleep $backoff
   backoff=$((backoff * 2))

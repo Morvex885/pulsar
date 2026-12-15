@@ -28,9 +28,11 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import llm
 from homeassistant.helpers.script import Script
+from homeassistant.loader import async_get_integration
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant.common import MockConfigEntry
 
+from custom_components.pulsar import language
 from custom_components.pulsar.const import DOMAIN, NOTIFIED_VERSION, entity_id
 from custom_components.pulsar.settings import music_setup_defaults
 
@@ -89,6 +91,75 @@ async def panel(hass, hass_ws_client):
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     return entry, await hass_ws_client()
+
+
+async def test_panel_locale_can_exist_without_assist_pack(
+    hass, hass_ws_client, monkeypatch, tmp_path
+):
+    from homeassistant.components.persistent_notification.helpers import (
+        _async_get_or_create_notifications,
+    )
+
+    locale = "qaa"
+    integration = await async_get_integration(hass, DOMAIN)
+    english = (integration.file_path / "translations" / "en.json").read_text(encoding="utf-8")
+    translations = tmp_path / "translations"
+    translations.mkdir()
+    (translations / "en.json").write_text(english, encoding="utf-8")
+    (translations / "ru.json").write_text("{ invalid JSON", encoding="utf-8")
+    resource = json.loads(english)
+    resource["panel"].update(
+        title_music_setup="Musique",
+        translations_failed="Traductions indisponibles.",
+        retry="Réessayer",
+        version_notice="Version {version}. [Réglages]({settings_url}) · [Notes]({release_url})",
+    )
+    resource["panel"]["messages"]["entry_mismatch"] = "La configuration ne correspond pas."
+    (translations / f"{locale}.json").write_text(json.dumps(resource), encoding="utf-8")
+    monkeypatch.setattr(language, "_TRANSLATIONS", translations)
+    monkeypatch.setattr(integration, "file_path", tmp_path)
+
+    entry = MockConfigEntry(domain=DOMAIN, data={NOTIFIED_VERSION: "0.0.1"})
+    entry.add_to_hass(hass)
+    hass.config.language = "QAA_test"
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    client = await hass_ws_client()
+    menu = await result(
+        client, "frontend/get_translations", category="panel", integration=[DOMAIN],
+        language=locale,
+    )
+    assert menu["resources"][f"component.{DOMAIN}.panel.title_music_setup"] == "Musique"
+
+    config = (await result(client, "get_panels"))[DOMAIN]["config"]
+    assert config["translation_errors"][locale] == ["Traductions indisponibles.", "Réessayer"]
+    assert locale not in config["languages"]
+    preview = await result(
+        client, f"{DOMAIN}/preview", entry_id=entry.entry_id,
+        language="en", skill="currency",
+        source="{% if language == 'en' %}{{ sentence }} {{ answer }}{% endif %}",
+    )
+    assert preview["text"] == "What's the exchange rate for dollars? One dollar is 90 rubles."
+
+    error = await request(client, f"{DOMAIN}/get", entry_id="missing")
+    assert_ws_error(error, "conflict")
+    assert error["error"]["message"] == "La configuration ne correspond pas."
+    hass.config.language = "RU_ru"
+    error = await request(client, f"{DOMAIN}/get", entry_id="missing")
+    assert_ws_error(error, "conflict")
+    assert error["error"]["message"] == "Entry mismatch"
+
+    notice_id = f"{DOMAIN}_update_{integration.version}"
+    notices = _async_get_or_create_notifications(hass)
+    notice = notices[notice_id]
+    assert f"Version {integration.version}. [Réglages](/pulsar)" in notice["message"]
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert notices == {notice_id: notice}
+
+
+async def test_panel_catalog_requires_english(hass, monkeypatch, tmp_path):
+    monkeypatch.setattr(language, "_TRANSLATIONS", tmp_path)
+    with pytest.raises(RuntimeError, match=r"required Pulsar catalog: .*en\.json"):
+        await language.async_load_messages(hass)
 
 
 async def test_panel_is_only_accessible_to_admins(

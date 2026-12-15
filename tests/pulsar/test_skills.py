@@ -26,15 +26,57 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import MockConfigEntry, MockUser
 
 from custom_components.pulsar.const import DOMAIN
-from custom_components.pulsar.language import language_code
+from custom_components.pulsar.language import PACKS, base_language, language_code
 from custom_components.pulsar.settings import music_setup_defaults
+from custom_components.pulsar.speech.models import CurrencyReport, WeatherQuery, WeatherReport
 
 
 def test_assist_language_regions():
+    assert base_language("QAA_test") == "qaa"
     assert language_code("en-GB") == "en"
     assert language_code("RU_ru") == "ru"
     assert language_code("de", "ru-RU") == "ru"
     assert language_code(None) == "en"
+
+
+@pytest.mark.parametrize("language", PACKS)
+def test_speech_pack_contract(language):
+    pack, english = PACKS[language], PACKS["en"]
+    for skill in ("weather", "currency"):
+        module = getattr(pack, skill)
+        assert module.PHRASES.keys() == getattr(english, skill).PHRASES.keys()
+        for phrases in module.PHRASES.values():
+            assert phrases and all(phrase.strip() for phrase in phrases)
+        assert module.UNAVAILABLE.strip()
+    assert pack.currency.UNKNOWN.strip()
+    assert isinstance(
+        pack.weather.parse(pack.EXAMPLES["weather"][0], datetime(2026, 12, 15).date()),
+        WeatherQuery,
+    )
+    report = WeatherReport("humidity", {"variant": "current", "humidity": 64})
+    assert pack.weather.render(report).strip()
+    query = pack.currency.parse({"id": "rate", "sentence": pack.EXAMPLES["currency"][0]})
+    assert query is not None and query.base
+    assert pack.currency.render(CurrencyReport("no_cbr", {})).strip()
+    for name in ("MUSIC_PHRASES", "MUSIC_REPLIES", "EXAMPLES", "PROMPTS"):
+        resource = getattr(pack, name)
+        assert resource.keys() == getattr(english, name).keys()
+        for value in resource.values():
+            texts = (value,) if isinstance(value, str) else value
+            assert texts and all(text.strip() for text in texts)
+
+
+def test_no_sentence_template_routes_conflict():
+    routes = {}
+    for language, pack in PACKS.items():
+        for skill, groups in (
+            ("weather", pack.weather.PHRASES), ("currency", pack.currency.PHRASES),
+            ("music", pack.MUSIC_PHRASES),
+        ):
+            for group, phrases in groups.items():
+                route = (language, skill, group)
+                for phrase in phrases:
+                    assert routes.setdefault(phrase, route) == route, phrase
 
 
 async def test_weather_and_rates_toggle_independently(hass):
@@ -91,11 +133,12 @@ async def test_weather_and_rates_toggle_independently(hass):
     assert await say("какая влажность на улице") == humidity
     assert not calls
     english, russian = await asyncio.gather(
-        say("What's the humidity outside?", "en"),
-        say("What's the humidity outside?", "ru"),
+        say("Какая влажность на улице", "en-GB"),
+        say("What's the humidity outside?", "RU_ru"),
     )
     assert "64 percent" in english and russian == humidity
-    assert await say("какая влажность на улице", "en") == english
+    assert await say("какая влажность на улице", "qaa") == humidity
+    assert await say("What's the humidity outside?", "qaa") == english
     assert await say("двести иен это сколько рублей") != conversion
 
     hass.config_entries.async_update_entry(
@@ -109,6 +152,7 @@ async def test_weather_and_rates_toggle_independently(hass):
 
 
 async def test_custom_response_and_reset(hass, hass_ws_client):
+    hass.config.language = "ru"
     weather = "weather.home"
     hass.states.async_set(weather, "cloudy", {"humidity": 64})
     calls = []
@@ -170,7 +214,8 @@ async def test_custom_response_and_reset(hass, hass_ws_client):
     await customize(
         "{% if language == 'en' %}Listen: {% else %}Слушай: {% endif %}{{ answer }}"
     )
-    assert await say(question_en, "en") == f"Listen: {original_en}"
+    assert await say(question_en, "en-GB") == f"Listen: {original_en}"
+    assert await say(question, "en-GB") == f"Listen: {original_en}"
     assert await say() == f"Слушай: {original}"
 
     hass.states.async_set(weather, "unavailable")
@@ -611,9 +656,11 @@ class _PipelineAgent(conversation.AbstractConversationAgent):
         return conversation.ConversationResult(response, user_input.conversation_id)
 
 
-@pytest.mark.parametrize("prefer_local_intents", [False, True])
+@pytest.mark.parametrize(
+    ("prefer_local_intents", "language"), [(False, "ru"), (True, "ru"), (True, "en")]
+)
 async def test_skills_through_text_assist_pipeline(
-    hass, hass_ws_client, skill_sources, prefer_local_intents,
+    hass, hass_ws_client, skill_sources, prefer_local_intents, language,
 ):
     assert await async_setup_component(hass, "assist_pipeline", {})
     await _load_skills(hass, skill_sources)
@@ -625,7 +672,7 @@ async def test_skills_through_text_assist_pipeline(
         client = await hass_ws_client()
         await client.send_json_auto_id(
             {"type": "assist_pipeline/pipeline/create", "name": "Pulsar text test",
-             "language": "ru", "conversation_language": "ru",
+             "language": language, "conversation_language": language,
              "conversation_engine": agent_entry.entry_id,
              "prefer_local_intents": prefer_local_intents,
              "stt_engine": None, "stt_language": None, "tts_engine": None,
@@ -655,6 +702,12 @@ async def test_skills_through_text_assist_pipeline(
                 result["processed_locally"],
                 result["intent_output"]["response"]["speech"]["plain"]["speech"],
             )
+
+        if language == "en":
+            local, answer = await run(PACKS["en"].EXAMPLES["currency"][0])
+            assert local and "93 rubles and 52 kopecks" in answer
+            assert not agent.calls
+            return
 
         assert await run("Курс доллара") == (
             True, "Доллар по курсу ЦБ — девяносто три рубля пятьдесят две копейки, как и накануне."
