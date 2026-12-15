@@ -15,6 +15,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use log::{Level, error, info, warn};
+use pulsar_core::i18n::{Language, language};
 use pulsar_core::{Timers, actors};
 use socket2::{Domain, SockRef, Socket, TcpKeepalive, Type};
 use tokio::net::{TcpListener, TcpStream};
@@ -24,8 +25,12 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use crate::frame::{self, EncryptError, HandshakeError, NOISE_PROTOCOL, Noise, NoiseFrame, Plain};
+use crate::frame::{
+    self, DecryptError, EncryptError, HandshakeError, NOISE_PROTOCOL, Noise, NoiseFrame,
+    NoiseReject, Plain,
+};
 use crate::key::{self, Key, SetKey, os_error_text};
+use crate::messages as m;
 use crate::proto::{Reader, WireType, Writer, zigzag32};
 use crate::types::{ApiConfig, ApiEvent, DeviceIdentity, WakeWordInfo};
 
@@ -220,7 +225,7 @@ pub(crate) fn spawn(id: DeviceIdentity, cfg: ApiConfig, listener: ApiListener) -
 
 fn new_server(id: DeviceIdentity, mut cfg: ApiConfig, listener: ApiListener) -> (Server, Spawned) {
     let ApiListener { socket, port } = listener;
-    info!("api: listening on :{port} as '{}'", id.name);
+    info!("{}", m::listening(language(), port, &id.name));
     // An empty path means "no encryption", as in the C++ configuration.
     cfg.key_path = cfg.key_path.filter(|p| !p.as_os_str().is_empty());
     let key = key::load_key(cfg.key_path.as_deref());
@@ -290,25 +295,27 @@ impl ApiListener {
 
 /// Открывает порт на всех интерфейсах IPv4 до запуска API-актора.
 pub fn bind(port: u16) -> Result<ApiListener, String> {
-    let fail = |m: String| {
-        error!("{m}");
-        m
-    };
+    bind_localized(port, language())
+}
+
+fn bind_localized(port: u16, lang: Language) -> Result<ApiListener, String> {
+    fn fail(message: impl std::fmt::Display) -> String {
+        let message = message.to_string();
+        error!("{message}");
+        message
+    }
     let sock = Socket::new(Domain::IPV4, Type::STREAM.nonblocking(), None)
-        .map_err(|e| fail(format!("api: socket: {}", os_error_text(&e))))?;
+        .map_err(|e| fail(m::socket(lang, os_error_text(&e))))?;
     let _ = sock.set_reuse_address(true);
     let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
     if let Err(e) = sock.bind(&addr.into()).and_then(|()| sock.listen(4)) {
-        return Err(fail(format!(
-            "api: bind/listen :{port}: {}",
-            os_error_text(&e)
-        )));
+        return Err(fail(m::bind_listen(lang, port, os_error_text(&e))));
     }
-    let socket = TcpListener::from_std(sock.into())
-        .map_err(|e| fail(format!("api: socket: {}", os_error_text(&e))))?;
+    let socket =
+        TcpListener::from_std(sock.into()).map_err(|e| fail(m::socket(lang, os_error_text(&e))))?;
     let port = socket
         .local_addr()
-        .map_err(|e| fail(format!("api: bound address: {}", os_error_text(&e))))?
+        .map_err(|e| fail(m::bound_address(lang, os_error_text(&e))))?
         .port();
     Ok(ApiListener { socket, port })
 }
@@ -594,10 +601,10 @@ fn append_frame(c: &mut Client, msg_type: u32, msg: &[u8], scratch: &mut Vec<u8>
         Ok(()) => return true,
         Err(EncryptError::NotReady) => {}
         Err(EncryptError::TooLarge) => error!(
-            "api: message {msg_type} too large for a Noise frame ({} bytes)",
-            msg.len()
+            "{}",
+            m::noise_frame_too_large(language(), msg_type, msg.len())
         ),
-        Err(EncryptError::Failed) => error!("api: noise encrypt failed"),
+        Err(EncryptError::Failed) => error!("{}", m::noise_encrypt_failed(language())),
     }
     false
 }
@@ -795,13 +802,13 @@ impl Server {
                 // A connection that failed on its way in (ECONNABORTED, EPROTO, EPERM, …):
                 // log it and skip it, as the C++ accept loop did.
                 Err(e) if !accept_exhausted(&e) => {
-                    warn!("api: accept: {}", os_error_text(&e));
+                    warn!("{}", m::accept(language(), os_error_text(&e)));
                 }
                 Err(e) => {
                     // Out of descriptors / memory: the listener stays ready, so polling it again
                     // at once would spin. Established clients keep being served meanwhile.
                     if !self.accept_failing {
-                        warn!("api: accept: {}", os_error_text(&e));
+                        warn!("{}", m::accept(language(), os_error_text(&e)));
                     }
                     self.accept_failing = true;
                     self.accept_paused = true;
@@ -820,12 +827,12 @@ impl Server {
         if self.clients.iter().filter(|c| !c.hello).count() >= MAX_PENDING
             && let Some(oldest) = self.clients.iter().find(|c| !c.hello).map(|c| c.id)
         {
-            self.close_client(oldest, "superseded by newer connections");
+            self.close_client(oldest, m::superseded);
         }
         configure_socket(&stream);
         let now = Instant::now();
         let peer = addr.to_string();
-        info!("api: connection from {peer}");
+        info!("{}", m::connection(language(), &peer));
         self.next_client += 1;
         self.clients.push(Client {
             id: self.next_client,
@@ -855,7 +862,7 @@ impl Server {
         });
     }
 
-    fn close_client(&mut self, id: u64, why: &str) {
+    fn close_client(&mut self, id: u64, why: fn(Language) -> &'static str) {
         let Some(i) = self.clients.iter().position(|c| c.id == id) else {
             return;
         };
@@ -869,8 +876,12 @@ impl Server {
             ..
         } = c;
         drop(stream);
-        let state = if hello { "disconnected" } else { "dropped" };
-        info!("api: {peer} {state} ({why})");
+        let lang = language();
+        if hello {
+            info!("{}", m::client_disconnected(lang, &peer, why(lang)));
+        } else {
+            info!("{}", m::client_dropped(lang, &peer, why(lang)));
+        }
         if log_level != 0 {
             self.update_log_sink();
         }
@@ -906,14 +917,14 @@ impl Server {
             let Some(c) = self.client(cur) else { return };
             c.voice = false;
             if let Some(want_peer) = want_peer {
-                info!("api: voice assistant moves from {} to {want_peer}", c.peer);
+                info!("{}", m::voice_owner_moved(language(), &c.peer, &want_peer));
             }
             self.voice_owner_event(false);
         }
         // Unlike the C++ hook, the event cannot close clients in between.
         if let Some(c) = want.and_then(|w| self.client(w)) {
             if cur.is_none() {
-                info!("api: voice assistant served by {}", c.peer);
+                info!("{}", m::voice_owner(language(), &c.peer));
             }
             c.voice = true;
             self.voice_owner_event(true);
@@ -925,7 +936,7 @@ impl Server {
         if established >= MAX_CLIENTS
             && let Some(victim) = victim
         {
-            self.close_client(victim, "replaced by a new connection");
+            self.close_client(victim, m::replaced);
         }
     }
 
@@ -958,7 +969,7 @@ impl Server {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => {
-                    warn!("api: recv: {}", os_error_text(&e));
+                    warn!("{}", m::recv(language(), os_error_text(&e)));
                     end = Some(ReadEnd::Error);
                     break;
                 }
@@ -1002,7 +1013,7 @@ impl Server {
         }
         self.flush(id);
         if read_error {
-            self.close_client(id, "connection closed by peer");
+            self.close_client(id, m::closed_by_peer);
         }
     }
 
@@ -1023,11 +1034,11 @@ impl Server {
                     0x00 if !has_key => c.proto = Proto::Plain,
                     0x00 => {
                         // aioesphomeapi reports "requires encryption".
-                        self.noise_reject(id, "Bad indicator byte");
+                        self.noise_reject(id, NoiseReject::BadIndicator);
                         break;
                     }
                     _ => {
-                        self.close_client(id, "bad frame preamble");
+                        self.close_client(id, m::bad_frame_preamble);
                         return;
                     }
                 }
@@ -1064,15 +1075,15 @@ impl Server {
         match frame::parse_plain(p) {
             Plain::Incomplete => 0,
             Plain::BadPreamble => {
-                self.close_client(id, "bad frame preamble");
+                self.close_client(id, m::bad_frame_preamble);
                 0
             }
             Plain::MalformedHeader => {
-                self.close_client(id, "malformed frame header");
+                self.close_client(id, m::malformed_frame_header);
                 0
             }
             Plain::TooLarge => {
-                self.close_client(id, "frame too large");
+                self.close_client(id, m::frame_too_large);
                 0
             }
             Plain::Frame {
@@ -1093,11 +1104,11 @@ impl Server {
         match frame::parse_noise(p, in_handshake) {
             NoiseFrame::Incomplete => 0,
             NoiseFrame::BadIndicator => {
-                self.noise_reject(id, "Bad indicator byte");
+                self.noise_reject(id, NoiseReject::BadIndicator);
                 0
             }
             NoiseFrame::BadHandshakeLen => {
-                self.noise_reject(id, "Bad handshake packet len");
+                self.noise_reject(id, NoiseReject::BadHandshakeLen);
                 0
             }
             NoiseFrame::Frame { body, used } => {
@@ -1126,8 +1137,8 @@ impl Server {
             &self.mac_plain,
             &mut c.wbuf,
         ) {
-            error!("api: noise setup failed ({e})");
-            self.close_client(id, "noise setup failed");
+            error!("{}", m::noise_setup(language(), e));
+            self.close_client(id, m::noise_setup_failed);
         }
     }
 
@@ -1136,40 +1147,24 @@ impl Server {
         let reject_all = self.key.reject_all;
         let Some(c) = self.client(id) else { return };
         if reject_all {
-            warn!(
-                "api: {} noise handshake failed: wrong encryption key",
-                c.peer
-            );
-            self.noise_reject(id, "Handshake MAC failure");
+            warn!("{}", m::noise_wrong_key(language(), &c.peer));
+            self.noise_reject(id, NoiseReject::MacFailure);
             return;
         }
         c.out();
         match c.noise.handshake(body, &mut c.wbuf) {
-            Ok(()) => {
-                let key = if has_key {
-                    "device key"
-                } else {
-                    "provisioning key"
-                };
-                info!("api: {} encrypted session ({key})", c.peer);
-            }
+            Ok(()) if has_key => info!("{}", m::noise_device_key(language(), &c.peer)),
+            Ok(()) => info!("{}", m::noise_provisioning_key(language(), &c.peer)),
             Err(HandshakeError::Reject(reason)) => self.noise_reject(id, reason),
-            Err(HandshakeError::ReadFailed { mac }) => {
-                let why = if mac {
-                    "wrong encryption key"
-                } else {
-                    "protocol error"
-                };
-                warn!("api: {} noise handshake failed: {why}", c.peer);
-                // The exact "Handshake MAC failure" text makes clients report a wrong key.
-                let reason = if mac {
-                    "Handshake MAC failure"
-                } else {
-                    "Handshake error"
-                };
-                self.noise_reject(id, reason);
+            Err(HandshakeError::ReadFailed { mac: true }) => {
+                warn!("{}", m::noise_wrong_key(language(), &c.peer));
+                self.noise_reject(id, NoiseReject::MacFailure);
             }
-            Err(HandshakeError::SplitFailed) => self.close_client(id, "noise split failed"),
+            Err(HandshakeError::ReadFailed { mac: false }) => {
+                warn!("{}", m::noise_protocol_error(language(), &c.peer));
+                self.noise_reject(id, NoiseReject::HandshakeError);
+            }
+            Err(HandshakeError::SplitFailed) => self.close_client(id, m::noise_split_failed),
         }
     }
 
@@ -1178,7 +1173,14 @@ impl Server {
         if let Some(c) = self.client(id) {
             match c.noise.decrypt(body, &mut buf) {
                 Ok((msg_type, range)) => self.handle(id, msg_type, &buf[range]),
-                Err(why) => self.close_client(id, why),
+                Err(err) => self.close_client(
+                    id,
+                    match err {
+                        DecryptError::Failed => m::noise_decrypt_failed,
+                        DecryptError::ShortMessage => m::noise_message_short,
+                        DecryptError::BadLength => m::noise_message_length,
+                    },
+                ),
             }
         }
         self.rx_scratch = buf;
@@ -1186,10 +1188,19 @@ impl Server {
 
     /// Explicit handshake rejection (status byte 0x01 + reason), then close once flushed
     /// (process() flushes after the input batch).
-    fn noise_reject(&mut self, id: u64, reason: &str) {
+    fn noise_reject(&mut self, id: u64, reason: NoiseReject) {
         let Some(c) = self.client(id) else { return };
-        info!("api: {} rejected: {reason}", c.peer);
-        frame::append_noise_raw(c.out(), &[b"\x01", reason.as_bytes()]);
+        let lang = language();
+        let explanation = match reason {
+            NoiseReject::BadIndicator => m::noise_bad_indicator,
+            NoiseReject::BadHandshakeLen => m::noise_bad_handshake_length,
+            NoiseReject::EmptyHandshake => m::noise_empty_handshake,
+            NoiseReject::BadHandshakeStatus => m::noise_bad_handshake_status,
+            NoiseReject::MacFailure => m::noise_handshake_mac_failure,
+            NoiseReject::HandshakeError => m::noise_handshake_error,
+        };
+        info!("{}", m::noise_rejected(lang, &c.peer, explanation(lang)));
+        frame::append_noise_raw(c.out(), &[b"\x01", reason.wire().as_bytes()]);
         c.close_after_flush = true;
     }
 
@@ -1230,15 +1241,15 @@ impl Server {
         while c.woff < c.wbuf.len() {
             match c.stream.try_write(&c.wbuf[c.woff..]) {
                 Ok(0) => {
-                    warn!("api: send: 0 bytes");
-                    self.close_client(id, "write error");
+                    warn!("{}", m::send_zero(language()));
+                    self.close_client(id, m::write_error);
                     return;
                 }
                 Ok(n) => c.woff += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     if c.backlog() > MAX_BACKLOG {
-                        self.close_client(id, "client not reading");
+                        self.close_client(id, m::client_not_reading);
                         return;
                     }
                     c.commit_written_update_offers();
@@ -1253,8 +1264,8 @@ impl Server {
                     return;
                 }
                 Err(e) => {
-                    warn!("api: send: {}", os_error_text(&e));
-                    self.close_client(id, "write error");
+                    warn!("{}", m::send(language(), os_error_text(&e)));
+                    self.close_client(id, m::write_error);
                     return;
                 }
             }
@@ -1267,13 +1278,13 @@ impl Server {
         c.woff = 0;
         c.want_out = false;
         if c.close_after_flush {
-            self.close_client(id, "disconnect requested");
+            self.close_client(id, m::disconnect_requested);
         } else if matches!(c.read_end, Some(ReadEnd::Eof))
             && !parsing
             && !c.pending_input
             && c.wake_config_reads == 0
         {
-            self.close_client(id, "connection closed by peer");
+            self.close_client(id, m::closed_by_peer);
         }
     }
 
@@ -1285,13 +1296,13 @@ impl Server {
             let Some(c) = s.client(id) else { return };
             if !c.hello {
                 if now.saturating_duration_since(c.connected_at) > HELLO_TIMEOUT {
-                    s.close_client(id, "no hello");
+                    s.close_client(id, m::no_hello);
                 }
                 return;
             }
             let idle = now.saturating_duration_since(c.last_rx);
             if idle > IDLE_DROP {
-                s.close_client(id, "keepalive timeout");
+                s.close_client(id, m::keepalive_timeout);
                 return;
             }
             if c.read_end.is_some() {
@@ -1334,14 +1345,14 @@ impl Server {
         let txt = txt_records(&self.id, self.cfg.key_path.is_some(), self.key.has_key);
         self.shared.mdns_txt.replace(txt.clone());
         self.emit(ApiEvent::MdnsTxtChanged(txt));
-        warn!("api: encryption key changed, disconnecting all clients");
+        warn!("{}", m::key_changed_disconnect(language()));
         self.for_each_client(|s, id| {
             let Some(c) = s.client(id) else { return };
             if c.hello {
                 c.close_after_flush = true;
                 s.send_msg(id, msg::DISCONNECT_REQ, &Writer::new());
             } else {
-                s.close_client(id, "encryption key changed");
+                s.close_client(id, m::key_changed);
             }
         });
     }
@@ -1393,8 +1404,8 @@ impl Server {
                 msg::HELLO_REQ | msg::DISCONNECT_REQ | msg::PING_REQ
             )
         {
-            warn!("api: message {msg_type} before hello");
-            self.close_client(id, "protocol violation");
+            warn!("{}", m::before_hello(language(), msg_type));
+            self.close_client(id, m::protocol_violation);
             return;
         }
         match msg_type {
@@ -1420,10 +1431,7 @@ impl Server {
                 }
                 self.send_msg(id, msg::HELLO_RESP, &w);
                 let Some(c) = self.client(id) else { return };
-                info!(
-                    "api: hello from '{info}' (api {major}.{minor}) at {}",
-                    c.peer
-                );
+                info!("{}", m::hello(language(), &info, major, minor, &c.peer));
                 if first {
                     c.hello = true;
                     self.emit(ApiEvent::ClientConnected { client_info: info });
@@ -1434,7 +1442,7 @@ impl Server {
                 c.close_after_flush = true;
                 self.send_msg(id, msg::DISCONNECT_RESP, &Writer::new());
             }
-            msg::DISCONNECT_RESP => self.close_client(id, "disconnect acknowledged"),
+            msg::DISCONNECT_RESP => self.close_client(id, m::disconnect_acknowledged),
             msg::PING_REQ => self.send_msg(id, msg::PING_RESP, &Writer::new()),
             msg::PING_RESP => {}
             msg::SUBSCRIBE_LOGS_REQ => {
@@ -1444,7 +1452,7 @@ impl Server {
                         level = f.u32();
                     }
                 }
-                info!("api: {} log subscription, level {level}", c.peer);
+                info!("{}", m::log_subscription(language(), &c.peer, level));
                 c.log_level = level;
                 self.update_log_sink();
             }
@@ -1468,7 +1476,7 @@ impl Server {
                 {
                     tz = posix_tz_from_parsed(parsed);
                 }
-                info!("api: time from HA: epoch={epoch} tz='{tz}'");
+                info!("{}", m::time(language(), epoch, &tz));
                 if epoch != 0 {
                     self.emit(ApiEvent::Time {
                         epoch,
@@ -1487,12 +1495,12 @@ impl Server {
                         flags = f.u32();
                     }
                 }
-                let what = if sub { "subscribed" } else { "unsubscribed" };
-                info!("api: {} voice assistant {what} (flags={flags})", c.peer);
                 let seq = if sub {
+                    info!("{}", m::voice_subscribed(language(), &c.peer, flags));
                     self.voice_seq += 1;
                     self.voice_seq
                 } else {
+                    info!("{}", m::voice_unsubscribed(language(), &c.peer, flags));
                     0
                 };
                 if let Some(c) = self.client(id) {
@@ -1516,11 +1524,11 @@ impl Server {
                     }
                 }
                 if failed {
-                    warn!("api: HA failed to start the voice pipeline");
+                    warn!("{}", m::voice_pipeline_failed(language()));
                     self.emit(ApiEvent::VoiceStartFailed { run: self.run });
                 } else {
                     let via = if port != 0 { "UDP" } else { "API" };
-                    info!("api: voice pipeline started ({via} audio)");
+                    info!("{}", m::voice_pipeline_started(language(), via));
                 }
             }
             msg::NOISE_SET_KEY_REQ => {
@@ -1542,7 +1550,7 @@ impl Server {
             }
         }
         if r.error() {
-            warn!("api: malformed payload in message {msg_type}");
+            warn!("{}", m::malformed_payload(language(), msg_type));
         }
     }
 
@@ -1584,7 +1592,7 @@ impl Server {
         self.run = run;
         self.voice_stale = false;
         let Some(vc) = self.voice_client() else {
-            warn!("api: voice_request_start without a subscribed client");
+            warn!("{}", m::voice_no_subscriber(language()));
             return;
         };
         let mut audio = Writer::new();
@@ -1622,7 +1630,7 @@ impl Server {
             .client(vc)
             .is_some_and(|c| c.backlog() > AUDIO_BACKLOG_LIMIT)
         {
-            warn!("api: network backlog, ending the voice pipeline");
+            warn!("{}", m::voice_backlog(language()));
             self.audio_overflowed = true;
             self.voice_request_stop();
             self.emit(ApiEvent::VoiceAudioOverflow { run: self.run });

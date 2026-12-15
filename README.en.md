@@ -1,0 +1,456 @@
+# <img src="https://raw.githubusercontent.com/Morvex885/pulsar/main/custom_components/pulsar/brand/icon.png" width="48" height="48" align="absmiddle" alt=""> pulsar
+
+[Русский](README.md) · [English](README.en.md)
+
+Use a Yandex Station Midi, Station 2, Lite, Lite 2, Mini 2, Mini 3, Mini 3 Pro, or first-generation Mini as a local voice satellite and smart speaker for [Home Assistant](https://www.home-assistant.io/) — without the Yandex cloud.
+
+| Model | Codename | Status | Model data |
+|---|---|---|---|
+| Station Midi | `cucumber` | tested by the maintainer | maintainer's unit |
+| Station Lite 2 | `plum` | tested by the maintainer | maintainer's unit |
+| Station Lite 2, `prune` board | `prune` | experimental; see [Lite 2 with the prune board](#lite-2-with-the-prune-board) | contributor: [#57](https://github.com/Morvex885/pulsar/issues/57) |
+| Station Lite | `station-micro` | experimental; see [Lite](#lite) | contributor: [#84](https://github.com/Morvex885/pulsar/pull/84) |
+| Station 2 | `station-midi` | experimental; see [Station 2](#station-2) | contributor: [#58](https://github.com/Morvex885/pulsar/pull/58) |
+| Station Mini 2 | `station-mini2` | experimental; see [Mini 2](#mini-2) | contributors: [#9](https://github.com/Morvex885/pulsar/pull/9), unit from [#38](https://github.com/Morvex885/pulsar/issues/38) |
+| Station Mini 3 | `bergamot` | experimental; see the [profile](https://github.com/Morvex885/pulsar/blob/main/docs/mini3.md) (in Russian) | contributor: [#30](https://github.com/Morvex885/pulsar/pull/30) |
+| Station Mini 3 Pro | `pickle` | experimental; see the [profile](https://github.com/Morvex885/pulsar/blob/main/docs/mini3pro.md) (in Russian) | contributor: [#52](https://github.com/Morvex885/pulsar/pull/52) |
+| Station Mini | `yandexmini` | based on contributor data; see [Mini](#mini) | contributor: [#35](https://github.com/Morvex885/pulsar/pull/35) |
+
+A small native daemon replaces the stock Yandex stack (`maind`) on the speaker. It talks to Home Assistant over the ESPHome Native API and appears in HA as a regular ESPHome device. It also acts as a native [Sendspin](https://www.sendspin-audio.com/) player for [Music Assistant](https://music-assistant.io/).
+
+pulsar makes full use of the speaker hardware through the stock firmware:
+
+- **Wake words** — Yandex's own firmware models for «Алиса» (Alisa), «Яндекс» (Yandex), and others (including «Ясмина», Yasmina, on Lite 2 and Mini 2). The firmware's noise and echo cancellation (VQE) uses the built-in microphones (4 on Midi, Station 2, Lite, Mini 2, and Mini; 2 on Lite 2; 3 on Mini 3 and Mini 3 Pro) and removes audio from the device's own speakers.
+- **Local voice commands** — say «стоп» (stop), «громче» (louder), «тише» (quieter), «продолжи» (resume), and more directly to the speaker, without HA or the «Алиса» wake word. The stock Yandex command model recognizes these phrases.
+- **The nearest speaker answers** — if multiple pulsar speakers hear «Алиса», the one that hears it loudest answers.
+- **Speakers** — HTTP streams play through the firmware's GStreamer, with volume controlled through ALSA.
+- **LED panel or ring, clock, buttons, microphone switch, and light sensor** — availability varies by model. The [Mini](#mini) and [Lite](#lite) lack some of these; [Station 2](#station-2) has an 88-LED panel instead of a ring.
+- **Zigbee (Midi, experimental)** — with pulsar's radio firmware, the speaker's built-in Zigbee module works as a full coordinator for Zigbee2MQTT and ZHA (like a ConBee USB stick), or as a router (repeater) on an existing network. See [Zigbee](#zigbee-midi).
+- **Bluetooth speaker mode (experimental)** — play music from a phone over A2DP, with controls on the speaker and in HA. See [Bluetooth speaker mode](#bluetooth-speaker-mode).
+
+The repository does not distribute any proprietary Yandex libraries. The daemon loads them from the speaker itself at runtime.
+
+> This project is not affiliated with Yandex. Use it at your own risk.
+
+## What appears in Home Assistant
+
+Unless noted, entities are available on every model. The clock (all clock entities and `clock_show_*` actions) is available on Midi, Lite 2 with the `plum` board, and Mini 3 Pro, and on Mini 2 and Mini 3 if a display is detected at startup. Mini, Lite, Lite 2 with the `prune` board, and Station 2 have no clock. Midi, Lite 2 with the `plum` board, Mini 3, Mini 3 Pro, and Station 2 have an illuminance sensor; Mini 2 has one if detected at startup. “Clock auto brightness” requires both a clock and a working sensor. Midi, Station 2, Lite 2, Mini 2, Mini 3, and Mini 3 Pro have a hardware microphone switch. See [Mini](#mini) and [Lite](#lite) for their hardware differences. Bluetooth entities appear only if the incoming A2DP audio path is available.
+
+| Entity | What it does |
+|---|---|
+| Assist satellite | Voice assistant: wake word selection, timers, announcements (`assist_satellite.announce`), and conversation follow-up |
+| Media player | Media and TTS playback, volume, and mute (silences music, replies, announcements, and speaker sounds). On network interruption, the stream retries three times from the same point. Available in Music Assistant through the “Home Assistant” provider |
+| Switch “Microphones” | On means the speaker listens; off means it does not (muted in HA or with the button). Previously named “Mute microphones” with the opposite polarity. Turning it off sets the HA mute; turning it on clears it if the button mute is not active. If muted only in HA, press the mute button twice: the first press sets the button mute; the second clears both mutes. See [Mini](#mini) and [Lite](#lite) for those models |
+| Switch “Clock display” | Front-panel clock |
+| Switch “Clock colon blink” | Blink the colon while showing the time. On by default; when off, the colon stays lit |
+| Switch “Clock auto brightness” | Adjust the clock using the light sensor: nearly dark in darkness and full brightness in light. When off, the clock uses “Clock brightness” regardless of ambient light |
+| Switch “Clock spoken numbers” | Show numbers from the voice assistant's reply on the clock. Off by default. See the description after timers below |
+| Number “Clock brightness” | Clock brightness. With auto brightness on, this is the maximum and the sensor lowers it in the dark; with auto brightness off, this is the fixed level |
+| Text “Clock text” | Custom clock text (up to 64 characters): Latin letters, digits, and approximate Cyrillic; `:` lights the colon. Up to four characters are centered; longer text loops until cleared |
+| Select “Clock face” | Clock faces (Smiley, Sad, OwO, >w<, and others) and Blink / All faces animations. Setting text replaces the face and vice versa |
+| Number “Clock text speed” | Scrolling text speed in milliseconds per step (100–2000) |
+| Select “Clock music” | Music visualization on the clock during playback: Off (default) / Levels. Each digit shows its own level (bottom, middle, or top segment) from two neighboring frequency bands, relative to their range over the last few seconds. This shows changes rather than the overall tone of a song. The time still appears periodically. “Clock text” and “Clock face” take priority. Uses the same source as “Music visualization” |
+| Select “Clock format” | 24h (default) / 12h. In 12h mode, hours 1–12 have no leading zero, and noon and midnight both show `12:00`. No model shows AM/PM: there is no suitable indicator LED common to all panels |
+| Select “Language” | Language of the speaker log and explanations for errors: “Русский” (default) / “English”. Persists across restarts without changing Assist's language, wake words, or entity names |
+| Actions `clock_show_text` / `clock_show_face` | `esphome.<device>_clock_show_text` (`text`, `seconds`) and `…_clock_show_face` (`face`, `seconds`): temporarily show text or a face over “Clock text” / “Clock face”. If `seconds` ≤ 0, scroll once or show for 5 s; maximum 3600. An empty value clears the display |
+| Light “Ring” / “Panel” | Use the ring like a regular light: color, brightness, smooth transitions (up to 60 s), and the same effects on all models with a ring: Rainbow, Breathe, Color loop, Comet, Twinkle, Fire, Aurora, Lava lamp, Candle, Night light. Midi has 24 LEDs, Mini 3 Pro 16, Lite and Lite 2 3, and Mini 2, Mini 3, and Mini 6. If a light sensor is present, the ring and logo dim in darkness. Station 2 has a “Panel” entity instead, with its own effects: `Radar`, `Ripple`, `Rain`, `Matrix`, `Plasma`, `Waves`, `Spiral`, `Heartbeat` |
+| Select “Music visualization” | Audio visualization during playback: Off / All styles (default: Spectrum → Pulse → Disco → Polar on a loop) / Spectrum / Pulse / Disco / Polar. Uses Sendspin visualization data from Music Assistant if the server provides it; otherwise uses the speaker's own audio spectrum. Turning on “Ring” or “Panel” overrides music visualization |
+| Number “LED speed” | Effect and music visualization speed, 0.25–4× |
+| Number “Follow-up duration” | How long to wait for the next utterance when HA continues the conversation after a reply: 0–10 s, default 10; 0 disables follow-up listening |
+| Number “Command start offset” | Keeps the beginning of a command spoken without pausing after the wake word («Алиса который час», “Alisa, what time is it?”). The request includes audio from the wake word detection point, adjusted by this offset in milliseconds: −100…200, default 0. If the transcript includes the tail of the wake word, increase it by 10–20; if the start of the command gets cut off, decrease it. Increasing it beyond the time the speaker takes to confirm the wake word (usually 150–250 ms) has no further effect: the request starts at confirmation. Persists across restarts. Replaces “Command right after wake word”; after updating, you can delete that switch if HA still shows it as unavailable |
+| Number “Microphone gain” | Gain applied before sending speech to Home Assistant: 0–40 dB, default 0 (no gain; recognition uses the same channel as stock firmware). Increase if your recognizer has trouble with quiet speech; too much gain clips audio and worsens recognition. Does not affect wake word detection. Persists across restarts |
+| Switch “Voice indication” | Show listening, processing, and replying on the ring (or panel) and clock. Errors and timer alarms are always indicated |
+| Switch “Wake sound” | On by default. Plays a sound when listening begins after a wake word, action button, conversation follow-up, or HA announcement with `start_conversation`. An empty transcript or follow-up timeout plays the cancellation sound without interrupting an announcement, reply, timer alarm, or end sound already playing. This switch does not affect the sound for explicit cancellation. If both this and “Voice indication” are off, the speaker starts listening without a sound or visual indication |
+| Select “Case color” | Color correction for the case fabric, using stock firmware matrices in `/system/vendor/quasar/ledconfigs`. None disables correction. If there are no matrices, the entity is not published on any model: Mini and Station 2 lack them, and some Mini 2 firmware has an empty directory |
+| Action `led_show` | `esphome.<device>_led_show` (`effect`, `color`, `seconds`): temporarily show an effect (or a solid color if `effect` is empty) in `#RRGGBB` (empty means white) at full brightness over the light and music visualization. Temporary volume, assistant, timer, and mic-toggle indications take priority. If `seconds` ≤ 0, show for 5 s; maximum 3600. Empty `effect` and `color` clear the display |
+| Binary sensor “Hardware mic mute” | Hardware microphone lockout (absent on Mini and Lite). While the switch position is unknown, the microphones are blocked and the sensor is on; the saved HA mute setting is unchanged |
+| Sensor “Illuminance” | Light sensor, in lux |
+| Event “Button” | For automations: `volume_up`, `volume_down`, `action`, `action_long` (not available on Mini) |
+| Event “Voice command” | `like` and `dislike` without «Алиса» during Sendspin playback; available in automations and in the [Pulsar integration](#pulsar-integration) |
+| Button “Restart” | Restart the speaker daemon |
+| Update “Firmware” | New pulsar version from GitHub Releases. Select “Install” in HA; see [Updating from Home Assistant](#updating-from-home-assistant) |
+| Switch “Auto update” | Install new versions automatically (off by default) |
+| Switch “Nearest station answers” | Let the nearest speaker answer (on by default); see [Multiple speakers](#multiple-speakers) |
+| Switch “Bluetooth speaker” | Allow incoming Bluetooth audio. New pairing opens for two minutes; see [Bluetooth speaker mode](#bluetooth-speaker-mode) |
+| Action `bt` | `esphome.<device>_bt` (`action`): `on` / `off` work like “Bluetooth speaker”; `play`, `pause`, `stop`, `next`, `prev` send AVRCP commands to the connected phone |
+| Diagnostics | “Wi-Fi signal” (dBm), “Uptime”, “IP address”, “Version”, “Bluetooth” (incoming Bluetooth audio status) |
+
+The clock gets its time zone from Home Assistant. The daemon log is visible in the ESPHome device logs in HA. Up to four clients (for instance, HA and ESPHome Dashboard) can connect at once. The last client to subscribe to the voice pipeline handles it; if it disconnects or unsubscribes, control goes back to the previous client (usually HA).
+
+“Follow-up duration” persists across restarts. Timing starts when HA begins listening for a follow-up. Once you start speaking, the wait ends and your utterance is not cut off. If no one speaks, the conversation ends without an error on the ring. The time limit applies when HA detects the start of speech; with a recognizer that detects the end itself (such as HA Cloud STT v2 from Labs), the setting only enables or disables follow-up. Setting it to 0 also closes an active follow-up window.
+
+Timers: the clock counts down the running timer that will finish first. If all timers are paused, it shows the one with the least time remaining. The countdown takes priority over `clock_show_*`, “Clock text”, and “Clock face”; short animations (pause, track changes) briefly take priority over the countdown. If HA stops advancing the conversation (30 s of listening or 120 s of processing without events), the speaker ends it and shows an error on the ring.
+
+Clock priority: pairing code > volume from button presses > timer alarm > numbers from a reply > voice assistant > update installation (display goes dark) > play, pause, or track change animations > timer > `clock_show_*` > “Clock text” / “Clock face” > “Clock music” > time.
+
+Numbers from the assistant's reply appear only when “Clock spoken numbers” is on (off by default). Two-digit numbers alternate: first on the left, second on the right, third on the left, and so on. Each stays visible for at least 3 s; longer numbers finish scrolling. Numbers appear in order once the reply starts playing; if the text arrives late, display still starts with the first number. The display is not precisely synchronized with speech. After the reply ends, the remaining numbers continue to display, even if follow-up ends with no new utterance. Cancellation and a new conversation clear the display; a new reply replaces it. Without reply text, there are no numbers. The clock recognizes digits, Russian and English number words through 99, and times (`HH:MM`, using “Clock format”). For instance, `It is nine oh five PM` shows `21:05` in 24h mode; not all spoken time forms are recognized. Recognition does not depend on “Language”. The text comes from the [HA voice assistant](https://github.com/Morvex885/pulsar/blob/main/docs/voice.md#голосовой-ассистент-ha-esphome) (in Russian).
+
+Clock text and faces do not persist across restarts (the clock goes back to showing the time). Scroll speed, “Clock music”, “Clock format”, and “Clock spoken numbers” do persist. Turning off “Clock display” hides everything except the Sendspin pairing code.
+
+### Buttons and indicators
+
+- **Action button:** press to start a conversation without a wake word. While listening or waiting for a reply, press to cancel; during a reply, press to interrupt it; during a timer alarm, press to silence it. A long press only sends an event to HA.
+- **Volume +/−:** 5% per step (from an intermediate level, to the nearest step). The ring and clock (if present) show the level and the speaker plays the stock click sound. «Громче» (louder) and «тише» (quieter) play the same click. It is silent if the level does not change (0% or 100%), while listening or replying, during an announcement or timer alarm, and when HA or Music Assistant changes the volume. On Midi, Lite, Lite 2 with the `plum` board, Mini 2, Mini 3, and Station 2 the scale matches stock firmware: 5% is one step, and 10% in HA corresponds to “1” in Alisa. See [Mini](#mini) for the first-generation model.
+- **Ring (panel on Station 2):** stock Alisa-style animations for listening, processing, replying, errors, timer alarms, timer start (green dots fade over 15 s; on Station 2 the outline contracts toward the top center), and volume. On microphone mute, Midi and Mini 3 Pro show a red wave on the strip and a red logo, Lite, Lite 2, Mini 2, and Mini 3 flash and then glow dim red, and Mini shows a red ring. On Lite, Lite 2, Mini 2, Mini 3, and Mini, the constant red overrides the “Ring” light and music visualization, but temporary speaker indicators (volume, assistant, timer, `led_show`) take priority. For the panel, see [Station 2](#station-2). A red flash after «Алиса» means the HA voice assistant is not subscribed (HA is disconnected or no assistant has been selected).
+- **Clock (Midi, Lite 2 with the `plum` board, Mini 3 Pro, and Mini 2 and Mini 3 if the panel is found at startup):** animations recreated from Lite 2 stock firmware and shared across those models. Eyes at daemon startup, listening / processing / replying with “Voice indication”, timer alarm, `||` on pause (from voice or HA), and moving bars for «дальше» (next) and «назад» (previous). Lite 2 with the `plum` board, Mini 3, and Mini 3 Pro have a third dot between the two colon dots.
+
+### Local voice commands
+
+The command model always listens, as with stock firmware: in silence, on pause, during playback, assistant replies, announcements, and timer alarms. While you are speaking to HA or it is processing, commands all work for the first 2.5 s after «Алиса» (e.g. «Алиса, громче», “Alisa, louder”), except «играй» (play), «продолжи» (resume), «лайк» (like), and «дизлайк» (dislike): after «Алиса» those always go to Assist. After that window, and in conversations started by the button, HA, or a follow-up, only «стоп» and «хватит» (stop / enough) work: they cancel the conversation like a short button press (no reply; music continues). If a timer is ringing, the word only silences the timer: a request containing other words goes to HA, and a phrase consisting only of stop words is then canceled by the text check below. If HA already recognized a request and started acting on it, cancellation does not undo those actions. These words can also cancel the request when spoken within it, e.g. «хватит ли бензина» (“is there enough fuel?”).
+
+Without «Алиса», speakers do not coordinate who acts on the command. «Стоп» and «хватит» work everywhere; «громче» and «тише» work if the speaker is making sound (music, reply, announcement, or timer) or its music is paused. «Пауза» (pause), «продолжи», «дальше», and «назад» affect only the speaker's own music. Paused music (or playback stopped in Music Assistant) remains associated with that speaker for two hours.
+
+During a conversation, pulsar also checks HA's completed speech transcript even if the command model missed the words. It accepts only «стоп», «хватит», or `stop`, including repeats, after at most one optional name at the start («Алиса», «Яндекс», `Alisa`, `Alice`, `Yandex`, `Yasmina`, or «Ясмина»). `Alice, stop!` works, but `stop the music` and «хватит ли времени» (“is there enough time?”) do not. This check silences the timer alarm and cancels the conversation, but does not pause music or undo HA actions. English `stop` works only in the transcript: it is not a new local voice command in the stock model.
+
+| Spoken phrase | Action |
+|---|---|
+| стоп / хватит (stop / enough) | Silence the timer alarm, otherwise cancel the conversation or interrupt a reply, otherwise pause music. «Алиса, стоп» cancels the request and pauses music |
+| пауза (pause) | Pause |
+| продолжи / играй (resume / play) | Resume playback |
+| лайк / дизлайк (like / dislike) | Send HA a `like` / `dislike` event, only during Sendspin playback when Bluetooth is not playing |
+| громче / тише (louder / quieter) | Raise or lower the volume by one Alisa step (10%); from an intermediate volume, go to the nearest step |
+| дальше / следующий, назад (next / previous) | Next or previous track on the selected Bluetooth or Sendspin source |
+
+### Multiple speakers
+
+pulsar speakers on the same network choose which one answers. On detecting a wake word, each tells its peers how loudly it heard it and waits briefly for their responses. The speaker that heard it loudest (usually the closest) answers, but a speaker that is currently replying, making an announcement, or ringing a timer does not yield. Other speakers briefly flash their rings and stay silent. «Алиса, громче» changes the volume only on the speaker that answers. The wake sound is delayed by a fraction of a second while the speakers coordinate; words spoken right after «Алиса» are not lost.
+
+If “Nearest station answers” is off, or packets cannot get through (for example, the access point blocks broadcasts or the speakers are on different subnets), HA answers the first request it receives, rejects the other requests as duplicates, and those speakers silently turn off their indicators. Other satellites such as Voice PE do not participate in pulsar's coordination.
+
+## Pulsar integration
+
+An optional integration for Home Assistant 2026.12.2 and later adds three Assist skills: Music Assistant control, weather, and exchange rates. Music searches the providers set up in Music Assistant (Spotify, YouTube Music, Yandex Music, and others); no separate provider sign-ins are required in Pulsar.
+
+1. In **Settings → Marketplace → Add by link**, enter `https://github.com/Morvex885/pulsar`. Connect GitHub if prompted. If the type is not detected, select **Integration**. HACS is not required. Download the release with the Pulsar integration and restart Home Assistant.
+2. In **Settings → Devices & services → Discovered**, select **Configure** on Pulsar. If the card is absent, select **Add integration** and search for Pulsar. Confirm once for the whole home. All skills are initially disabled.
+3. As an HA administrator, open **Pulsar → Configure** or go to `/pulsar`. For music, open **Music** and check where playback goes for each microphone. Select a `weather` entity with daily and hourly forecasts for weather, and the Russian central bank or your own sensor for exchange rates. Disable old automations with the same phrases.
+
+You can set each language independently:
+
+- **Home Assistant profile language** controls the Pulsar menu. If there is no interface translation, the menu uses English.
+- **Home Assistant's default language** controls the integration's own messages and logs, including new-version notifications. If there is no translation, they use English.
+- **Assist pipeline language** controls replies. If there is no speech pack for that language, the built-in skills use the language of the matched phrase, or English if that language is unavailable. Russian and English are supported: «Включи музыку» / “Play music”, «Нужен ли зонт завтра?» / “Do I need an umbrella tomorrow?”, and «Курс доллара» / “What's the exchange rate for dollars?”.
+- **“Language” on the speaker** controls the daemon log and explanations for errors, without changing Assist's language, the stock wake word and command models, or firmware sounds.
+
+**Alisa voice** is a separate app for Home Assistant with Supervisor on amd64 or aarch64. The model speaks **Russian text only**. Keep a different voice for English. In **Pulsar → Alisa voice**, select **Install Alisa**. Supervisor adds the Pulsar app repository and pulls the [Pulsar Voices](https://github.com/Morvex885/pulsar-voices) image with the model from GHCR. The integration connects to the engine through Wyoming and verifies synthesis without playing sound. The model is not bundled with the integration.
+
+After installation, select **Listen to voice** to play a sample in your browser, not on the speakers. Voices are not switched automatically. In **Settings → Voice assistants**, open the assistant and choose **Pulsar Alisa** and `ru_RU-alisa-medium` under **Text-to-speech**. When you return to **Alisa voice**, the tab lists the assistants using Pulsar Alisa. To uninstall, first choose a different engine for those assistants. Then in **Pulsar → Alisa voice**, select **Remove Alisa** and confirm removal of the app and its Wyoming connection. Other engines and connections stay in place.
+
+**Music.** Assign the Assist microphone and its Music Assistant player to the same HA area. If the area has several players, check that the original device names match. Changing only the entity's display name is not enough. You do not need to link every speaker manually.
+
+- Without AI, you can configure «Включи мою волну» (“Play my wave”), «Включи избранное» (“Play my favorites”), and «Включи музыку» (“Play music”). Choose a playlist from the library or paste its URI. For “Play music”, you can resume the queue instead. «Включи музыку везде» (“Play music everywhere”) applies the same choice to an existing Music Assistant group. If several servers are connected, only queue resume is available.
+- On compatible speakers you can enable local likes and a light response. A like adds the track to the Music Assistant library, not to the playlist selected for “Play my favorites”.
+- For AI requests, connect the **built-in** Music Assistant MCP server using [MCP Client](https://www.home-assistant.io/integrations/mcp/) in HA. For the agent, enable **Control Home Assistant**, select **Assist**, and choose the Music Assistant tools for the right server. Expose the player to Assist. If you enable the hint in **Music**, agents with that tool set (including cloud agents) can receive the player name and ID when the player is unambiguously identified. Try “What's playing on this speaker?” from the speaker, then explicitly name another room. The original Extended OpenAI Conversation with Functions does not receive HA tool sets.
+
+**Weather → Measurement units.** By default, home forecasts use the selected entity's units and forecasts for other cities use HA system units. Set temperature, wind speed, pressure, and precipitation units separately for the entire home. Reply language does not affect units.
+
+**Exchange rates.** Select the built-in Central Bank of Russia source, a sensor with `Valute` and `Date` attributes, or your own rates-table sensor. For example, `base: EUR` and `rates: {USD: 1.25, GBP: 0.8}` mean one euro buys 1.25 dollars or 0.8 pounds. The `date` is optional. See “How to prepare a sensor” for an HA template. For AI, expose the resulting sensor to Assist. If the request names no currency, the central bank source answers in rubles, and the table answers in HA's currency. Override this in “Default currency”. For Extended OpenAI Conversation, open “Extended OpenAI → Functions” in the skill settings, select “Copy Functions”, and add the `pulsar__exchange_rate` block to the agent's Functions list.
+
+In **Configure → Voice responses**, you can set text or a template for weather and exchange rates. A template changes replies to built-in phrases but not AI replies. Without `{{ answer }}`, the text replaces both the usual reply and any error. For example, `According to my data, {{ answer }}` prefixes the usual reply, and `{{ sentence }}` inserts the original phrase. To vary by language, use `{% if language == 'en' %}Listen: {% else %}Слушай: {% endif %}{{ answer }}`. The template runs without access to HA states. Clear the field to restore the normal reply. Use HA automations with a Sentence trigger for your own commands and actions, and disable an overlapping skill to avoid duplicate replies.
+
+Local likes require the ESPHome “Voice command” event and matching track URIs in the player and the Music Assistant queue. They are not confirmation that the provider account was updated. With `library_sync_back`, Music Assistant writes changes back in the background; for example, this may like a track in Yandex Music. Write-back is not guaranteed for a track already in the library. You can use the `dislike` event in your own automations.
+
+After each update of the Pulsar integration, Home Assistant shows one notification with the version and links to the changes and settings. This updates the integration on the HA server, not the speaker firmware. The “Firmware” button on the speaker does not install the integration. Marketplace does not change the binary, scripts, or modules on the speaker.
+
+## Requirements
+
+**Speaker:**
+
+- Yandex Station Midi, Station 2, Lite, Lite 2, Mini 2, Mini 3, Mini 3 Pro, or first-generation Mini with adb root access: `adb shell` as root, over the network or USB. Rooting is outside the scope of this project.
+- Firmware: the maintainer tested Midi (`0.351.1.6.4197281754.20260528.142`) and Lite 2 with the `plum` board (`0.369.1.46.4778258659.20261013.133`). Contributor firmware data: Mini 2 — `0.369.1.46.4778262943.20261013.299`, Mini 3 — `0.369.1.50.4794652521.20261021.117`, Mini (`axg_s420_v03` board) — `1.369.4.24.4711907614.20260928`, Lite 2 with the `prune` board — `0.369.1.50.4794654278.20261021.133`, Station 2 — `0.369.1.46.4793639783.20261020.295`, Lite — `0.369.1.46.4778262442.20261013.297`. The Mini 3 Pro firmware version was not reported.
+
+**Computer:** Windows, macOS, or Linux on the same network as the speaker. No separate installation is required: the installer downloads `adb` if needed (see [Installation](#installation)).
+
+**Home Assistant** 2025.x or later with the ESPHome integration and a configured Assist pipeline. Choose speech-to-text (STT) and text-to-speech (TTS) engines compatible with that pipeline's language.
+
+## Installation
+
+Download the archive for your computer from the [latest release](https://github.com/Morvex885/pulsar/releases/latest), extract it, and run `pulsar-install`.
+
+| Computer | Archive |
+|---|---|
+| Windows | `pulsar-windows-amd64.zip` |
+| macOS (Apple Silicon) | `pulsar-macos-arm64.tar.gz` |
+| macOS (Intel) | `pulsar-macos-amd64.tar.gz` |
+| Linux x86-64 | `pulsar-linux-amd64.tar.gz` |
+| Linux ARM64 (e.g. Raspberry Pi) | `pulsar-linux-arm64.tar.gz` |
+
+Linux and macOS (substitute your archive name):
+
+```sh
+curl -fLO https://github.com/Morvex885/pulsar/releases/latest/download/pulsar-linux-amd64.tar.gz
+tar -xzf pulsar-linux-amd64.tar.gz && cd pulsar
+./pulsar-install                 # discover speakers and choose where to install
+./pulsar-install 192.168.1.50    # or specify the address directly
+./pulsar-install --list          # only list discovered devices
+```
+
+Windows (PowerShell or Command Prompt):
+
+```bat
+curl.exe -fLO https://github.com/Morvex885/pulsar/releases/latest/download/pulsar-windows-amd64.zip
+tar -xf pulsar-windows-amd64.zip
+cd pulsar
+.\pulsar-install.exe
+```
+
+You can also extract the archive in File Explorer and double-click `pulsar-install.exe`; see [Windows and macOS](#windows-and-macos).
+
+The archive contains builds for all supported models, dropbear, and the helper scripts.
+
+The installer defaults to Russian. For English help, run `pulsar-install --lang en --help` (on Linux and macOS, use `./pulsar-install --lang en --help` from the extracted directory). `--lang en` (or `--lang=en`) can go anywhere on the command line and takes precedence over the `PULSAR_LANG` environment variable. Supported codes are `ru` and `en`; case and region suffixes (`en-GB`, `ru_RU`) do not matter. Unsupported environment values are ignored, and the OS language is not used. This setting does not change the speaker's language.
+
+The installer uses `adb`. If it is not in `PATH`, on first run the installer downloads Android SDK Platform-Tools from dl.google.com (Google's terms apply) into a `platform-tools` directory beside the installer. Google does not build Platform-Tools for Linux ARM64: install `adb` yourself (`sudo apt install adb`).
+
+With no address, the installer discovers Stations over mDNS (both stock and already running pulsar). It connects via adb, identifies the models, and shows a list. Supported speakers with root access are numbered. Other devices (unsupported models or no adb root) are listed with the reason they were skipped.
+
+Enter numbers separated by spaces, or choose all with `a`, `all`, «все», or «всё». An empty Enter cancels selection. When asked to roll back, Enter, `y`/`yes`, or `д`/`да` accept; `n`/`no` or `н`/`нет` decline. Case does not matter. An unrecognized answer prompts again. If input closes without an answer, the installer does not roll back.
+
+If discovery misses a speaker, `--scan` looks for an open adb port (5555) across the entire /24 subnet. Other Android devices may then show an “Allow debugging?” prompt; you can dismiss it.
+
+When run from a repository checkout, the installer builds the program first. You will need the build tools; see [docs/development.md, “Build”](https://github.com/Morvex885/pulsar/blob/main/docs/development.md#сборка) (in Russian). It then does the following for each selected speaker:
+
+1. Copies the daemon and helper scripts into `/data/pulsar`. If the binary changed, the old one is kept as `.prev`. If it is identical, the installer does not copy it or touch `.prev`.
+2. Writes the startup script `/etc/init.d/S99zpulsar`. At boot the system runs it after the Yandex script; it starts `/data/pulsar/boot.sh` and dropbear if installed. To write it, the installer briefly remounts the root filesystem read-write, then returns it to read-only immediately. If the file is current, it does not remount. If the root filesystem is protected (dm-verity, device-mapper) or `/etc` is not on it, the installer skips the script, explains why, and notes that pulsar will not start automatically after reboot.
+3. If an older version added startup lines to `/data/quasar/rootkeeper.sh`, removes exactly those lines (backup: `rootkeeper.sh.bak-<time>`). Nothing else in the file changes.
+4. Stops the Yandex stack and starts the daemon, then checks the log twice to verify it started and stayed up. The checks usually happen after about 10 and 30 s. If startup is deferred and not yet logged, the installer reports an unknown result and does not roll back. If it confirms a failure, it offers to restore the previous binary.
+
+Outside `/data`, the installer writes only `/etc/init.d/S99zpulsar`; it does not touch the rest of the system partition. Run it again to upgrade the installed version. `--yes` installs on every discovered eligible speaker without questions, and `--no-enable` leaves the Yandex stack running and does not start the daemon (step 4).
+
+In Home Assistant, go to **Settings → Devices & services**. The speaker appears as an ESPHome device named `yandex-midi-xxxxxx`, `yandex-station2-xxxxxx`, `yandex-lite-xxxxxx`, `yandex-lite2-xxxxxx`, `yandex-mini2-xxxxxx`, `yandex-mini3-xxxxxx`, `yandex-mini3pro-xxxxxx`, or `yandex-mini-xxxxxx`. If HA does not discover it, add ESPHome manually with the speaker IP and port `6053`. HA creates its own encryption key (see [API encryption](#api-encryption)). In device settings, choose the Assist pipeline and wake word.
+
+### SSH (optional)
+
+```sh
+./pulsar-install --ssh            # also install dropbear
+```
+
+Installs dropbear in `/data/dropbear` on port 22. **Root login with an empty password** (`-B`). Install only on a trusted network, or change the flags in `ssh/start.sh`.
+
+### Windows and macOS
+
+> The Windows and macOS installers have not yet been tested on real computers. Please report any problems in the issue tracker.
+
+- **Windows.** `pulsar-install.exe` is a console program. If started by double-clicking, it waits for Enter before closing so you can read the output. A browser download extracted with File Explorer may trigger SmartScreen: “Windows protected your PC” → “More info” → “Run anyway”. The archive downloaded with `curl.exe` and extracted with `tar` as shown under [Installation](#installation) does not get that mark. If `adb` is already in `PATH` (for example, from Android Studio), it is used. USB setup is not covered; use adb over the network.
+- **macOS.** Download with `curl` as shown under [Installation](#installation). For an archive already downloaded in a browser, run `xattr -dr com.apple.quarantine pulsar`. If discovery finds nothing or adb says “No route to host”, allow your terminal to access the local network: **System Settings → Privacy & Security → Local Network**. Building the daemon on macOS is not supported; use the archive.
+
+## Updating and rolling back
+
+If after installing the scripts from `v0.7.0` on firmware without `stat` the supervisor logs `could not identify /data/pulsar/pulsar`, run `pulsar-install` again from a fixed release (not the `v0.7.0` archive) or [a fixed checkout](https://github.com/Morvex885/pulsar/blob/main/docs/development.md#установка-и-станция) (in Russian). Updates from Home Assistant do not replace scripts. YSE and Entware are not needed.
+
+If the startup preflight fails, check `/data/pulsar/ctl.sh log`. If `ctl.sh` does not run, read `/data/pulsar/boot-error`. The message `pulsar-meta unavailable` (`pulsar-meta недоступен` in Russian logs) means you need to run the fixed installer again.
+
+When updating from `v0.6.2`, the «Алиса» and «Яндекс» labels in the Assist selector are unchanged. If you installed an intermediate build with Latin-script or bilingual labels, select the wake word in Assist again and check both slots. If that wake word is set in both slots, HA uses the first; assign the desired pipeline to that slot.
+
+In automations that compare or choose a wake word by label, migrate the values as follows: `Alisa` or `Алиса / Alisa` → `Алиса`; `Yandex` or `Яндекс / Yandex` → `Яндекс`; `Ясмина / Yasmina` → `Yasmina`.
+
+If the saved model is unavailable, the speaker does not substitute another. Start conversations manually or select an available wake word in Assist. If the old model becomes available again, restart the daemon to refresh the Assist list. If you already switched wake words, restarting does not undo the switch: select the old wake word yourself in Assist.
+
+### Updating from Home Assistant
+
+The speaker checks [releases](https://github.com/Morvex885/pulsar/releases) a minute after startup and then every 6 hours. To check now, use “Check for updates” in HA (`homeassistant.update_entity`). Only stable releases count, not prereleases. When a new release is available, “Firmware” in HA shows a release link and release notes if available. Stations running pulsar 0.7.2 or newer forward the notes. When you upgrade from 0.7.1, the notes first appear for the update after that. HA before 2025.6 shows only the first 255 characters; follow the release link for the full list.
+
+If the release requires reinstalling with `pulsar-install`, a warning appears at the start of the notes. It does not block the Install button or automatic updates. If the version changes during the check and installation does not start, review the new offer and select Install again. The speaker downloads `pulsar-<arch>.bin` over HTTPS with certificate validation, checks it against the release's `SHA256SUMS`, and verifies that the binary runs on this speaker and reports the expected version. Only then does it replace the binary (keeping the old one as `.prev`) and restart, interrupting any conversation or music. During installation the display normally goes dark, but the voice animation remains visible. If installation fails, normal display resumes (for example, an active timer instead of the time). Clocks that are off stay off.
+
+With “Auto update” on, the speaker installs new versions once idle (no conversation, music, announcement, or timer alarm). If the new version fails to start, automatic rollback restores the old one (see below). Auto update will not try that failed version again, but you can still install it manually.
+
+Development builds (with a commit hash version such as `1fa4934`) also see available releases, but can update only via the button. Updates replace the daemon and, on Midi, the Zigbee radio images. The installer updates `boot.sh`, `supervise.sh`, and `ctl.sh`. Those scripts follow “Language” only after you install their new versions with the installer.
+
+### Automatic and manual rollback
+
+If the daemon crashes five times in a row before running for five minutes, `.prev` replaces it and the bad binary is saved as `.bad`. If `.prev` also fails, the speaker returns to the Yandex stack as with `ctl.sh disable`. Restarting using “Restart” in HA or `ctl.sh restart` does not count as a crash if the daemon has been running for at least 5 s.
+
+To restore the previous version manually:
+
+```sh
+cd /data/pulsar && ./ctl.sh rollback
+```
+
+After rollback, Bluetooth returns to the stock stack. Pulsar's Bluetooth entities do not return until a different binary with Bluetooth support is installed. A regular restart does not remove this restriction.
+
+In installations with old scripts (before Bluetooth support), the old method is allowed only if there is no Bluetooth ownership snapshot:
+
+```sh
+cd /data/pulsar && read -r boot < /proc/sys/kernel/random/boot_id &&
+  test ! -e ".pulsar-bt-owner.$boot" && test ! -L ".pulsar-bt-owner.$boot" &&
+  test ! -e /tmp/pulsar-bt-owner && test ! -L /tmp/pulsar-bt-owner &&
+  mv -f pulsar.prev pulsar && ./ctl.sh restart
+```
+
+### Uninstalling
+
+Restore the Yandex stack, remove the startup script, and only then delete `/data/pulsar`. Briefly remount the root filesystem read-write to remove the script:
+
+```sh
+/data/pulsar/ctl.sh disable && mount -o remount,rw / &&
+  (
+    removed=0
+    rm -f /etc/init.d/S99zpulsar || removed=$?
+    mount -o remount,ro / && [ "$removed" -eq 0 ]
+  ) &&
+  rm -rf /data/pulsar
+```
+
+If `disable` reports a Bluetooth restoration error, or removing the startup script or remounting read-only fails, `/data/pulsar` stays in place. Resolve the cause and retry the uninstall.
+
+## Music Assistant
+
+Music Assistant with Sendspin support discovers the speaker automatically as a **Sendspin** player named «Яндекс Станция Миди» (Yandex Station Midi), «Яндекс Станция 2», «Яндекс Станция Лайт», «Яндекс Станция Лайт 2», «Яндекс Станция Мини 2», «Яндекс Станция Мини 3», «Яндекс Станция Мини 3 Про», or «Яндекс Станция Мини». Playback is lossless (FLAC), and the speaker's volume and voice commands control the MA player. Sendspin supports synchronized playback in groups with other Sendspin players, but this has not been tested yet. Set the output delay in the Music Assistant settings for the Sendspin player. MA stores it and sends it at every connection. On Midi the Yandex firmware uses an unmeasured correction of about 22 ms; you can start with that value.
+
+By default, the speaker accepts Sendspin connections without pairing. To require pairing:
+
+```sh
+adb shell 'echo 0 > /data/pulsar/sendspin/unpaired_access'
+adb shell /data/pulsar/ctl.sh restart
+```
+
+When pairing is requested, the speaker shows the code immediately without confirmation. Models with a clock display it there; on models without one (e.g. Lite and Mini), find `PAIRING CODE` or `КОД СОПРЯЖЕНИЯ` in `/data/pulsar/ctl.sh log`.
+
+If you reach the limit for failed pairing attempts and the clock shows “----” or the log asks you to `press the action button`, press it to show the code as usual. Mini has no action button; restart it to reset the limit (`/data/pulsar/ctl.sh restart`).
+
+## Zigbee (Midi)
+
+> Experimental. Tested on one Midi as a coordinator in Zigbee2MQTT (zigbee-herdsman) and ZHA (zigpy): creating a network from their configuration, restarting without recreating it, scanning radio channels, and joining an Aqara button (interview, presses, radio firmware update without losing the network). Also tested as a router in a Zigbee2MQTT network. Migrating a live network from a stick and running large networks have not yet been tested.
+
+Midi has a Zigbee module that runs the entire Zigbee stack. The network (PAN ID, keys, paired devices) lives in the module's own flash. pulsar puts its own firmware on the module, built from `radio/` with the open Telink Zigbee SDK and installed alongside the daemon. Select the role in HA using “Zigbee role”:
+
+- **Off** (default) — pulsar leaves the module alone.
+- **Coordinator** — a network coordinator for Zigbee2MQTT and ZHA, like a ConBee USB stick. Specify the speaker in their setup; then use their interface for pairing, devices, groups, and backups. Zigbee2MQTT or ZHA sets the network parameters (PAN ID, extended PAN ID, key, channel, and coordinator IEEE address).
+- **Router** — the speaker acts as a router (repeater) in an existing network, like any mains-powered Zigbee device, for example on a Zigbee2MQTT network with a USB stick. Port 6638 is closed in this role.
+
+Changing roles restarts pulsar. If the module firmware does not match, pulsar flashes the right one through the module bootloader (20–30 seconds; “Zigbee” shows progress, and restart and update requests from HA are not carried out during flashing). Each firmware stores its network in a separate flash area, so both roles retain their networks when switching back and forth. The Yandex network also stays in the module; the stock firmware returns automatically if you enable the stock stack (`ctl.sh disable`). If an update brings new firmware for the current role, pulsar flashes it on the next startup without losing the network. After an interrupted flash (e.g. a power loss), pulsar flashes again on the next startup. Firmware rejected by the module is not retried until the role changes or pulsar is updated.
+
+### Coordinator
+
+pulsar exposes the module over the deCONZ protocol (ConBee/RaspBee) on TCP port **6638**:
+
+- **Zigbee2MQTT**:
+  ```yaml
+  serial:
+    port: tcp://<speaker IP>:6638
+    adapter: deconz
+  ```
+  At first launch, Zigbee2MQTT sets up the network on the module with its `pan_id`, `ext_pan_id`, `network_key`, and channel. Later restarts leave the network alone. To migrate from another adapter (such as a USB stick), keep the same `pan_id`, `ext_pan_id`, `network_key`, and channel in the configuration, and keep `coordinator_backup.json`. Zigbee2MQTT writes the IEEE address and frame counter from the backup to the module, and devices should stay on the network (not tested on a live network). Per-device Zigbee 3.0 keys issued by the old adapter do not transfer. Devices will continue working, but if they lose the network (channel change or extended disconnection), they will need to rejoin. Disconnect the old adapter after migration: two coordinators on one network interfere with each other.
+- **ZHA** discovers it over mDNS (`_zigbee-coordinator._tcp`): **Settings → Devices & services** shows the discovered Zigbee coordinator «Яндекс Станция Миди». For manual setup, choose ZHA → **deCONZ** radio type, path `socket://<speaker IP>:6638`.
+
+Only one client can connect at a time; a new connection replaces the previous one. Port 6638 has no authentication (as with network coordinators generally). Anyone on the local network can connect, displace HA, open the network for joining, control devices, or erase the network.
+
+Limitations: devices join using the shared ZigBeeAlliance09 key only (no install code). The coordinator's own neighbor and route tables are not exposed (the network map is built from routers). Green Power (battery-free buttons) is not supported.
+
+### Router
+
+To join a network in Router mode:
+
+1. Enable “Permit join” in Zigbee2MQTT or ZHA.
+2. In HA, press the speaker's “Zigbee join network” button. The module scans all channels for an open network. After a few seconds the speaker appears in Zigbee2MQTT as a router and the “Zigbee” sensor shows `router: in network …`.
+3. “Zigbee leave network” removes the speaker from the network (the coordinator receives Leave).
+
+In Router mode the speaker joins the first open network it finds. Only enable joining on your own network.
+
+## Bluetooth speaker mode
+
+This mode is experimental. Support depends on the audio path and firmware services available at startup, not just on the presence of a Bluetooth adapter. Returning Bluetooth to the stock stack on rollback requires current scripts: update with the installer rather than replacing only the binary.
+
+- To enable, use “Bluetooth speaker” in HA, say «Алиса, включи блютуз» (“Alisa, turn on Bluetooth”; no HA needed if this phrase is in the stock command model), or quickly press a physical mute button that reports press events four times. Each press still toggles mute as usual.
+- A moving blue light shows the two-minute window for new pairings. When a phone connects, the window closes, the ring flashes blue briefly, and an enabled clock shows `bt` for one second. A jingle plays if present in firmware, sound is not muted, and the speaker is not busy with a conversation, announcement, or timer. A second phone cannot take over from the first. After timeout or restart, Bluetooth stays enabled but only known phones can connect to play. To reopen pairing by voice, disconnect the first phone if it is still connected and repeat «Алиса, включи блютуз». In HA, turn the switch off and on again.
+- When the phone disconnects, a blue flash fades out, the clock animates `bt` disappearing, and under the same conditions another jingle plays. Pausing a track is not a disconnect and does not open a new pairing window.
+- Turning the switch off in HA or saying «Алиса, выключи блютуз» (“Alisa, turn off Bluetooth”) blocks incoming audio without deleting the pairing. The mode is off on first startup.
+- Phone volume adjusts only its audio. The speaker buttons and HA's “Media player” set the overall level; the sliders do not need to match.
+- Starting playback from the phone interrupts Music Assistant playback and vice versa. If the speaker is playing in a Sendspin group, Pulsar sends a pause command to the entire group. If the command fails, only this speaker leaves the group. Connecting without playing does not interrupt music, and the interrupted source does not resume automatically. The phone audio becomes quieter during conversations, announcements, and timers without changing tracks.
+- The `bt` action controls the phone if it offers AVRCP. See [docs/bluetooth.md](https://github.com/Morvex885/pulsar/blob/main/docs/bluetooth.md) (in Russian) for sensor values and the firmware contract.
+
+## Managing the speaker
+
+On the speaker (`adb shell` or SSH):
+
+```sh
+/data/pulsar/ctl.sh status    # which is running: pulsar or the Yandex stack
+/data/pulsar/ctl.sh log 100   # log (/tmp/pulsar.log)
+/data/pulsar/ctl.sh restart
+/data/pulsar/ctl.sh reload    # also restart the supervisor (after replacing supervise.sh)
+/data/pulsar/ctl.sh api-key   # whether an API key is set (does not print the key); see below
+/data/pulsar/ctl.sh disable   # restore the Yandex stack, including after reboot
+/data/pulsar/ctl.sh enable
+/data/pulsar/pulsar --version
+```
+
+If startup is not yet confirmed after `enable`, check `ctl.sh status` and `ctl.sh log`.
+
+The log is in `/tmp` (cleared at reboot) and rotates at 1 MB. Changing “Language” affects new messages; old logs are not rewritten, and `ctl.sh log` shows the original log. In automations, match the `error:` prefix for Bluetooth and Zigbee errors rather than the translated explanation after it.
+
+Settings (volume, light, clock, wake word, time zone, automatic updates, and language) live in `/data/pulsar/state.conf`. After rolling back to `.prev`, the speaker reads the same file and plays at the same volume.
+
+### API encryption
+
+The speaker supports ESPHome API encryption (Noise), like ordinary ESPHome devices. Without a key, the API is unencrypted. A recent Home Assistant generates a key for the device when connecting and writes it to `/data/pulsar/api_key`; further connections are encrypted. To set a key manually (base64 for 32 bytes, as in ESPHome) or clear it:
+
+```sh
+/data/pulsar/ctl.sh api-key <base64>   # set the key and restart the daemon, then enter it in HA
+/data/pulsar/ctl.sh api-key clear      # remove the key and restart the daemon
+```
+
+After manually changing or removing the key, HA asks you to reauthenticate the device. **Warning:** daemon versions without encryption support (including a rollback to one via `.prev`) cannot talk to HA if it already has a key saved. Remove the key in HA device settings or remove and re-add the device.
+
+## Model-specific notes
+
+### Lite 2 with the prune board
+
+Contributor data ([#57](https://github.com/Morvex885/pulsar/issues/57)); pulsar has not yet been run on this board. Firmware (`deviceType` `plum`), audio path, and ring are the same as Lite 2 with the `plum` board. There is no clock or light sensor, so there are no clock entities or “Illuminance” entity. The installer identifies this model as `Yandex Station Lite 2 (prune)`, and its HA name is `yandex-lite2-xxxxxx`. For what has and has not been tested, see [docs/lite2.md](https://github.com/Morvex885/pulsar/blob/main/docs/lite2.md) (in Russian).
+
+### Lite
+
+First-generation Station Lite (`station-micro`), based on contributor data. It has four microphones, audio and volume hardware like Mini 2, and a three-zone ring like Lite 2. There is no clock or light sensor, so there are no clock entities or “Illuminance” entity. The microphone button is momentary: like on Mini, it toggles software mute (“Microphones”), and there is no “Hardware mic mute” entity. The HA device name is `yandex-lite-xxxxxx`. For what has and has not been tested, see [docs/lite.md](https://github.com/Morvex885/pulsar/blob/main/docs/lite.md) (in Russian).
+
+### Station 2
+
+Contributor data ([#58](https://github.com/Morvex885/pulsar/pull/58)); see [docs/station2.md](https://github.com/Morvex885/pulsar/blob/main/docs/station2.md) (in Russian) for what has and has not been tested. The installer uses the armhf build: the speaker has a 64-bit kernel but 32-bit userland.
+
+- The 88-LED panel replaces the ring. The light is named “Panel” and has its own effects; see [What appears in Home Assistant](#what-appears-in-home-assistant).
+- Status, volume, timer, and microphone indications follow the outline around the logo. Music visualization uses the panel geometry; see [docs/station2.md, “LEDs and clock”](https://github.com/Morvex885/pulsar/blob/main/docs/station2.md#светодиоды-и-часы) (in Russian). The logo (the four center LEDs) is not part of those animations, but both “Panel” and `led_show` draw on it. When microphones are muted, a red wave around the outline replaces the light and music visualization for up to 600 ms, unless overridden by volume, assistant, error, or timer alarm indicators. The background then fades back in. While microphones are muted, the four logo LEDs glow dim red above any layer without obscuring the rest of the panel.
+- No clock. The light sensor, hardware microphone switch, action button, and volume buttons are present.
+- The device-tree codename `station-midi` is Station 2's internal name. The retail Station Midi uses `cucumber`.
+- Zigbee is not supported: this model's radio differs from Midi's.
+
+### Mini 2
+
+The installer uses the armhf build: 64-bit kernel, 32-bit userland.
+
+- The HA voice flow, playback (including Sendspin), six-LED ring, buttons, and microphone mute were tested on an early daemon version ([#9](https://github.com/Morvex885/pulsar/pull/9)). No logo or Zigbee.
+- Recognition quality has not been measured. Mini 2 has no spotter models of its own and uses the Lite 2 models.
+- Some units lack the clock and light sensor. The unit from #9 (firmware 0.369) has neither, likely because it is the no-clock variant. The [wiki](https://hackalice.me/devices/station-mini2/) (in Russian) lists versions with and without a clock. The unit from [#38](https://github.com/Morvex885/pulsar/issues/38) (0.372) has both. Automatic brightness adjustment on Mini 2 is untested.
+
+### Mini 3
+
+Experimental profile: see [docs/mini3.md](https://github.com/Morvex885/pulsar/blob/main/docs/mini3.md) (in Russian) for what has and has not been tested. The light sensor is present; the clock is available if a display is detected at startup.
+
+### Mini 3 Pro
+
+Experimental profile based on contributor data ([#52](https://github.com/Morvex885/pulsar/pull/52)); see [docs/mini3pro.md](https://github.com/Morvex885/pulsar/blob/main/docs/mini3pro.md) (in Russian) for what has and has not been tested. The installer uses the aarch64 build. This model has a 16-LED ring, a logo, a clock, and a light sensor. A Zigbee module is present but pulsar does not use it. Automatic startup after reboot does not persist on all firmware versions; see [docs/mini3pro.md, “Userland and storage”](https://github.com/Morvex885/pulsar/blob/main/docs/mini3pro.md#userland-и-хранилище) (in Russian).
+
+### Mini
+
+Contributor data ([#35](https://github.com/Morvex885/pulsar/pull/35)). The installer uses the armhf build.
+
+- No clock, light sensor, hardware MUTE switch, TALK button, volume buttons, logo, or Zigbee. There are no clock entities, “Illuminance” entity, or “Button” event. The ring has six LEDs.
+- The microphone button toggles software mute. It is saved to disk immediately and persists across restarts. On the speaker, you can start a conversation only with a wake word.
+- Volume is controlled in software (HA, voice, or Sendspin) and follows the same dB curve as softvol on other models. A 5% step is about 2.5 dB, so 6% in HA is as quiet as on Midi.
+- The Sendspin pairing code is shown only in the log. USB playback and AirPlay reception are not supported.
+
+## Limitations and risks
+
+- Until HA writes an encryption key, the unencrypted API is open to anyone on the network. Add the speaker to HA immediately after installation or set a key with `ctl.sh api-key`.
+- The speaker still uses the firmware's DNS (`unbound`) and NTP, which are configured with Yandex servers, and remains linked to the Yandex account.
+- pulsar does not block or monitor Yandex firmware updates. Protection from OTA updates is up to the device owner and the rooting method. A firmware update may replace the system partition, removing pulsar's startup script (`/etc/init.d/S99zpulsar`) and modifications from rooting. Run the installer again to restore automatic startup if root access survived.
+- Zigbee is experimental: no authentication on port 6638, no install code or Green Power, and pulsar does not use the Yandex network or its devices. A router joins any open network; see [Zigbee](#zigbee-midi). Lite, Lite 2, Mini 2, Mini 3, and Mini have no Zigbee. The Mini 3 Pro module is not used, and Station 2 Zigbee is not supported.
+- SSH allows root login without a password. Use only on a trusted network; see [SSH](#ssh-optional).
+- The Windows and macOS installers have not been tested on real computers.
+- Support information for Mini, Mini 2, Mini 3, Mini 3 Pro, Lite, Lite 2 with the `prune` board, and Station 2 comes from contributors. For Mini limitations, see [Mini](#mini).
+- The reply voice is set in Home Assistant's TTS settings; see the [Pulsar integration](#pulsar-integration).
+
+## Development
+
+Build from source only on Linux or WSL2. For tools and versions, see [docs/development.md, “Build”](https://github.com/Morvex885/pulsar/blob/main/docs/development.md#сборка) (in Russian). [docs/](https://github.com/Morvex885/pulsar/tree/main/docs) (in Russian) covers daemon internals, Station hardware, Zigbee, and on-device test procedures. Repository rules and procedures for developers and agents are in [AGENTS.md](https://github.com/Morvex885/pulsar/blob/main/AGENTS.md) (in Russian) and [.agents/skills/](https://github.com/Morvex885/pulsar/tree/main/.agents/skills) (in Russian).
+
+## License
+
+[GNU AGPL-3.0](LICENSE). The Zigbee radio firmware (`radio/`) is based on the Telink Zigbee SDK, and both are distributed under the Apache License 2.0. Third-party libraries downloaded at build time are distributed under their own licenses: sendspin-cpp, ArduinoJson, noise-c, IXWebSocket, micro-flac, micro-opus, dropbear, OpenSSH. The installer is written in Go (standard library and `golang.org/x/net`, BSD license). The archives do not include `adb`: the installer downloads Android SDK Platform-Tools from Google under Google's terms.

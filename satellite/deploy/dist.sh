@@ -33,6 +33,8 @@ for f in boot.sh supervise.sh ctl.sh; do put satellite/deploy/station/$f 755; do
 put satellite/deploy/asound.conf 644
 put ssh/start.sh 755
 put README.md 644
+[ -s "$ROOT/README.en.md" ] || { echo "missing README.en.md" >&2; exit 1; }
+for f in "$ROOT"/README.*.md; do put "${f##*/}" 644; done
 put LICENSE 644
 cp "$INST" "$P/" && chmod 755 "$P/$(basename "$INST")"
 rm -f "$OUT"

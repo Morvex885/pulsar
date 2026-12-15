@@ -8,6 +8,7 @@
 
 mod frame;
 mod key;
+mod messages;
 mod proto;
 mod server;
 #[allow(unsafe_code)]

@@ -54,6 +54,7 @@ pub mod coordinator;
 pub mod deconz;
 pub mod flasher;
 pub mod link;
+mod messages;
 mod roles;
 pub mod router;
 mod service;

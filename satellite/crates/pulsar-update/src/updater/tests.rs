@@ -152,14 +152,14 @@ async fn check_finds_the_latest_release() {
         let base = s.url("/owner/repo/releases/");
         assert_eq!(id, 1);
         assert_eq!(
-            result,
-            Ok(Release {
+            result.expect("release"),
+            Release {
                 version: "v1.2.3".into(),
                 url: format!("{base}tag/v1.2.3"),
                 release_summary: text.into(),
                 bin_url: format!("{base}download/v1.2.3/pulsar-host.bin"),
                 sums_url: format!("{base}download/v1.2.3/SHA256SUMS"),
-            })
+            }
         );
         let head = s.requests.borrow()[0].clone();
         assert!(
@@ -172,7 +172,9 @@ async fn check_finds_the_latest_release() {
             s.route("/owner/repo/releases/latest", reply);
             let id = up.check().expect("idle");
             match events.recv().await {
-                Some(UpdateEvent::Checked { id: got, result }) if got == id => result,
+                Some(UpdateEvent::Checked { id: got, result }) if got == id => {
+                    result.map_err(|e| e.render(Language::En).to_string())
+                }
                 other => panic!("{other:?}"),
             }
         };
@@ -361,8 +363,12 @@ fn release(s: &Server, version: &str) -> Release {
 }
 
 struct Installed {
-    result: Result<(), (String, bool)>,
+    result: Result<(), UpdateError>,
     progress: Vec<f32>,
+}
+
+fn render_install(result: Result<(), UpdateError>) -> Result<(), (String, bool)> {
+    result.map_err(|e| (e.render(Language::En).to_string(), e.is_fatal()))
 }
 
 async fn install(
@@ -417,7 +423,7 @@ async fn install_swaps_binary_and_extras() {
         // Not in this release (404): installed without it.
         up.add_extra_asset("zigbee-coordinator.ybl", dir.join("zigbee-coordinator.ybl"));
         let done = install(&up, &mut events, release(&s, "v9.9.9"), &binary).await;
-        assert_eq!(done.result, Ok(()));
+        done.result.expect("installed");
         // got * 95 / total per read, each value once.
         assert!(done.progress.len() > 3, "{:?}", done.progress);
         assert_eq!(done.progress.last(), Some(&95.0));
@@ -484,61 +490,80 @@ async fn install_refuses_bad_releases() {
             // Nothing changed, nothing left behind.
             assert_eq!(fs::read(&binary).expect("binary"), old);
             assert_eq!(dir.names(), ["pulsar"]);
-            done.result
+            done.result.expect_err("rejected install")
         };
         let good = script("v9.9.9");
         let sum = |data: &[u8], name: &str| format!("{}  {name}\n", sha256_hex(data));
-        let fatal = |e: &str| Err((e.to_owned(), true));
+        let fatal = |err: UpdateError, text: &str| {
+            assert!(err.is_fatal(), "{err:?}");
+            assert_eq!(err.render(Language::En).to_string(), text);
+        };
 
-        assert_eq!(
-            attempt(None, None, None).await,
-            fatal("pulsar-host.bin: HTTP 404")
-        );
-        assert_eq!(
+        fatal(attempt(None, None, None).await, "pulsar-host.bin: HTTP 404");
+        fatal(
             attempt(Some(&good), None, None).await,
-            fatal("SHA256SUMS: HTTP 404")
+            "SHA256SUMS: HTTP 404",
         );
-        assert_eq!(
+        fatal(
             attempt(Some(&good), Some(sum(&good, "pulsar-armhf.bin")), None).await,
-            fatal("SHA256SUMS lists no pulsar-host.bin")
+            "SHA256SUMS lists no pulsar-host.bin",
         );
-        assert_eq!(
+        fatal(
             attempt(Some(&good), Some(sum(b"other", "pulsar-host.bin")), None).await,
-            fatal("pulsar-host.bin: checksum mismatch")
+            "pulsar-host.bin: checksum mismatch",
         );
         let wrong = script("v1.0.0");
-        assert_eq!(
+        fatal(
             attempt(Some(&wrong), Some(sum(&wrong, "pulsar-host.bin")), None).await,
-            fatal("pulsar-host.bin does not run here as v9.9.9 (reports 'pulsar v1.0.0')")
+            "pulsar-host.bin does not run here as v9.9.9 (reports 'pulsar v1.0.0')",
         );
         let silent = b"#!/bin/sh\nexit 3\n".to_vec();
-        assert_eq!(
+        fatal(
             attempt(Some(&silent), Some(sum(&silent, "pulsar-host.bin")), None).await,
-            fatal("pulsar-host.bin does not run here as v9.9.9")
+            "pulsar-host.bin does not run here as v9.9.9",
         );
         let sums = sum(&good, "pulsar-host.bin") + &sum(b"router", "zigbee-router.ybl");
+        let checksum_error = attempt(Some(&good), Some(sums.clone()), Some(ok(b"tampered"))).await;
         assert_eq!(
-            attempt(Some(&good), Some(sums.clone()), Some(ok(b"tampered"))).await,
-            fatal("zigbee-router.ybl: checksum mismatch")
+            checksum_error.render(Language::Ru).to_string(),
+            "zigbee-router.ybl: контрольная сумма не совпадает"
         );
-        assert_eq!(
+        fatal(checksum_error, "zigbee-router.ybl: checksum mismatch");
+        fatal(
             attempt(
                 Some(&good),
                 Some(sum(&good, "pulsar-host.bin")),
-                Some(ok(b"router"))
+                Some(ok(b"router")),
             )
             .await,
-            fatal("SHA256SUMS lists no zigbee-router.ybl")
+            "SHA256SUMS lists no zigbee-router.ybl",
         );
         // Not the release's fault: worth retrying.
+        let transport = attempt(
+            Some(&good),
+            Some(sums.clone()),
+            Some(raw("HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nshort")),
+        )
+        .await;
+        assert!(!transport.is_fatal());
         assert_eq!(
-            attempt(
-                Some(&good),
-                Some(sums),
-                Some(raw("HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n"))
-            )
-            .await,
-            Err(("zigbee-router.ybl: HTTP 503".into(), false))
+            transport.render(Language::Ru).to_string(),
+            "zigbee-router.ybl: Соединение закрыто во время чтения тела ответа"
+        );
+        assert_eq!(
+            transport.render(Language::En).to_string(),
+            "zigbee-router.ybl: connection closed in the body"
+        );
+        let busy = attempt(
+            Some(&good),
+            Some(sums),
+            Some(raw("HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n")),
+        )
+        .await;
+        assert!(!busy.is_fatal());
+        assert_eq!(
+            busy.render(Language::En).to_string(),
+            "zigbee-router.ybl: HTTP 503"
         );
     })
     .await;
@@ -561,7 +586,7 @@ async fn install_reports_file_errors() {
         let done = install(&up, &mut events, release(&s, "v9.9.9"), &missing).await;
         let staged = dir.join("nodir").join("pulsar.new");
         assert_eq!(
-            done.result,
+            render_install(done.result),
             Err((
                 format!(
                     "cannot write {}: No such file or directory",
@@ -574,7 +599,7 @@ async fn install_reports_file_errors() {
         let binary = dir.join("pulsar");
         let done = install(&up, &mut events, release(&s, "v9.9.9"), &binary).await;
         assert_eq!(
-            done.result,
+            render_install(done.result),
             Err((
                 "cannot keep the current binary as .prev: No such file or directory".into(),
                 false

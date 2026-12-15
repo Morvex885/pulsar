@@ -112,10 +112,40 @@ pub fn append_noise_raw(out: &mut Vec<u8>, payload: &[&[u8]]) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoiseReject {
+    BadIndicator,
+    BadHandshakeLen,
+    EmptyHandshake,
+    BadHandshakeStatus,
+    MacFailure,
+    HandshakeError,
+}
+
+impl NoiseReject {
+    /// Протокольные строки: aioesphomeapi по ним различает причины отказа.
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::BadIndicator => "Bad indicator byte",
+            Self::BadHandshakeLen => "Bad handshake packet len",
+            Self::EmptyHandshake => "Empty handshake message",
+            Self::BadHandshakeStatus => "Bad handshake error byte",
+            Self::MacFailure => "Handshake MAC failure",
+            Self::HandshakeError => "Handshake error",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DecryptError {
+    Failed,
+    ShortMessage,
+    BadLength,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum HandshakeError {
-    /// Reject with this text.
-    Reject(&'static str),
+    Reject(NoiseReject),
     /// The client's handshake message did not verify: a wrong key (`mac`) or a protocol error.
     ReadFailed {
         mac: bool,
@@ -174,16 +204,16 @@ impl Noise {
     /// switches to transport mode.
     pub fn handshake(&mut self, body: &[u8], out: &mut Vec<u8>) -> Result<(), HandshakeError> {
         let Noise::Handshake(hs) = self else {
-            return Err(HandshakeError::Reject("Handshake error"));
+            return Err(HandshakeError::Reject(NoiseReject::HandshakeError));
         };
         if hs.is_my_turn() {
-            return Err(HandshakeError::Reject("Handshake error"));
+            return Err(HandshakeError::Reject(NoiseReject::HandshakeError));
         }
         let Some((&status, msg)) = body.split_first() else {
-            return Err(HandshakeError::Reject("Empty handshake message"));
+            return Err(HandshakeError::Reject(NoiseReject::EmptyHandshake));
         };
         if status != 0x00 {
-            return Err(HandshakeError::Reject("Bad handshake error byte"));
+            return Err(HandshakeError::Reject(NoiseReject::BadHandshakeStatus));
         }
         // noise-c (the C++ server) refused a truncated message and a null ephemeral key before
         // any MAC check: those are protocol errors, not a wrong key. snow would report the
@@ -198,12 +228,12 @@ impl Noise {
             });
         }
         if !hs.is_my_turn() {
-            return Err(HandshakeError::Reject("Handshake error"));
+            return Err(HandshakeError::Reject(NoiseReject::HandshakeError));
         }
         let mut reply = [0u8; HANDSHAKE_MAX];
         let n = match hs.write_message(&[], &mut reply[1..]) {
             Ok(n) if hs.is_handshake_finished() => n,
-            _ => return Err(HandshakeError::Reject("Handshake error")),
+            _ => return Err(HandshakeError::Reject(NoiseReject::HandshakeError)),
         };
         append_noise_raw(out, &[&reply[..n + 1]]);
         let Noise::Handshake(hs) = std::mem::replace(self, Noise::ClientHello) else {
@@ -222,23 +252,23 @@ impl Noise {
         &mut self,
         body: &[u8],
         buf: &mut Vec<u8>,
-    ) -> Result<(u32, Range<usize>), &'static str> {
+    ) -> Result<(u32, Range<usize>), DecryptError> {
         let Noise::Data(ts) = self else {
-            return Err("noise decrypt failed");
+            return Err(DecryptError::Failed);
         };
         if buf.len() < body.len() {
             buf.resize(body.len(), 0);
         }
         let n = ts
             .read_message(body, &mut buf[..body.len()])
-            .map_err(|_| "noise decrypt failed")?;
+            .map_err(|_| DecryptError::Failed)?;
         if n < 4 {
-            return Err("short noise message");
+            return Err(DecryptError::ShortMessage);
         }
         let msg_type = u32::from(u16::from_be_bytes([buf[0], buf[1]]));
         let len = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
         if len > n - 4 {
-            return Err("bad noise message length");
+            return Err(DecryptError::BadLength);
         }
         Ok((msg_type, 4..4 + len))
     }
@@ -531,7 +561,7 @@ pub(crate) mod tests {
         frame[last] ^= 1;
         assert_eq!(
             noise.decrypt(&frame[3..], &mut buf),
-            Err("noise decrypt failed")
+            Err(DecryptError::Failed)
         );
     }
 
@@ -549,13 +579,13 @@ pub(crate) mod tests {
         let n = ts.write_message(b"\x00\x07\x00", &mut ct).unwrap();
         assert_eq!(
             noise.decrypt(&ct[..n], &mut buf),
-            Err("short noise message")
+            Err(DecryptError::ShortMessage)
         );
         // A length past the decrypted bytes.
         let n = ts.write_message(b"\x00\x07\x00\x02a", &mut ct).unwrap();
         assert_eq!(
             noise.decrypt(&ct[..n], &mut buf),
-            Err("bad noise message length")
+            Err(DecryptError::BadLength)
         );
         // Trailing bytes after the declared length are ignored.
         let n = ts.write_message(b"\x00\x07\x00\x01ab", &mut ct).unwrap();
@@ -563,7 +593,7 @@ pub(crate) mod tests {
         assert_eq!((t, &buf[range]), (7, &b"a"[..]));
         assert_eq!(
             noise.decrypt(&ct[..10], &mut buf),
-            Err("noise decrypt failed")
+            Err(DecryptError::Failed)
         );
     }
 
@@ -588,11 +618,11 @@ pub(crate) mod tests {
         };
         assert_eq!(
             check(b""),
-            Err(HandshakeError::Reject("Empty handshake message"))
+            Err(HandshakeError::Reject(NoiseReject::EmptyHandshake))
         );
         assert_eq!(
             check(b"\x01abc"),
-            Err(HandshakeError::Reject("Bad handshake error byte"))
+            Err(HandshakeError::Reject(NoiseReject::BadHandshakeStatus))
         );
         // Truncated messages and a null ephemeral key are protocol errors, as in noise-c.
         assert_eq!(
@@ -613,7 +643,7 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         assert_eq!(
             Noise::ClientHello.handshake(b"\x00", &mut out),
-            Err(HandshakeError::Reject("Handshake error"))
+            Err(HandshakeError::Reject(NoiseReject::HandshakeError))
         );
     }
 

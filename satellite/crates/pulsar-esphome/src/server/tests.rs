@@ -960,18 +960,20 @@ async fn shutdown_asks_clients_to_disconnect() {
 }
 
 #[tokio::test]
-async fn bind_failure_is_an_error() {
-    local()
-        .run_until(async {
-            let taken = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-            let port = taken.local_addr().unwrap().port();
-            let err = bind(port).err().unwrap();
-            assert!(
-                err.starts_with(&format!("api: bind/listen :{port}: ")),
-                "{err}"
-            );
-        })
-        .await;
+async fn bind_failure_is_localized_without_changing_the_os_error() {
+    let taken = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let expected = os_error_text(&io::Error::from_raw_os_error(libc::EADDRINUSE));
+    for (lang, prefix) in [
+        (Language::En, format!("api: bind/listen :{port}: ")),
+        (
+            Language::Ru,
+            format!("api: не удалось открыть порт {port}: "),
+        ),
+    ] {
+        let err = bind_localized(port, lang).err().unwrap();
+        assert_eq!(err, prefix + &expected);
+    }
 }
 
 /// Within a few ticks of `d`. With the clock paused, tokio moves it to the next timer whenever

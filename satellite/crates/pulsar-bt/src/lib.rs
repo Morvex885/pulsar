@@ -6,6 +6,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 mod bus;
+mod messages;
 mod pcm;
 mod policy;
 mod service;
