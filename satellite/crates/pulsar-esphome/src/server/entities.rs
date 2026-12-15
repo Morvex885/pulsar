@@ -60,6 +60,7 @@ pub(super) mod key {
     pub const SW_BLUETOOTH: u32 = 41;
     pub const TEXT_BLUETOOTH: u32 = 42;
     pub const ACTION_BT: u32 = 43;
+    pub const EVENT_VOICE_COMMAND: u32 = 44;
 }
 
 /// aioesphomeapi VoiceAssistantFeature: voice assistant, API audio, timers, announce, start
@@ -561,6 +562,18 @@ impl Server {
             }
             out.push((msg::LIST_EVENT, w));
         }
+        let mut w = Writer::new();
+        entity_head(
+            &mut w,
+            "voice_command",
+            key::EVENT_VOICE_COMMAND,
+            "Voice command",
+        );
+        w.str(5, "mdi:account-voice", false);
+        for t in ["like", "dislike"] {
+            w.str(9, t, true);
+        }
+        out.push((msg::LIST_EVENT, w));
         let mut w = Writer::new();
         entity_head(&mut w, "restart", key::BUTTON_RESTART, "Restart");
         w.u32(7, ENTITY_CATEGORY_CONFIG, false);
@@ -1196,12 +1209,17 @@ impl Server {
                     self.send_light(None);
                 }
             }
-            Publish::Event(EventId::Button, event_type) => {
-                if !on || !self.cfg.has_buttons {
+            Publish::Event(id, event_type) => {
+                if !on {
                     return;
                 }
+                let key = match id {
+                    EventId::Button if self.cfg.has_buttons => key::EVENT_BUTTON,
+                    EventId::Button => return,
+                    EventId::VoiceCommand => key::EVENT_VOICE_COMMAND,
+                };
                 let mut w = Writer::new();
-                w.fixed32(1, key::EVENT_BUTTON, true);
+                w.fixed32(1, key, true);
                 w.str(2, &event_type, true);
                 self.broadcast(msg::EVENT_RESP, &w);
             }

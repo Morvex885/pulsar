@@ -24,7 +24,8 @@
   ([«Линковка C++ (sendspin-cpp)»](architecture.md#линковка-c-sendspin-cpp)) — `cmake` ≥ 3.16 и
   `ninja` (`uv tool install cmake`, `uv tool install ninja`);
 - [Go](https://go.dev/dl/) 1.27+ (`installer/go.mod`) — для установщика из копии репозитория;
-- `adb` из Android platform-tools.
+- `adb` из Android platform-tools;
+- Python 3.14 с [зависимостями Home Assistant](../tests/pulsar/requirements.txt) — для тестов интеграции.
 
 - **`make check` берёт zig любой версии**: clippy под станции только проверяет типы, а из C
   компилирует лишь `ring` в build-скриптах. cargo-zigbuild и C-компилятор хоста (`cc`) ему тоже
@@ -71,6 +72,10 @@ HTML и блоки Mermaid могут загружать внешние ресу
 историей (`fetch-depth: 0`), поэтому совпадает. Пользователям предлагаются только стабильные релизы
 (не черновики и не пре-релизы) — как их находит апдейтер, см.
 [«Обновления из HA»](#обновления-из-ha).
+
+Marketplace берёт интеграцию Pulsar из тех же GitHub Releases, но обновляет её на сервере
+Home Assistant, отдельно от прошивки. Перед тегом выпуска с интеграцией выставить `version`
+в [`manifest.json`](../custom_components/pulsar/manifest.json) равной тегу без `v`.
 
 ## Установка и станция
 

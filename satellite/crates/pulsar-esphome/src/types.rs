@@ -383,11 +383,11 @@ pub enum ActionId {
     ClockShowFace = 2,
 }
 
-/// Event types: "action", "action_long", "volume_up", "volume_down".
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EventId {
     Button = 1,
+    VoiceCommand = 2,
 }
 
 /// Команда сущности «Прошивка» (api.proto UpdateCommand).

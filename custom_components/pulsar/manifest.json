@@ -1,0 +1,16 @@
+{
+  "domain": "pulsar",
+  "name": "Pulsar",
+  "after_dependencies": ["esphome", "music_assistant"],
+  "codeowners": ["@Morvex885"],
+  "config_flow": true,
+  "dependencies": ["conversation", "panel_custom", "persistent_notification"],
+  "documentation": "https://github.com/Morvex885/pulsar#интеграция-pulsar",
+  "integration_type": "service",
+  "issue_tracker": "https://github.com/Morvex885/pulsar/issues",
+  "single_config_entry": true,
+  "version": "0.8.0",
+  "zeroconf": [
+    {"type": "_esphomelib._tcp.local.", "properties": {"project_name": "pulsar.satellite"}}
+  ]
+}

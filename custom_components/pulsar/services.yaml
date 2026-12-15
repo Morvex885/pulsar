@@ -1,0 +1,42 @@
+home_weather:
+  response: {optional: false}
+  fields:
+    period: &period
+      required: true
+      selector:
+        select:
+          options: [current, daily, hourly]
+    day: &day
+      default: 0
+      selector:
+        number: {min: 0, max: 6, step: 1, mode: box}
+
+city_weather:
+  response: {optional: false}
+  fields:
+    city:
+      required: true
+      selector:
+        text:
+    period: *period
+    day: *day
+
+exchange_rate:
+  response: {optional: false}
+  fields:
+    base:
+      required: true
+      selector:
+        text:
+    quote:
+      selector:
+        text:
+    amount:
+      default: 1
+      selector:
+        number: {min: 0, step: any, mode: box}
+    when:
+      default: today
+      selector:
+        select:
+          options: [today, tomorrow]

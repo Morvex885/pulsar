@@ -1084,6 +1084,7 @@ async fn states_go_to_subscribers_and_zigbee_entities_need_modes() {
             // Without a state subscription nothing is pushed, events are dropped.
             h.publish_switch(SwitchId::Microphones, true);
             h.fire_event(EventId::Button, "action");
+            h.fire_event(EventId::VoiceCommand, "like");
             assert!(p.sync().await.is_empty());
             // No Zigbee entities, states or buttons.
             p.send(msg::LIST_ENTITIES_REQ, &Writer::new()).await;
@@ -1100,6 +1101,7 @@ async fn states_go_to_subscribers_and_zigbee_entities_need_modes() {
             assert!(!keys.contains(&key::BUTTON_ZIGBEE_JOIN));
             p.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
             let states = p.sync().await;
+            assert!(states.iter().all(|(t, _)| *t != msg::EVENT_RESP));
             // Cached value replayed; no Zigbee states.
             let mic = states
                 .iter()
@@ -1297,9 +1299,10 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
                 }
                 keys.push(field(&m, 2).unwrap().u32());
             }
-            // 18 сущностей и сервис led_show; нет часов, Lux, аппаратного MUTE, цвета корпуса и
+            // 19 сущностей и сервис led_show; нет часов, Lux, аппаратного MUTE, цвета корпуса и
             // Button.
-            assert_eq!(keys.len(), 19, "keys: {keys:?}");
+            assert_eq!(keys.len(), 20, "keys: {keys:?}");
+            assert!(keys.contains(&44));
             assert!(keys.contains(&key::NUMBER_FOLLOWUP_DURATION));
             assert!(keys.contains(&key::NUMBER_COMMAND_OFFSET));
             assert!(keys.contains(&key::NUMBER_MIC_GAIN));
@@ -1354,6 +1357,14 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
             h.publish_sensor(SensorId::Illuminance, 12.5);
             h.fire_event(EventId::Button, "action");
             assert!(p.sync().await.is_empty());
+            for ty in ["like", "dislike", "dislike"] {
+                h.fire_event(EventId::VoiceCommand, ty);
+                let got = p.sync().await;
+                assert_eq!(got.len(), 1, "{got:?}");
+                assert_eq!(got[0].0, msg::EVENT_RESP);
+                assert_eq!(state_key(&got[0].1), Some(key::EVENT_VOICE_COMMAND));
+                assert_eq!(field(&got[0].1, 2).unwrap().str(), ty);
+            }
             // A listed entity still gets its state.
             h.publish_number(NumberId::LedSpeed, 2.0);
             let got = p.sync().await;

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use log::{debug, info, warn};
 use pulsar_bt::{BtAction, BtHandle, Playback};
 use pulsar_core::{ClockShot, UiState, now_ms};
-use pulsar_esphome::{AnnounceRequest, TimerEvent, TimerInfo, VaEvent};
+use pulsar_esphome::{AnnounceRequest, EventId, TimerEvent, TimerInfo, VaEvent};
 use pulsar_lan::arbiter::Claim;
 use pulsar_media::{Channel, PlayState};
 use pulsar_sendspin::Transport;
@@ -121,6 +121,7 @@ impl Controller {
             return;
         }
         info!("wake word '{phrase}', level {level_db:.1} dB");
+        self.assist_words_until_ms = now_ms() + COMMAND_AFTER_WAKE_MS;
         if self.timer_ringing {
             // The wake word works as a stop word while ringing. A ringing station takes the
             // turn so that its neighbours do not start a dialog.
@@ -210,7 +211,7 @@ impl Controller {
             return;
         }
         info!("wake word: this station answers ({peers} other station(s) heard it)");
-        if logic::command_of(&command).is_some() {
+        if logic::command_of(&command).is_some_and(logic::command_cancels_wake) {
             // Подтверждённый wake допускает локальный Bluetooth даже без голосового клиента.
             self.open_bluetooth_voice_window();
             self.mic.set_streaming(false);
@@ -906,9 +907,7 @@ impl Controller {
         }
         if self.arbitrating {
             // Первое слово расходует одноразовое окно Bluetooth, даже если это другая команда.
-            if (self.bt.is_some() && self.arb_command.is_empty())
-                || (self.bt.is_none() && command.is_some())
-            {
+            if logic::hold_command(self.bt.is_some(), &self.arb_command, command) {
                 self.arb_command = word.to_owned();
                 info!("voice command '{word}' held until the wake arbitration ends");
             }
@@ -916,7 +915,10 @@ impl Controller {
         }
         let after_wake =
             logic::after_wake(self.phase, self.wake_dialog, now, self.listen_started_ms);
-        let voice_wake = held || after_wake;
+        let voice_wake = held
+            || after_wake
+            || (now < self.assist_words_until_ms
+                && command.is_some_and(|c| !logic::command_cancels_wake(c)));
         let wake = logic::command_wake(command, voice_wake, &mut self.bt_voice_until_ms, now);
         let Some(c) = command else {
             return;
@@ -935,11 +937,18 @@ impl Controller {
             _ => None,
         }
         .filter(|_| self.bluetooth_transport_source().is_some());
-        let owns_music = self.owns_music()
-            || bluetooth_action.is_some()
-            || (matches!(c, VoiceCommand::Louder | VoiceCommand::Quieter)
-                && self.bluetooth_playback().is_some());
-        if !logic::command_allowed(c, wake, in_dialog, sounding, owns_music) {
+        let music_source_matches = if matches!(c, VoiceCommand::Like | VoiceCommand::Dislike) {
+            self.sendspin
+                .as_ref()
+                .is_some_and(|ss| ss.stream_is_current(self.audio_start))
+                && !self.bt.as_ref().is_some_and(BtHandle::playing)
+        } else {
+            bluetooth_action.is_some()
+                || self.owns_music()
+                || (matches!(c, VoiceCommand::Louder | VoiceCommand::Quieter)
+                    && self.bluetooth_playback().is_some())
+        };
+        if !logic::command_allowed(c, wake, in_dialog, sounding, music_source_matches) {
             if in_dialog {
                 info!("voice command '{word}' ignored: part of the request");
             } else {
@@ -980,6 +989,8 @@ impl Controller {
                 }
             }
             VoiceCommand::Resume => self.music_resume(),
+            VoiceCommand::Like => self.api.fire_event(EventId::VoiceCommand, "like"),
+            VoiceCommand::Dislike => self.api.fire_event(EventId::VoiceCommand, "dislike"),
             VoiceCommand::Louder | VoiceCommand::Quieter => {
                 let up = c == VoiceCommand::Louder;
                 self.set_volume(pulsar_core::volume::step_alice(self.st.volume, up), true);
