@@ -124,17 +124,27 @@ def _installation(hass, entry, app):
 
 
 async def async_voice_status(hass: HomeAssistant, entry: ConfigEntry) -> dict:
-    op = entry.runtime_data.get("voice")
+    runtime = entry.runtime_data
+    op = runtime.get("voice")
     if op and op.task:
         return {"stage": op.stage}
     try:
         app = await async_installed_app(await async_client(hass))
+        # Пока ждали Supervisor, HA мог выгрузить запись, а другая вкладка — сменить голос.
+        if (
+            entry.state is not ConfigEntryState.LOADED
+            or entry.disabled_by
+            or getattr(entry, "runtime_data", None) is not runtime
+        ):
+            raise VoiceError("connection")
+        current = runtime.get("voice")
+        if current and current.task:
+            return {"stage": current.stage}
+        if current is not op:
+            raise VoiceError("connection")
         connection, status = _installation(hass, entry, app)
     except VoiceError as err:
         return {"stage": "unavailable", "error": str(err)}
-    op = entry.runtime_data.get("voice")
-    if op and op.task:
-        return {"stage": op.stage}
     error = op.error if op else None
     if error == "in_use" and not status["engine_users"]:
         error = None

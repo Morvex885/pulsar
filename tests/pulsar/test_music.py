@@ -383,6 +383,8 @@ async def test_named_target_uses_hassil_equivalence(hass, music_setup_house):
 async def test_named_music_precedes_currency_wildcard(hass, music_setup_house, monkeypatch):
     from unittest.mock import AsyncMock
 
+    from homeassistant.components.conversation.agent_manager import get_agent_manager
+
     from custom_components.pulsar.currency import RatesSource
 
     entry, actions, (sat, _, _), (_, player, _) = music_setup_house
@@ -393,7 +395,14 @@ async def test_named_music_precedes_currency_wildcard(hass, music_setup_house, m
     rates = AsyncMock(return_value=None)
     monkeypatch.setattr(RatesSource, "async_rates", rates)
     assert await hass.config_entries.async_reload(entry.entry_id)
-    assert await speak(hass, "включи мою музыку в рублях", sat) == "Готово."
+    sentence = "включи мою музыку в рублях"
+    automation = AsyncMock(return_value=None)
+    unsubscribe = get_agent_manager(hass).register_trigger([sentence], automation)
+    try:
+        assert await speak(hass, sentence, sat) == "Готово."
+        automation.assert_awaited_once()
+    finally:
+        unsubscribe()
     await hass.async_block_till_done()
     rates.assert_not_awaited()
     assert [data["entity_id"] for data in actions.played()] == [player]
@@ -1012,6 +1021,58 @@ async def test_music_setup_like_never_writes_without_one_verified_source(
         assert rating_effects(actions) == [("favorite", {"uri": "library://track/current"})]
     else:
         assert not actions.calls
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+async def test_music_setup_like_rechecks_target_uri_after_stale_queue_read(
+    hass, music_setup_ratings, grouped
+):
+    _, actions, (pa, pb, _), (event, _) = music_setup_ratings
+    setup_state(hass, pa, "playing")
+    actions.queue[pa] = queue_on("b" if grouped else "a")
+    if grouped:
+        setup_state(hass, pb, "playing")
+        actions.queue[pb] = queue_on("b")
+    target_reads = 0
+
+    def change_track_on_final_read(player):
+        nonlocal target_reads
+        if player == pa:
+            target_reads += 1
+            if target_reads == 2:
+                setup_state(hass, pa, "playing", item="next")
+        return actions.queue[player]
+
+    actions.queue_hook = change_track_on_final_read
+    setup_emit(hass, event)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert rating_effects(actions) == [
+        ("den_speaker_led_show", {"effect": "", "color": "#FFAA00", "seconds": 2})
+    ]
+
+
+async def test_music_setup_like_reports_ma_disconnect_as_failure(hass, music_setup_ratings):
+    from music_assistant_client.exceptions import ConnectionClosed
+
+    _, actions, (pa, _, _), (event, _) = music_setup_ratings
+    setup_state(hass, pa, "playing")
+    actions.queue[pa] = queue_on("a")
+    attempts = []
+
+    async def disconnect(uri):
+        attempts.append(uri)
+        raise ConnectionClosed("Music Assistant disconnected")
+
+    (ma,) = hass.config_entries.async_entries("music_assistant")
+    ma.runtime_data.mass.music.add_item_to_favorites = disconnect
+    setup_emit(hass, event)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert attempts == ["library://track/current"]
+    assert rating_effects(actions) == [
+        ("den_speaker_led_show", {"effect": "", "color": "#FFAA00", "seconds": 2})
+    ]
 
 
 @pytest.fixture

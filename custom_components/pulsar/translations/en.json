@@ -112,7 +112,7 @@
     "music_speaker_conflict": "The hardware addresses point to different devices. Check the room and the original player and satellite device names; do not pair unrelated devices.",
     "music_speaker_unavailable": "The matched player is unavailable. Check that Music Assistant is connected and that the device is online.",
     "music_speaker_invalid_player": "The matched entity is not a valid playback target. Check the original player in Music Assistant and its device in Home Assistant.",
-    "music_speaker_not_exposed": "The AI cannot receive this player’s name and ID until the player is exposed to Assist.",
+    "music_speaker_not_exposed": "Until this player is exposed to Assist, Pulsar omits its name and ID from the AI hint. Access through MCP is configured separately.",
     "music_candidates": "Player candidates",
     "music_selected_player": "Matched player",
     "music_device": "Open satellite device",

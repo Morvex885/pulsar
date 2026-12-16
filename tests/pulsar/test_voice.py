@@ -458,6 +458,46 @@ async def test_supervisor_unavailable(hass, assist, russian, supervisor, error):
     assert supervisor.mutations == [] and await assist.get(russian) == russian
 
 
+@pytest.mark.parametrize("change", ["unload", "reload", "remove"])
+async def test_voice_status_discards_stale_supervisor_response(
+    hass, hass_ws_client, panel, supervisor, monkeypatch, change
+):
+    supervisor.seed_app()
+    entered, release = asyncio.Event(), asyncio.Event()
+    installed_info = supervisor.installed_info
+
+    async def delayed_info(slug):
+        snapshot = await installed_info(slug)
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        return snapshot
+
+    monkeypatch.setattr(supervisor, "installed_info", delayed_info)
+    other = Panel(await hass_ws_client(), panel.entry)
+    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+        stale = tasks.create_task(panel.status())
+        await entered.wait()
+        if change == "remove":
+            status = await other.status()
+            response = await other.remove(status["target"])
+            assert response["success"], response
+            assert (await other.finish())["target"] is None
+        elif change == "reload":
+            assert await hass.config_entries.async_reload(panel.entry.entry_id)
+        else:
+            assert await hass.config_entries.async_unload(panel.entry.entry_id)
+        release.set()
+        assert await stale == {"stage": "unavailable", "error": "connection"}
+
+    if change == "unload":
+        assert_ws_error(await other.install(), "not_ready")
+    else:
+        status = await other.status()
+        assert status["stage"] == "idle" and status["error"] is None
+        assert status["target"] == (f"{OWN}:" if change == "reload" else None)
+
+
 @pytest.mark.parametrize("arch", ["amd64", "aarch64"])
 async def test_install_once_across_tabs(
     hass, hass_ws_client, assist, russian, supervisor, wyoming, arch

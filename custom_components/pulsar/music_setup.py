@@ -380,8 +380,7 @@ class MusicSetup(Music):
             if remove:
                 remove()
             names = current
-            # В одном триггере HA берёт первое совпадение. Отдельный триггер для
-            # «включи мою музыку в рублях» вызвал бы ещё и обработчик «{q} в рублях».
+            # Приоритет над «{q} в рублях» зависит от актуальных имён колонок.
             remove = register(hass, entry, chain(
                 [(self.shortcuts(), self.async_shortcut)], self._target_skills(names), skills
             ))
