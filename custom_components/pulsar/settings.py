@@ -274,7 +274,7 @@ def snapshot(hass: HomeAssistant, entry: ConfigEntry) -> dict:
             for key, value in options.get("responses", {}).items()
             if key in SKILLS
         },
-        music_setup={**music_setup_defaults(), **options["music_setup"]} if "music_setup" in options else None,
+        music_setup=dict(options["music_setup"]) if "music_setup" in options else None,
     )
     for key in ("rates_builtin", "rates_quote", *UNIT_OPTIONS):
         settings[key] = options.get(key)
@@ -376,7 +376,7 @@ def _music_setup(hass: HomeAssistant, values: dict, previous: dict) -> dict:
         key: value.strip() if isinstance(value, str) else value
         for key, value in values.items()
     }
-    if not setup["enabled"] and setup == {**music_setup_defaults(), **previous, "enabled": False}:
+    if not setup["enabled"] and setup == {**previous, "enabled": False}:
         # Пропавшая группа или второй сервер не должны мешать выключению.
         return setup
 

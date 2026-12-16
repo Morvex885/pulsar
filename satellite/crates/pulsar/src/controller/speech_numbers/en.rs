@@ -195,7 +195,11 @@ fn clock(tokens: &[Token<'_>], i: usize) -> Option<(Clock, usize)> {
         let offset = meridiem_offset(word_at(tokens, i + 1))?;
         let (hour, minute) = match literal {
             Literal::Clock(Clock(hour, minute)) => (hour, minute),
-            Literal::Scalar { digits, .. } if digits == token.word && !follows_number() => {
+            Literal::Scalar { digits, .. } if !follows_number() => {
+                // word теряет не только кавычки, но и знаки величин: «2%», «$2».
+                if token.raw.trim_matches(|c| "()[]{}«»“”‘’\"'".contains(c)) != digits {
+                    return None;
+                }
                 (literal.as_integer()?, 0)
             }
             _ => return None,

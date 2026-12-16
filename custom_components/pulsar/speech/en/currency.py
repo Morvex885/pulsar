@@ -112,6 +112,7 @@ _CURRENCY_SYMBOLS = {"$": "USD", "€": "EUR", "£": "GBP", "₽": "RUB"}
 _EXPLICIT_CBR = re.compile(r"\b(?:bank of russia|central bank of russia|cbr)\b", re.IGNORECASE)
 _SOURCE_SUFFIX = re.compile(
     r"(?<!\s)(?:\s+(?:in cash|(?:for\s+)?(?:today|tomorrow|now)|"
+    r"at\s+(?:(?:today|tomorrow)['’]s|(?:the\s+)?current)\s+(?:exchange\s+)?rate|"
     rf"(?:at|from)\s+(?:the\s+)?{_EXPLICIT_CBR.pattern}(?:\s+rate)?)){{1,3}}$",
     re.IGNORECASE,
 )

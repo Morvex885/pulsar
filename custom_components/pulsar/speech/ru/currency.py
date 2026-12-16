@@ -151,7 +151,8 @@ _CURRENCY_PATTERNS = {
 _CURRENCY_SYMBOLS = {"$": "USD", "€": "EUR", "£": "GBP", "₽": "RUB"}
 _SOURCE_SUFFIX = re.compile(
     r"(?<!\s)(?:\s+(?:наличными|сейчас|(?:на\s+)?(?:сегодня|завтра)|"
-    rf"по\s+курсу(?:\s+{_EXPLICIT_CBR.pattern})?)){{1,3}}$",
+    r"по\s+(?:(?:текущему|сегодняшнему|нынешнему)\s+)?"
+    rf"курсу(?:\s+{_EXPLICIT_CBR.pattern})?)){{1,3}}$",
     re.IGNORECASE,
 )
 _MINOR_AMOUNT = re.compile(r"(?:и\s++)?(.+?)(?<!\s)\s+(цент(?:а|ов)?|копе(?:йк[аиу]|ек))")
