@@ -86,6 +86,12 @@ def setup_state(
 
 
 @pytest.fixture
+def hass_config_dir(hass_tmp_config_dir):
+    # Assist создаёт каталог кэша TTS внутри уже существующего каталога конфигурации.
+    return hass_tmp_config_dir
+
+
+@pytest.fixture
 async def music_setup_house(hass):
     actions = Actions()
     esphome = MockConfigEntry(domain="esphome")
