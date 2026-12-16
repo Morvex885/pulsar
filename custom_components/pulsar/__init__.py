@@ -47,9 +47,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if source := entry.options.get("responses", {}).get(name):
             handler = with_response(handler, Template(source, hass))
         skills.append((skill.phrases, handler))
-    if (options := entry.options.get("music_setup", {})).get("enabled"):
-        music = entry.runtime_data["music_setup"] = MusicSetup(hass, options)
-        music.subscribe(entry)
+    if entry.options.get("music_setup", {}).get("enabled"):
+        music = entry.runtime_data["music_setup"] = MusicSetup(hass, entry)
+        music.subscribe()
         skills.append((music.shortcuts(), music.async_shortcut))
     register(hass, entry, skills)
     await async_notify_version(hass, entry)

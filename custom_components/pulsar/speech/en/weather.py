@@ -69,14 +69,18 @@ def parse(sentence: str, today: date) -> WeatherQuery:
     words = set(text.split())
     day_after = " day after tomorrow " in text
     tonight = "tonight" in words
-    offset = 2 if day_after else 1 if "tomorrow" in words else 0 if words & {"today", "now", "this"} else None
+    offset = 2 if day_after else 1 if "tomorrow" in words else 0 if words & {"today", "this"} else None
     for index, name in enumerate(_WEEKDAYS):
         if name.lower() in words:
             offset = (index - today.weekday()) % 7
-    part = next((name for name in reversed(_PARTS) if name in words), None)
+    part = "night" if tonight else next((name for name in reversed(_PARTS) if name in words), None)
     span = "weekend" if "weekend" in words else "week" if "week" in words else None
     precipitation = "snow" if "snow" in words else "storm" if words & {"thunderstorm", "thunderstorms"} else "rain" if "rain" in words else "any"
-    return WeatherQuery(offset, "night" if tonight else part, span, precipitation, tonight, day_after)
+    current = False
+    if "now" in words and offset is None:
+        offset = 0
+        current = part is None and span is None
+    return WeatherQuery(offset, part, span, precipitation, tonight, day_after, current)
 
 
 def _head(text: str) -> str:

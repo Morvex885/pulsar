@@ -20,6 +20,10 @@ class WeatherReport:
     values: dict
 
 
+class InvalidAmount(ValueError):
+    """Валюты известны, передавать фразу резервному агенту не нужно."""
+
+
 @dataclass(frozen=True, slots=True)
 class CurrencyQuery:
     kind: str

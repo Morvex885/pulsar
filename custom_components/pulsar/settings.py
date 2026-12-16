@@ -47,6 +47,9 @@ def music_setup_defaults() -> dict:
         "favorites": None,
         "default": None,
         "everywhere": None,
+        "wave_server": None,
+        "favorites_server": None,
+        "default_server": None,
     }
 
 
@@ -271,7 +274,7 @@ def snapshot(hass: HomeAssistant, entry: ConfigEntry) -> dict:
             for key, value in options.get("responses", {}).items()
             if key in SKILLS
         },
-        music_setup=dict(options["music_setup"]) if "music_setup" in options else None,
+        music_setup={**music_setup_defaults(), **options["music_setup"]} if "music_setup" in options else None,
     )
     for key in ("rates_builtin", "rates_quote", *UNIT_OPTIONS):
         settings[key] = options.get(key)
@@ -373,24 +376,28 @@ def _music_setup(hass: HomeAssistant, values: dict, previous: dict) -> dict:
         key: value.strip() if isinstance(value, str) else value
         for key, value in values.items()
     }
-    if not setup["enabled"] and setup == {**previous, "enabled": False}:
+    if not setup["enabled"] and setup == {**music_setup_defaults(), **previous, "enabled": False}:
         # Пропавшая группа или второй сервер не должны мешать выключению.
         return setup
 
     default = setup["default"]
     if default in ("wave", "favorites") and not setup[default]:
         raise SettingsError({"default": "invalid_choice"})
+    servers = hass.config_entries.async_loaded_entries("music_assistant")
     for key in ("wave", "favorites", "default"):
         uri = setup[key]
+        owner = f"{key}_server"
         if uri is None or (key == "default" and uri in ("resume", "wave", "favorites")):
+            setup[owner] = None
             continue
         if not valid_music_uri(uri):
             raise SettingsError({key: "invalid_uri"})
-        if (
-            setup["enabled"]
-            and len(hass.config_entries.async_loaded_entries("music_assistant")) > 1
-        ):
+        if setup["enabled"] and len(servers) > 1:
             raise SettingsError({key: "multiple_servers"})
+        # Один и тот же library:// URI в двух библиотеках обозначает разные плейлисты.
+        if not any(server.entry_id == setup[owner] for server in servers):
+            if setup["enabled"] or uri != previous.get(key) or setup[owner] != previous.get(owner):
+                raise SettingsError({key: "reselect_playlist"})
 
     group = setup["everywhere"]
     if group is not None:

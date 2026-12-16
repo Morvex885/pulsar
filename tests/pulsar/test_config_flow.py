@@ -51,7 +51,12 @@ async def test_music_setup_targets(hass):
         with pytest.raises(SettingsError):
             change(**invalid)
     hass.states.async_set(group.entity_id, "idle", {"mass_player_type": "group"})
-    options = change(wave=" library://playlist/1 ", default="wave", everywhere=group.id)
+    ma = MockConfigEntry(domain="music_assistant", state=ConfigEntryState.LOADED)
+    ma.add_to_hass(hass)
+    options = change(
+        wave=" library://playlist/1 ", wave_server=ma.entry_id,
+        default="wave", everywhere=group.id,
+    )
     assert options["music_setup"]["wave"] == "library://playlist/1"
     hass.config_entries.async_update_entry(entry, options=options)
     hass.states.async_remove(group.entity_id)
@@ -60,6 +65,17 @@ async def test_music_setup_targets(hass):
     hass.config_entries.async_update_entry(entry, options=off)
     with pytest.raises(SettingsError, match="invalid_entity"):
         change(**options["music_setup"])
+    ma.mock_state(hass, ConfigEntryState.NOT_LOADED)
+    second = MockConfigEntry(domain="music_assistant", state=ConfigEntryState.LOADED)
+    second.add_to_hass(hass)
+    try:
+        for owner in (None, ma.entry_id):
+            with pytest.raises(SettingsError, match="reselect_playlist"):
+                change(wave="library://playlist/1", wave_server=owner, like=True)
+        selected = change(wave="library://playlist/1", wave_server=second.entry_id)
+        assert selected["music_setup"]["wave_server"] == second.entry_id
+    finally:
+        second.mock_state(hass, ConfigEntryState.NOT_LOADED)
     with patch.object(type(hass.config_entries), "async_loaded_entries", return_value=[1, 2]):
         with pytest.raises(SettingsError, match="multiple_servers"):
             change(default="library://playlist/1")

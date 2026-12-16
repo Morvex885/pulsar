@@ -110,6 +110,16 @@ def sensor_source(hass, sensor):
             "1,04 доллара — это девяносто семь рублей двадцать шесть копеек по курсу ЦБ.",
         ),
         (
+            request("convert", "Евро 1,5 в рублях"),
+            TODAY,
+            "1,5 евро — это сто пятьдесят один рубль по курсу ЦБ.",
+        ),
+        (
+            request("convert", "$1,5 доллара в рублях"),
+            TODAY,
+            "1,5 доллара — это сто сорок рублей по курсу ЦБ.",
+        ),
+        (
             RATE_TOMORROW,
             TOMORROW,
             (
@@ -287,6 +297,11 @@ async def test_english_rates_and_conversions(hass, sensor, trigger, date, expect
             "1 Canadian dollar is 2 Australian dollars",
         ),
         ("Convert one US dollar to CAD", "1 US dollar is 8 Canadian dollars"),
+        ("Convert Canadian dollars twenty-one to USD", "21 Canadian dollars is 2.6 US dollars"),
+        (
+            "Convert one Canadian dollar and fifty cents to Australian dollars",
+            "1.5 Canadian dollars is 3 Australian dollars",
+        ),
         ("Convert a British pound in EGP", "1 British pound is 2 Egyptian pounds"),
         (
             "Convert one Belarusian rouble to Russian rubles",
@@ -318,7 +333,7 @@ async def test_english_amount_and_currency_disambiguation(
     )
 
 
-async def test_english_currency_routes_through_assist(hass, sensor):
+async def test_currency_routes_through_assist(hass, sensor):
     hass.states.async_set(sensor.entity_id, "on", {"Date": TODAY, "Valute": VALUTE})
     entry = MockConfigEntry(
         domain=DOMAIN, options={"currency": True, "rates_sensor": sensor.id}
@@ -331,6 +346,20 @@ async def test_english_currency_routes_through_assist(hass, sensor):
         return result.as_dict()["response"]
 
     pairs = [
+        ("Convert USD 100 to EUR", "en-GB", "100 US dollars is about 93 euros"),
+        ("USD 100 в рублях", "ru", "Сто долларов — это девять тысяч триста пятьдесят два рубля"),
+        ("100 долларов США в рублях", "ru", "Сто долларов — это девять тысяч триста пятьдесят два рубля"),
+        ("Переведи один рубль и одну копейку в доллары", "ru", "1,01 рубля — это"),
+        ("Переведи один рубль и одну копейку в евро", "ru", "1,01 рубля — это"),
+        ("Convert one hundred thousand and a hundred dollars to EUR", "en", "100100 US dollars is"),
+        ("Один доллар пятьдесят центов в рублях", "ru", "1,5 доллара — это сто сорок рублей"),
+        ("Convert one dollar and fifty cents to euros", "en", "1.5 US dollars is 1.4 euros"),
+        ("Convert USD to EUR", "en", "1 US dollar is 0.93 euros"),
+        ("Доллар в рублях", "ru", "Один доллар — это девяносто три рубля пятьдесят две копейки"),
+        ("Convert 50 USD 100 to EUR", "en", UNKNOWN_EN),
+        ("50 USD 100 в рублях", "ru", UNKNOWN),
+        ("Convert USD a few to EUR", "en", UNKNOWN_EN),
+        ("USD несколько в рублях", "ru", UNKNOWN),
         ("Convert two hundred yen to rubles", "en-GB", "200 yen is 123 rubles"),
         (
             "Convert two hundred yen to rubles",
@@ -348,9 +377,8 @@ async def test_english_currency_routes_through_assist(hass, sensor):
         ("Exchange rates today", "en", "Bank of Russia rates: US dollar — 93 rubles"),
     ]
     for sentence, language, expected in pairs:
-        assert (await say(sentence, language))["speech"]["plain"]["speech"].startswith(
-            expected
-        )
+        speech = (await say(sentence, language))["speech"]["plain"]["speech"]
+        assert speech.startswith(expected), sentence
     assert (await say("Put the books in the cupboard", "en"))["response_type"] == "error"
 
 
@@ -439,6 +467,16 @@ async def test_russian_conversion_requires_czech_qualifier_for_crowns(hass, sens
         (request("convert", "Сколько будет двадцать с лишним долларов в евро"), UNKNOWN),
         (request("convert", "Сколько будет примерно −200 долларов в евро"), UNKNOWN),
         (request("convert", "Сколько будет , долларов в евро"), UNKNOWN),
+        (request("convert", "USD минус пять в евро"), UNKNOWN),
+        (request("convert", "USD 10 20 в евро"), UNKNOWN),
+        (request("convert", "Один доллар сто центов в евро"), UNKNOWN),
+        (request("convert", "Один юань пятьдесят центов в евро"), UNKNOWN),
+        (request("convert", "Полтора доллара и пятьдесят центов в евро"), UNKNOWN),
+        (english_request("convert", "Convert USD minus five to euros"), UNKNOWN_EN),
+        (english_request("convert", "Convert USD ten twenty to euros"), UNKNOWN_EN),
+        (english_request("convert", "Convert one dollar and one hundred cents to euros"), UNKNOWN_EN),
+        (english_request("convert", "Convert one yuan and fifty cents to euros"), UNKNOWN_EN),
+        (english_request("convert", "Convert 1.5 dollars and fifty cents to euros"), UNKNOWN_EN),
         (
             request("convert", "пять долларов в евро"),
             "Пять долларов — это четыре целых семь десятых евро по курсу ЦБ.",
@@ -604,6 +642,9 @@ async def test_currency_calculation_error_does_not_call_agent(hass, sensor, monk
     assert await handler(
         english_request("convert", "Convert one Japanese yen to Swiss francs"), Context()
     ) == UNAVAILABLE_EN
+    assert await handler(request("convert", "100 фунтов стерлингов в рублях"), Context()) == UNAVAILABLE
+    assert await handler(request("convert", "50 USD 100 в рублях"), Context()) == UNKNOWN
+    assert await handler(english_request("convert", "Convert 50 USD 100 to EUR"), Context()) == UNKNOWN_EN
     agent.assert_not_called()
 
 
@@ -1256,6 +1297,9 @@ async def test_explicit_cbr_requests_do_not_use_table_through_assist(hass, senso
 
     for sentence, language, expected in (
         ("Курсы валют ЦБ", "ru", "Курсы ЦБ недоступны в этом источнике."),
+        ("100 долларов по курсу ЦБ в рублях", "ru", "Курсы ЦБ недоступны в этом источнике."),
+        ("Convert 100 USD at the CBR rate to euros", "en", "Bank of Russia rates are unavailable from this source."),
+        ("How many rubles is 100 dollars at the Bank of Russia rate?", "en", "Bank of Russia rates are unavailable from this source."),
         (
             "Exchange rates from the Bank of Russia",
             "en",

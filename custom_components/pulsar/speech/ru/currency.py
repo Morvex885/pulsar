@@ -4,7 +4,7 @@ import re
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 
-from ..models import CurrencyQuery, CurrencyReport
+from ..models import CurrencyQuery, CurrencyReport, InvalidAmount
 from .numbers import plural, words
 
 UNAVAILABLE = "Курсы валют сейчас недоступны"
@@ -85,16 +85,16 @@ PHRASES: dict[str, list[str]] = {
 
 # Единственное число, формы для 2–4 и 5+, родительный ед., род и шаблон поиска.
 _CURRENCIES = {
-    'BYN': ('белорусский рубль', 'белорусских рубля', 'белорусских рублей', 'белорусского рубля', 'm', 'белорус|\\bbyn\\b'),
-    'CAD': ('канадский доллар', 'канадских доллара', 'канадских долларов', 'канадского доллара', 'm', 'канадск|\\bcad\\b'),
-    'AUD': ('австралийский доллар', 'австралийских доллара', 'австралийских долларов', 'австралийского доллара', 'm', 'австралийск|\\baud\\b'),
-    'EGP': ('египетский фунт', 'египетских фунта', 'египетских фунтов', 'египетского фунта', 'm', 'египетск|\\begp\\b'),
-    'CZK': ('чешская крона', 'чешские кроны', 'чешских крон', 'чешской кроны', 'f', 'чешск|\\bczk\\b'),
+    'BYN': ('белорусский рубль', 'белорусских рубля', 'белорусских рублей', 'белорусского рубля', 'm', r'белорус[а-я]*\s+рубл|\bbyn\b'),
+    'CAD': ('канадский доллар', 'канадских доллара', 'канадских долларов', 'канадского доллара', 'm', r'канадск[а-я]*\s+доллар|\bcad\b'),
+    'AUD': ('австралийский доллар', 'австралийских доллара', 'австралийских долларов', 'австралийского доллара', 'm', r'австралийск[а-я]*\s+доллар|\baud\b'),
+    'EGP': ('египетский фунт', 'египетских фунта', 'египетских фунтов', 'египетского фунта', 'm', r'египетск[а-я]*\s+фунт|\begp\b'),
+    'CZK': ('чешская крона', 'чешские кроны', 'чешских крон', 'чешской кроны', 'f', r'чешск[а-я]*\s+крон|\bczk\b'),
     'TJS': ('сомони', 'сомони', 'сомони', 'сомони', 'm', 'сомони|\\btjs\\b'),
-    'USD': ('доллар', 'доллара', 'долларов', 'доллара', 'm', 'доллар|бакс|\\$|\\busd\\b'),
+    'USD': ('доллар', 'доллара', 'долларов', 'доллара', 'm', r'доллар[а-я]*(?:\s+сша\b)?|бакс|\$|\busd\b'),
     'EUR': ('евро', 'евро', 'евро', 'евро', 'm', 'евро|€|\\beur\\b'),
     'CNY': ('юань', 'юаня', 'юаней', 'юаня', 'm', 'юан|\\bcny\\b'),
-    'GBP': ('фунт', 'фунта', 'фунтов', 'фунта', 'm', 'фунт|£|\\bgbp\\b'),
+    'GBP': ('фунт', 'фунта', 'фунтов', 'фунта', 'm', r'фунт[а-я]*(?:\s+стерлингов\b)?|£|\bgbp\b'),
     'JPY': ('иена', 'иены', 'иен', 'иены', 'f', '\\b[ий]ен|\\bjpy\\b'),
     'CHF': ('франк', 'франка', 'франков', 'франка', 'm', 'франк|\\bchf\\b'),
     'KZT': ('тенге', 'тенге', 'тенге', 'тенге', 'm', 'тенге|\\bkzt\\b'),
@@ -127,7 +127,7 @@ _NUMBER_WORDS = {
 
 _CODE = re.compile(r"\b([A-Z]{3})(?:\s+(?i:сегодня|на завтра|завтра|сейчас))?[.?!]*\s*$")
 _EXPLICIT_CBR = re.compile(r"\b(?:цб|центробанк[ауеом]*)\b", re.IGNORECASE)
-_RUB_TARGET = re.compile(r"\s+(?:к рублю|в рублях)\b", re.IGNORECASE)
+_RUB_TARGET = re.compile(r"(?<!\s)\s+(?:к рублю|в рублях)\b", re.IGNORECASE)
 _RATE_PREFIX = re.compile(
     r"^\s*(?:а\s+)?(?:какой\s+)?(?:(?:сейчас|сегодня|теперь|завтра)\s+)?(?:будет\s+)?курс\s+",
     re.IGNORECASE,
@@ -144,8 +144,18 @@ _AMOUNT_QUALIFIER = re.compile(
     r"турецк|украинск|эмиратск|грузинск|армянск|узбекск|киргизск|таджикск|"
     r"индийск|тайск|польск|(?:южно)?корейск|азербайджанск|вьетнамск|российск)[а-я]*\s+$"
 )
-_CURRENCY_SYMBOLS = "$€£₽"
-_NEGATIVE = re.compile(r"^(?:[-−]|\bминус\b)")
+_CURRENCY_PATTERNS = {
+    code: re.compile(rf"(?:{forms[-1]})(?:(?<=[а-я])[а-я]+)?")
+    for code, forms in _CURRENCIES.items()
+}
+_CURRENCY_SYMBOLS = {"$": "USD", "€": "EUR", "£": "GBP", "₽": "RUB"}
+_SOURCE_SUFFIX = re.compile(
+    r"(?<!\s)(?:\s+(?:наличными|сейчас|(?:на\s+)?(?:сегодня|завтра)|"
+    rf"по\s+курсу(?:\s+{_EXPLICIT_CBR.pattern})?)){{1,3}}$",
+    re.IGNORECASE,
+)
+_MINOR_AMOUNT = re.compile(r"(?:и\s++)?(.+?)(?<!\s)\s+(цент(?:а|ов)?|копе(?:йк[аиу]|ек))")
+_MINOR_CURRENCIES = {"USD", "EUR", "CAD", "AUD"}
 _AMOUNT_TOKENS = re.compile(
     r"\d+(?:[ \u00a0\u202f]\d{3}(?!\d))*(?:[.,]\d+)?|[.,]\d+|[а-я]+\.?|\S"
 )
@@ -153,13 +163,15 @@ _SCALES = (("миллиард", 10**9), ("миллион", 10**6), ("тысяч"
 _SHORT_SCALES = {"млрд": 10**9, "млн": 10**6, "тыс": 10**3, "к": 10**3}
 
 
-def _find_currency(text: str) -> tuple[str, int] | None:
+def _find_currency(text: str, *, conversion: bool = False) -> tuple[str, int, int] | None:
     lowered = text.lower().replace("ё", "е")
-    for code, forms in _CURRENCIES.items():
-        if match := re.search(forms[-1], lowered):
-            return code, match.start()
+    for code, pattern in _CURRENCY_PATTERNS.items():
+        if match := pattern.search(lowered):
+            return code, *match.span()
+    if conversion and (match := re.match(r"([A-Z]{3})\s", text)):
+        return match[1], *match.span(1)
     if match := _CODE.search(text):
-        return match[1], match.start()
+        return match[1], *match.span(1)
     return None
 
 
@@ -167,33 +179,63 @@ def _detect(text: str) -> str | None:
     return found[0] if (found := _find_currency(text)) else None
 
 
-def _amount(text: str, *, approximate: bool) -> float | None:
-    text = text.strip()
-    if not text:
-        return None if approximate else 1.0
-    if _NEGATIVE.match(text):
-        return None
-
+def _amount(text: str) -> Decimal | None:
     total = current = None
+    limit = 0
+    previous_scale = float("inf")
     token = ""
     for match in _AMOUNT_TOKENS.finditer(text):
-        token = match[0]
-        if token in _NUMBER_WORDS:
-            current = (current or 0) + Decimal(str(_NUMBER_WORDS[token]))
+        previous, token = token, match[0]
+        if (value := _NUMBER_WORDS.get(token)) is not None:
+            if current is not None and not (0 < value < limit and isinstance(value, int)):
+                return None
+            current = (current or 0) + Decimal(str(value))
+            limit = 100 if value >= 100 else 10 if value >= 20 else 0
         elif token[0].isdecimal() or (token[0] in ".," and len(token) > 1):
-            current = (current or 0) + Decimal("".join(token.split()).replace(",", "."))
-        elif token != "и":
+            if current is not None:
+                return None
+            current = Decimal("".join(token.split()).replace(",", "."))
+            limit = 0
+        elif token == "и":
+            if not previous or previous == "и":
+                return None
+        else:
             word = token.removesuffix(".")
             scale = _SHORT_SCALES.get(word) or next(
                 (value for stem, value in _SCALES if word.startswith(stem)), None
             )
-            if scale is None or (word == "к" and current is None):
+            if (scale is None or scale >= previous_scale or previous == "и"
+                    or (word == "к" and current is None)):
                 return None
             total = (total or 0) + (1 if current is None else current) * scale
             current = None
+            previous_scale = scale
     if (total is None and current is None) or token == "и":
         return None
-    return float((total or 0) + (current or 0))
+    return (total or Decimal(0)) + (current or Decimal(0))
+
+
+def _conversion_amount(base: str, before: str, after: str, approximate: bool) -> Decimal | None:
+    if not before and not after:
+        return None if approximate else Decimal(1)
+    if not after:
+        return _amount(before)
+    if not before:
+        return _amount(after)
+    if not (minor := _MINOR_AMOUNT.fullmatch(after)):
+        return None
+    if minor[2].startswith("цент"):
+        if base not in _MINOR_CURRENCIES:
+            return None
+    elif base not in ("RUB", "BYN"):
+        return None
+    major, units = _amount(before), _amount(minor[1])
+    if (
+        major is None or major != major.to_integral_value()
+        or units is None or units != units.to_integral_value() or not 0 <= units < 100
+    ):
+        return None
+    return major + units / 100
 
 
 def parse(trigger: dict) -> CurrencyQuery | None:
@@ -212,32 +254,35 @@ def parse(trigger: dict) -> CurrencyQuery | None:
 
     if kind == "convert_rub":
         quote = "RUB"
-        text = re.split(r"\s+(?:это\s+)?сколько\s+рублей\b", sentence, maxsplit=1, flags=re.IGNORECASE)[0]
+        text = re.split(r"(?<!\s)\s+(?:это\s+)?сколько\s+рублей\b", sentence, maxsplit=1, flags=re.IGNORECASE)[0]
     else:
-        parts = re.split(r"\s+в\s+", sentence, flags=re.IGNORECASE)
+        parts = re.split(r"(?<!\s)\s+в\s+", sentence, flags=re.IGNORECASE)
         if len(parts) < 2 or not (quote := _detect(parts[-1])):
             return None
         text = " в ".join(parts[:-1])
-        if quote == "RUB" and _RUB_TARGET.search(sentence) and _RATE_PREFIX.match(text):
+        if quote == "RUB" and _RATE_PREFIX.match(text) and _RUB_TARGET.search(sentence):
             base = _detect(text)
             return CurrencyQuery("rate", base, "RUB", 1, when, cbr_only) if base else None
     prefix = _AMOUNT_PREFIX.match(text)
-    text = text[prefix.end():]
-    if not (found := _find_currency(text)):
+    text = _SOURCE_SUFFIX.sub("", text[prefix.end():].rstrip(".?! \t\r\n"))
+    symbol = _CURRENCY_SYMBOLS.get(text[:1])
+    if symbol:
+        text = text[1:].lstrip()
+    if found := _find_currency(text, conversion=True):
+        base, start, end = found
+        if symbol and symbol != base:
+            raise InvalidAmount
+    elif symbol:
+        # Знак валюты может заменять её название: «$200».
+        base, start, end = symbol, 0, 0
+    else:
         return None
-    base, start = found
-    if text[0] in _CURRENCY_SYMBOLS:
-        # Знак валюты может стоять перед суммой: «$200» или «$200 долларов».
-        text = text[1:]
-        if start:
-            start -= 1
-        else:
-            text = re.sub(r"\s+(?:сейчас|(?:на\s+)?(?:сегодня|завтра))\s*$", "", text, flags=re.I)
-            start = rest[1] if (rest := _find_currency(text)) else len(text)
-    number = _AMOUNT_QUALIFIER.sub("", text[:start].lower().replace("ё", "е"))
-    if (amount := _amount(number, approximate=bool(prefix[1]))) is None:
-        return None
-    return CurrencyQuery("convert", base, quote, amount, when, cbr_only)
+    text = text.lower().replace("ё", "е")
+    before = _AMOUNT_QUALIFIER.sub("", text[:start]).strip()
+    after = text[end:].strip()
+    if (amount := _conversion_amount(base, before, after, bool(prefix[1]))) is None:
+        raise InvalidAmount
+    return CurrencyQuery("convert", base, quote, float(amount), when, cbr_only)
 
 
 def _name(code: str) -> str:

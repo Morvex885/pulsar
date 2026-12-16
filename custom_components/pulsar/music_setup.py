@@ -285,13 +285,21 @@ def speakers(hass: HomeAssistant) -> list[dict]:
 
 
 class MusicSetup(Music):
-    def __init__(self, hass: HomeAssistant, options: dict):
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry):
         super().__init__(hass)
-        self.options = options
+        self.entry = entry
+        self.options = entry.options["music_setup"]
 
-    def subscribe(self, entry: ConfigEntry) -> None:
+    def current(self) -> bool:
+        return (
+            self.entry.state is ConfigEntryState.LOADED
+            and self.entry.runtime_data.get("music_setup") is self
+            and self.entry.runtime_data["options"] is self.entry.options
+        )
+
+    def subscribe(self) -> None:
         if self.options.get("like"):
-            Ratings(self, entry).subscribe(self._rating_bindings)
+            Ratings(self).subscribe(self._rating_bindings)
 
     def _rating_bindings(self) -> Iterable[str]:
         registry = er.async_get(self.hass)
@@ -351,47 +359,66 @@ class MusicSetup(Music):
         phrase_language = language_code(trigger.get("phrase_language"), "ru")
         replies = PACKS[language_code(trigger.get("language"), phrase_language)].MUSIC_REPLIES
         group = trigger["id"]
-        target = self.options.get("default" if group == "everywhere" else group)
-        if group in ("default", "everywhere") and target in ("wave", "favorites"):
-            target = self.options.get(target)
+        key = "default" if group == "everywhere" else group
+        if key == "default" and self.options.get(key) in ("wave", "favorites"):
+            key = self.options[key]
+        target = self.options.get(key)
         if not target:
             return replies["not_configured"]
 
-        if group == "everywhere":
-            player = entry_for(self.hass, self.options.get("everywhere"))
-            status = group_status(self.hass, player)
-            if status == "no_group":
-                return replies["group_missing"]
-        else:
-            resolution = self._from_trigger(trigger)
-            status = resolution["status"]
-            player = entry_for(self.hass, resolution["player"])
+        status, player = self._destination(trigger, resume=target == "resume")
         if status != "ready":
             return replies[status]
         assert player is not None
 
         try:
             if target == "resume":
-                state = self.state(player.entity_id)
-                if not state.attributes.get("supported_features", 0) & MediaPlayerEntityFeature.PLAY:
-                    return replies["unavailable"]
-                if not await self.resume(player.entity_id, context):
+                runtime = _runtime(self.hass, player)
+                satellite = entry_for(self.hass, trigger["satellite_id"])
+                if not await self.has_queue(player.entity_id, context):
                     return replies["empty_queue"]
+                # За время get_queue имя сущности мог получить другой плеер.
+                if (
+                    not self.current()
+                    or self._destination(trigger, resume=True) != ("ready", player)
+                    or _runtime(self.hass, player) is not runtime
+                    or entry_for(self.hass, trigger["satellite_id"]) != satellite
+                ):
+                    return replies["unavailable"]
+                await self.call(MEDIA, "media_play", context, entity_id=player.entity_id)
             else:
                 servers = loaded_servers(self.hass)
                 if len(servers) != 1 or servers[0].entry_id != player.config_entry_id:
                     return replies["single_server"]
+                if self.options.get(f"{key}_server") != player.config_entry_id:
+                    return replies["reselect_playlist"]
                 await self.start(player.entity_id, target, context)
         except (HomeAssistantError, TimeoutError):
             return replies["failed"]
         return replies["done"]
+
+    def _destination(self, trigger, *, resume):
+        if trigger["id"] == "everywhere":
+            player = entry_for(self.hass, self.options.get("everywhere"))
+            status = group_status(self.hass, player)
+            if status == "no_group":
+                return "group_missing", None
+        else:
+            resolution = self._from_trigger(trigger)
+            status = resolution["status"]
+            player = entry_for(self.hass, resolution["player"])
+        if status == "ready" and resume:
+            state = self.state(player.entity_id)
+            if not state.attributes.get("supported_features", 0) & MediaPlayerEntityFeature.PLAY:
+                return "unavailable", None
+        return status, player
 
     def _from_trigger(self, trigger):
         device_id = trigger["device_id"]
         mic_id = trigger["user_input"].get("device_id")
         if satellite_id := trigger["satellite_id"]:
             satellite = entry_for(self.hass, satellite_id)
-            if not satellite or not _is_satellite(satellite):
+            if not satellite or not _is_satellite(satellite) or satellite.device_id != device_id:
                 return _resolution("no_device")
             if mic_id and mic_id != device_id:
                 devices = dr.async_get(self.hass)

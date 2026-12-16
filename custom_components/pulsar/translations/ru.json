@@ -339,6 +339,7 @@
     "error_invalid_rates": "У сенсора должны быть корректные атрибуты Valute и Date или корректная таблица base и rates.",
     "error_invalid_template": "Проверьте синтаксис шаблона Jinja.",
     "error_invalid_uri": "Введите URI объекта Music Assistant, который можно воспроизвести.",
+    "error_reselect_playlist": "Выберите плейлист заново на подключённом сервере Music Assistant или вставьте его URI ещё раз.",
     "error_preview_error": "Не удалось вычислить шаблон на примере вопроса и ответа.",
     "error_required": "Заполните это поле.",
     "error_unsupported_quote": "Введите поддерживаемый трёхбуквенный код. Для таблицы курсов выберите валюту из списка сенсора.",

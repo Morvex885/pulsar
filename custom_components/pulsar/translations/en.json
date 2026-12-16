@@ -339,6 +339,7 @@
     "error_invalid_rates": "The sensor must provide valid Valute and Date attributes or a valid base and rates table.",
     "error_invalid_template": "Check the Jinja template syntax.",
     "error_invalid_uri": "Enter a playable Music Assistant URI.",
+    "error_reselect_playlist": "Select the playlist again on the connected Music Assistant server or paste its URI again.",
     "error_preview_error": "The template could not be rendered with the sample question and answer.",
     "error_required": "Fill in this field.",
     "error_unsupported_quote": "Enter a supported three-letter currency code. For a rates table, choose a currency listed by the sensor.",

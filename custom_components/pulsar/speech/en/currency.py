@@ -4,7 +4,7 @@ import re
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 
-from ..models import CurrencyQuery, CurrencyReport
+from ..models import CurrencyQuery, CurrencyReport, InvalidAmount
 
 UNAVAILABLE = "Exchange rates are currently unavailable."
 UNKNOWN = "I couldn't identify the currency."
@@ -66,7 +66,7 @@ _EN_ALIASES = {
     for code, names in _EN_CURRENCIES.items()
 }
 _EN_PATTERNS = {
-    code: r"\b(?:" + "|".join(map(re.escape, aliases)) + r")\b"
+    code: re.compile(r"\b(?:" + "|".join(map(re.escape, aliases)) + r")\b")
     for code, aliases in _EN_ALIASES.items()
 }
 _EN_DESTINATION = "(" + "|".join(
@@ -105,27 +105,32 @@ _EN_NUMBER_TOKENS = re.compile(
 )
 _AMOUNT_PREFIX = re.compile(
     r"^\s*(?:please\s+)?(?:convert\s+|how much is\s+|what(?: is|'s)\s+)?"
-    r"(?:(about|around|approximately|roughly)\s+)?[$€£₽]?\s*",
+    r"(?:(about|around|approximately|roughly)\s+)?([$€£₽])?\s*",
     re.IGNORECASE,
 )
-_NEGATIVE = re.compile(r"^(?:[-−]|\b(?:minus|negative)\b)")
+_CURRENCY_SYMBOLS = {"$": "USD", "€": "EUR", "£": "GBP", "₽": "RUB"}
+_EXPLICIT_CBR = re.compile(r"\b(?:bank of russia|central bank of russia|cbr)\b", re.IGNORECASE)
+_SOURCE_SUFFIX = re.compile(
+    r"(?<!\s)(?:\s+(?:in cash|(?:for\s+)?(?:today|tomorrow|now)|"
+    rf"(?:at|from)\s+(?:the\s+)?{_EXPLICIT_CBR.pattern}(?:\s+rate)?)){{1,3}}$",
+    re.IGNORECASE,
+)
+_MINOR_AMOUNT = re.compile(r"(?:and\s++)?(.+?)(?<!\s)\s+(cents?|kopecks?)")
+_MINOR_CURRENCIES = {"USD", "EUR", "CAD", "AUD"}
 
 
-def _english_amount(text: str, *, approximate: bool) -> float | None:
-    text = text.strip()
-    if not text:
-        return None if approximate else 1.0
+def _english_amount(text: str) -> Decimal | None:
     if text == "a":
-        return 1.0
-    if _NEGATIVE.match(text):
-        return None
+        return Decimal(1)
 
     total = current = fraction = None
+    limit = 0
+    previous_scale = float("inf")
     token = ""
     for match in _EN_NUMBER_TOKENS.finditer(text):
         if match[1]:
             continue  # Дефис в составном числительном.
-        token = match[0]
+        previous, token = token, match[0]
         value = _EN_NUMBERS.get(token)
         numeric = token[0].isdecimal() or (token[0] == "." and len(token) > 1)
         if fraction is not None:
@@ -142,20 +147,36 @@ def _english_amount(text: str, *, approximate: bool) -> float | None:
             current = (current or 0) + Decimal("0." + "".join(fraction))
             fraction = None
 
-        if value is not None:
+        if value is not None or numeric:
+            if value is None:
+                value = Decimal(token.replace(",", ""))
+            if previous == "a" or (current is not None and not 0 < value < limit):
+                return None
             current = (current or 0) + value
-        elif numeric:
-            current = (current or 0) + Decimal(token.replace(",", ""))
+            limit = 10 if not numeric and value >= 20 else 0
         elif token == "point":
             if current is not None and current != int(current):
                 return None
             fraction = []
         elif token == "hundred":
+            if limit == 100 or previous == "and" or (
+                current is not None and not (0 < current < 100 and current == int(current))
+            ):
+                return None
             current = (1 if current is None else current) * 100
+            limit = 100
         elif token in _EN_SCALES:
-            total = (total or 0) + (1 if current is None else current) * _EN_SCALES[token]
+            scale = _EN_SCALES[token]
+            if scale >= previous_scale or previous == "and":
+                return None
+            total = (total or 0) + (1 if current is None else current) * scale
             current = None
-        elif token != "and" and not (token == "a" and current is None):
+            limit = 0
+            previous_scale = scale
+        elif token == "and":
+            if not previous or previous in ("a", "and"):
+                return None
+        elif token != "a" or current is not None or previous == "a":
             return None
 
     if fraction is not None:
@@ -164,21 +185,45 @@ def _english_amount(text: str, *, approximate: bool) -> float | None:
         current = (current or 0) + Decimal("0." + "".join(fraction))
     if (total is None and current is None) or token in ("and", "a"):
         return None
-    return float((total or 0) + (current or 0))
+    return Decimal((total or 0) + (current or 0))
 
 
-_PAIR = re.compile(r"^(.+)\s+(?:to|in|against)\s+(.+)$", re.IGNORECASE | re.DOTALL)
-_EXPLICIT_CBR = re.compile(r"\b(?:bank of russia|central bank of russia|cbr)\b", re.IGNORECASE)
+def _conversion_amount(base: str, before: str, after: str, approximate: bool) -> Decimal | None:
+    if not before and not after:
+        return None if approximate else Decimal(1)
+    if not after:
+        return _english_amount(before)
+    if not before:
+        return _english_amount(after)
+    if not (minor := _MINOR_AMOUNT.fullmatch(after)):
+        return None
+    if minor[2].startswith("cent"):
+        if base not in _MINOR_CURRENCIES:
+            return None
+    elif base not in ("RUB", "BYN"):
+        return None
+    major, units = _english_amount(before), _english_amount(minor[1])
+    if (
+        major is None or major != major.to_integral_value()
+        or units is None or units != units.to_integral_value() or not 0 <= units < 100
+    ):
+        return None
+    return major + units / 100
+
+
+_PAIR = re.compile(r"^(.+)(?<!\s)\s+(?:to|in|against)\s+(.+)$", re.IGNORECASE | re.DOTALL)
 _CODE = re.compile(r"\b([A-Z]{3})(?:\s+(?i:today|tomorrow|now))?[.?!]*\s*$")
 
 
-def _find_currency(text: str) -> tuple[str, int] | None:
+def _find_currency(text: str, *, conversion: bool = False) -> tuple[str, int, int] | None:
     lowered = text.lower()
     for code, pattern in _EN_PATTERNS.items():
-        if match := re.search(pattern, lowered):
-            return code, match.start()
+        if match := pattern.search(lowered):
+            return code, *match.span()
+    if conversion and (match := re.match(r"([A-Z]{3})\s", text)) and match[1] != "CBR":
+        return match[1], *match.span(1)
     if match := _CODE.search(_EXPLICIT_CBR.sub(lambda explicit: " " * len(explicit[0]), text)):
-        return match[1], match.start()
+        return match[1], *match.span(1)
     return None
 
 
@@ -212,13 +257,18 @@ def parse(trigger: dict) -> CurrencyQuery | None:
             return None
     else:
         prefix = _AMOUNT_PREFIX.match(text)
-        text = text[prefix.end():]
-        if not (found := _find_currency(text)):
+        text = _SOURCE_SUFFIX.sub("", text[prefix.end():].rstrip(".?! \t\r\n"))
+        if not (found := _find_currency(text, conversion=True)):
             return None
-        base, start = found
-        amount = _english_amount(text[:start].lower(), approximate=bool(prefix[1]))
-        if amount is None:
-            return None
+        base, start, end = found
+        if prefix[2] and _CURRENCY_SYMBOLS[prefix[2]] != base:
+            raise InvalidAmount
+        text = text.lower()
+        before = text[:start].strip()
+        after = text[end:].strip()
+        if (quantity := _conversion_amount(base, before, after, bool(prefix[1]))) is None:
+            raise InvalidAmount
+        amount = float(quantity)
     return CurrencyQuery("rate" if kind == "rate" else "convert", base, quote, amount, when, cbr_only)
 
 
