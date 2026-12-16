@@ -17,6 +17,7 @@ const PERIOD_MS: u64 = 3_000;
 pub(super) struct ThinkingSound {
     waves: [Option<File>; THINKING_SOUNDS.len()],
     playback: Option<(PlayId, usize)>,
+    awaiting_intent: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -26,8 +27,20 @@ enum Cue {
 }
 
 impl Cue {
-    fn allowed(self, phase: Phase, busy: bool) -> bool {
-        !busy
+    fn allowed(
+        self,
+        phase: Phase,
+        muted: bool,
+        arbitrating: bool,
+        announcing: bool,
+        ringing: bool,
+        closing: bool,
+    ) -> bool {
+        !muted
+            && !arbitrating
+            && !announcing
+            && !ringing
+            && !closing
             && matches!(
                 (self, phase),
                 (Self::Preview, Phase::Idle) | (Self::Tick, Phase::Processing)
@@ -55,13 +68,19 @@ impl ThinkingSound {
         self.playback.is_some()
     }
 
-    fn arm(timers: &mut Timers<Tk>, phase: Phase, selected: Option<usize>) {
-        if phase == Phase::Processing && selected.is_some() {
+    pub(super) fn begin_request(&mut self, selected: Option<usize>) {
+        // Включение во время распознавания относится уже к следующему запросу.
+        self.awaiting_intent = selected.is_some();
+    }
+
+    fn arm(&mut self, timers: &mut Timers<Tk>, phase: Phase) {
+        if phase == Phase::Processing && std::mem::take(&mut self.awaiting_intent) {
             timers.set_repeating(Tk::ThinkingCue, PERIOD_MS, PERIOD_MS);
         }
     }
 
     pub(super) fn disarm(&mut self, timers: &mut Timers<Tk>) -> Option<PlayId> {
+        self.awaiting_intent = false;
         timers.cancel(Tk::ThinkingCue);
         self.take_playback()
     }
@@ -106,7 +125,7 @@ impl ThinkingSound {
 
 impl Controller {
     pub(super) fn start_thinking_sound(&mut self) {
-        ThinkingSound::arm(&mut self.timers, self.phase, self.st.thinking_sound);
+        self.thinking.arm(&mut self.timers, self.phase);
     }
 
     pub(super) fn thinking_sound_changed(&mut self) {
@@ -132,13 +151,16 @@ impl Controller {
         let Some(index) = self.st.thinking_sound else {
             return;
         };
-        let busy = self.st.muted
-            || self.arbitrating
-            || self.announcing
-            || self.timer_ringing
-            || self.closing_earcon
-            || self.thinking.is_playing();
-        if !cue.allowed(self.phase, busy) {
+        if self.thinking.is_playing()
+            || !cue.allowed(
+                self.phase,
+                self.st.muted,
+                self.arbitrating,
+                self.announcing,
+                self.timer_ringing,
+                self.closing_earcon,
+            )
+        {
             return;
         }
         match self.thinking.playback_path(index) {
@@ -160,8 +182,10 @@ impl Controller {
     }
 
     pub(super) fn stop_thinking_sound(&mut self) {
-        self.timers.cancel(Tk::ThinkingCue);
-        self.interrupt_thinking_cue();
+        if let Some(id) = self.thinking.disarm(&mut self.timers) {
+            self.player.stop_announce(id);
+            self.update_duck();
+        }
     }
 }
 
@@ -192,10 +216,20 @@ mod tests {
             Phase::Processing,
             Phase::Speaking,
         ] {
-            assert_eq!(Cue::Preview.allowed(phase, false), phase == Phase::Idle);
-            assert_eq!(Cue::Tick.allowed(phase, false), phase == Phase::Processing);
-            assert!(!Cue::Preview.allowed(phase, true));
-            assert!(!Cue::Tick.allowed(phase, true));
+            for flags in 0..32 {
+                let allowed = |cue: Cue| {
+                    cue.allowed(
+                        phase,
+                        flags & 1 != 0,
+                        flags & 2 != 0,
+                        flags & 4 != 0,
+                        flags & 8 != 0,
+                        flags & 16 != 0,
+                    )
+                };
+                assert_eq!(allowed(Cue::Preview), phase == Phase::Idle && flags == 0);
+                assert_eq!(allowed(Cue::Tick), phase == Phase::Processing && flags == 0);
+            }
         }
     }
 
@@ -203,9 +237,17 @@ mod tests {
     async fn ticks_follow_intent_not_playback_or_selection() {
         let mut timers = Timers::new();
         let mut cue = ThinkingSound::default();
-        ThinkingSound::arm(&mut timers, Phase::Processing, None);
-        assert!(!timers.is_set(Tk::ThinkingCue));
-        ThinkingSound::arm(&mut timers, Phase::Processing, Some(0));
+        for initial in [None, Some(0)] {
+            cue.begin_request(initial);
+            if initial.is_some() {
+                cue.change(&mut timers, Phase::Listening, None);
+            }
+            cue.change(&mut timers, Phase::Listening, Some(1));
+            cue.arm(&mut timers, Phase::Processing);
+            assert!(!timers.is_set(Tk::ThinkingCue));
+        }
+        cue.begin_request(Some(0));
+        cue.arm(&mut timers, Phase::Processing);
         assert_eq!(
             cue.change(&mut timers, Phase::Processing, None),
             (None, false)
@@ -216,7 +258,8 @@ mod tests {
         );
         assert!(!timers.is_set(Tk::ThinkingCue));
         let start = Instant::now();
-        ThinkingSound::arm(&mut timers, Phase::Processing, Some(0));
+        cue.begin_request(Some(0));
+        cue.arm(&mut timers, Phase::Processing);
         advance(Duration::from_millis(2999)).await;
         tokio::select! {
             biased;
@@ -225,10 +268,11 @@ mod tests {
         }
         assert_eq!(timers.next().await, Tk::ThinkingCue);
         assert_eq!(start.elapsed(), Duration::from_secs(3));
-        assert!(!Cue::Tick.allowed(Phase::Processing, true));
+        assert!(!Cue::Tick.allowed(Phase::Processing, false, false, true, false, false));
         assert_eq!(timers.next().await, Tk::ThinkingCue);
         assert_eq!(start.elapsed(), Duration::from_secs(6));
         cue.playback = Some((PlayId(1), 0));
+        advance(Duration::from_millis(100)).await;
         assert_eq!(
             cue.change(&mut timers, Phase::Processing, Some(1)),
             (None, false)
@@ -254,14 +298,21 @@ mod tests {
             (Some(PlayId(7)), true)
         );
         cue.playback = Some((PlayId(8), 1));
+        let duck = |cue: &ThinkingSound| {
+            super::super::logic::want_duck(Phase::Idle, false, false, false, cue.is_playing())
+        };
         assert!(!cue.complete(PlayId(7), PlayOutcome::Interrupted, Some(1), &mut timers));
-        assert!(cue.is_playing());
+        assert!(duck(&cue));
+        assert!(cue.complete(PlayId(8), PlayOutcome::Played, Some(1), &mut timers));
+        assert!(!duck(&cue));
+        cue.playback = Some((PlayId(10), 1));
         assert_eq!(
             cue.change(&mut timers, Phase::Idle, None),
-            (Some(PlayId(8)), false)
+            (Some(PlayId(10)), false)
         );
         assert!(!cue.is_playing());
-        ThinkingSound::arm(&mut timers, Phase::Processing, Some(1));
+        cue.begin_request(Some(1));
+        cue.arm(&mut timers, Phase::Processing);
         cue.playback = Some((PlayId(9), 1));
         assert_eq!(
             cue.change(&mut timers, Phase::Processing, None),
@@ -274,7 +325,8 @@ mod tests {
     fn only_a_current_failure_disarms_repeats() {
         let mut timers = Timers::new();
         let mut cue = ThinkingSound::default();
-        ThinkingSound::arm(&mut timers, Phase::Processing, Some(1));
+        cue.begin_request(Some(1));
+        cue.arm(&mut timers, Phase::Processing);
         for outcome in [
             PlayOutcome::Played,
             PlayOutcome::Interrupted,

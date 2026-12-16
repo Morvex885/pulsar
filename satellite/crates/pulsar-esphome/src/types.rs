@@ -48,7 +48,7 @@ pub struct ApiConfig {
     pub clock_faces: Vec<String>,
     /// Select «Music visualization» options.
     pub music_styles: Vec<String>,
-    /// Select «Thinking sound» options, "Off" first.
+    /// Варианты «Thinking sound», первым идёт «Off».
     pub thinking_sounds: Vec<String>,
     /// Select «Case color» options, "None" first.
     pub case_colors: Vec<String>,

@@ -18,7 +18,8 @@ impl Controller {
             self.announcing,
             self.timer_ringing,
             self.closing_earcon,
-        ) || self.thinking.is_playing();
+            self.thinking.is_playing(),
+        );
         if want == self.ducked {
             return;
         }

@@ -80,17 +80,17 @@ impl PlayState {
     }
 }
 
-/// Identifies one playback request; its [`PlayerEvent::Done`] carries it.
+/// Идентификатор запроса воспроизведения, возвращаемый в [`PlayerEvent::Done`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct PlayId(pub u64);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PlayOutcome {
-    /// Every URL played to its end.
+    /// Все URL проиграны до конца.
     Played,
-    /// The request was stopped or replaced.
+    /// Запрос остановлен или вытеснен.
     Interrupted,
-    /// A URL could not play to its end, or no playable list was available.
+    /// Ошибка воспроизведения или пустой список.
     Failed,
 }
 
@@ -106,9 +106,8 @@ pub enum PlayerEvent {
     Started {
         id: PlayId,
     },
-    /// Exactly once per accepted playback request. A stop or replacement reports
-    /// `Interrupted` before the new playback reports anything. If the GLib thread already
-    /// completed the list, its actual outcome stands; callers match the id to their current request.
+    /// Ровно одно событие на принятый запрос. При замене `Interrupted` предшествует событиям
+    /// нового запроса. Если GLib уже завершил список, результат сохраняется; получатель сверяет id.
     Done {
         id: PlayId,
         outcome: PlayOutcome,
@@ -329,8 +328,7 @@ impl Shared {
         let _ = self.events.send(ev);
     }
 
-    /// Caller side: `new` (a play()) or nothing (stop()) replaces the list whose Done is owed,
-    /// which is reported as interrupted now.
+    /// Замена или остановка на стороне вызывающего сразу завершает предыдущий запрос.
     fn supersede(&self, ch: Channel, new: Option<PlayId>) {
         let mut p = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         let new = new.map(|id| PendingPlay {
@@ -379,7 +377,7 @@ impl Shared {
         Some(id)
     }
 
-    /// Delivers the outcome of list `id` only if its Done is still owed.
+    /// Отправляет результат списка `id`, только если его Done ещё не отправлен.
     fn complete(&self, ch: Channel, id: PlayId, outcome: PlayOutcome) -> bool {
         let mut p = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         let slot = &mut p[ch.index()];
@@ -1111,7 +1109,7 @@ fn start(shared: &Arc<Shared>, model: &'static Model) -> Option<GlibThread> {
 struct Inner {
     shared: Arc<Shared>,
     next_id: Cell<u64>,
-    /// None: degraded (init failed), ordinary play() reports Failed at once.
+    /// При ошибке инициализации обычный play() сразу сообщает Failed.
     exec: Option<Box<dyn Exec>>,
 }
 
@@ -1121,9 +1119,8 @@ pub struct PlayerHandle {
     inner: Rc<Inner>,
 }
 
-/// Starts the player on the model's ALSA PCM (`Model::playback_pcm`) with its output gates. A
-/// failed dlopen / gst_init is logged and gives a degraded handle: ordinary play() reports
-/// `Failed` at once, idle announcements are rejected, and state() stays Idle.
+/// Запускает плеер на ALSA PCM модели (`Model::playback_pcm`). При ошибке dlopen или gst_init
+/// обычный play() сразу сообщает `Failed`, фоновые сигналы отклоняются, state() остаётся Idle.
 pub fn spawn(model: &'static Model) -> (PlayerHandle, UnboundedReceiver<PlayerEvent>) {
     let (tx, rx) = unbounded_channel();
     let shared = Arc::new(Shared::new(tx));
@@ -1865,7 +1862,7 @@ mod tests {
     #[test]
     fn stopping_active_idle_announce_flushes_output_and_reports_interruption_once() {
         let mut r = Rig::new();
-        // Music makes the cue's PlayId differ from its output generation.
+        // Из-за музыки PlayId сигнала отличается от поколения его вывода.
         r.h.play(Music, urls(&["/music.mp3"]));
         let cue = r.h.play_idle_announce("/thinking.wav".into()).unwrap();
         r.pump();

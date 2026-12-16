@@ -291,6 +291,7 @@ impl Controller {
             return;
         }
         self.stop_thinking_sound();
+        self.thinking.begin_request(self.st.thinking_sound);
         let explicit = !matches!(start, PipelineStart::Automatic);
         let phrase = match start {
             PipelineStart::WakeWord => logic::wake_word_phrase(&self.active_wake_word).to_owned(),
