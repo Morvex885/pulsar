@@ -20,7 +20,7 @@ use std::sync::Mutex;
 
 use pulsar_core::Timers;
 use pulsar_core::i18n::{init_from_env, language};
-use pulsar_media::{Channel, Mixer, PlayId, PlayState, PlayerEvent, spawn};
+use pulsar_media::{Channel, Mixer, PlayId, PlayOutcome, PlayState, PlayerEvent, spawn};
 use tokio::signal::unix::{SignalKind, signal};
 
 #[path = "messages/player_probe.rs"]
@@ -227,7 +227,9 @@ impl Probe {
                 return Step::Continue;
             }
             PlayerEvent::Started { .. } => return Step::Continue,
-            PlayerEvent::Done { id, ok } => (Some(id), u8::from(ok)),
+            PlayerEvent::Done { id, outcome } => {
+                (Some(id), u8::from(outcome == PlayOutcome::Played))
+            }
         };
         if id == self.music_id {
             // A working player reports LOADING before any list ends; the degraded one (dlopen or

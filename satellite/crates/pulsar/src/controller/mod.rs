@@ -7,6 +7,7 @@ mod entities;
 mod logic;
 mod media;
 mod speech_numbers;
+mod thinking;
 mod voice;
 
 use crate::messages;
@@ -24,7 +25,7 @@ use pulsar_esphome::{ApiConfig, ApiEvent, ApiHandle, WakeWordInfo};
 use pulsar_hw::{InputEvent, InputHandle, LedsHandle, Rgb};
 use pulsar_lan::arbiter::{self, ArbiterEvent, ArbiterHandle};
 use pulsar_lan::mdns::{self, MdnsHandle, MdnsService};
-use pulsar_media::{Channel, Mixer, PlayId, PlayState, PlayerEvent, PlayerHandle};
+use pulsar_media::{Channel, Mixer, PlayId, PlayOutcome, PlayState, PlayerEvent, PlayerHandle};
 use pulsar_sendspin::{SendspinConfig, SendspinEvent, SendspinHandle};
 use pulsar_update::{Release, UpdateEvent, UpdaterHandle};
 use pulsar_zigbee::{ZigbeeConfig, ZigbeeEvent, ZigbeeHandle};
@@ -97,6 +98,7 @@ enum Tk {
     Watchdog,
     /// В follow-up-реплике речь не началась за окно.
     FollowupWait,
+    ThinkingCue,
     /// The shown running HA timer runs out.
     TimerTick,
     /// Next round of the timer ring.
@@ -214,6 +216,7 @@ pub struct Controller {
     tts_url: String,
     tts_played: bool,
     speech_display: speech_numbers::SpeechDisplay,
+    thinking: thinking::ThinkingSound,
     /// A run's TTS_START left HA's assist satellite "responding" until AnnounceFinished, also
     /// when nothing plays here, and that report is still to be sent (`send_tts_report`).
     tts_report_owed: bool,
@@ -384,6 +387,13 @@ impl Controller {
             light_effects: strings(pulsar_hw::effect_names(model.led_layout)),
             clock_faces: with_none(strings(pulsar_clock::face_names())),
             music_styles: strings(pulsar_hw::music_styles()),
+            thinking_sounds: std::iter::once("Off".to_owned())
+                .chain(
+                    crate::settings::THINKING_SOUNDS
+                        .iter()
+                        .map(|(name, _)| (*name).to_owned()),
+                )
+                .collect(),
             case_colors: with_none(case_colors.clone()),
             clock_music_styles: strings(pulsar_clock::music_styles()),
             clock_formats: strings(pulsar_clock::time_formats()),
@@ -650,6 +660,7 @@ impl Controller {
             tts_url: String::new(),
             tts_played: false,
             speech_display: speech_numbers::SpeechDisplay::default(),
+            thinking: thinking::ThinkingSound::default(),
             tts_report_owed: false,
             followup: logic::Followup::default(),
             announcing: false,
@@ -812,6 +823,7 @@ impl Controller {
                 self.play_no_reply_cue();
                 self.end_silent_followup();
             }
+            Tk::ThinkingCue => self.play_thinking_cue(),
             Tk::TimerTick => self.show_timers(),
             Tk::RingTick => self.ring_timer(),
             Tk::UpdateCheck => self.check_update(),
@@ -854,12 +866,19 @@ impl Controller {
                 }
                 self.publish_media();
             }
-            PlayerEvent::Done { id, ok } => {
+            PlayerEvent::Done { id, outcome } => {
+                if self
+                    .thinking
+                    .complete(id, outcome, self.st.thinking_sound, &mut self.timers)
+                {
+                    self.update_duck();
+                    return;
+                }
                 if self.music_play_id == Some(id) {
                     self.music_play_id = None;
                 }
                 if let Some(p) = self.pending.remove(&id) {
-                    self.play_done(p, ok);
+                    self.play_done(p, outcome == PlayOutcome::Played);
                 }
             }
         }

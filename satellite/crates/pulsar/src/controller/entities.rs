@@ -97,6 +97,7 @@ impl Controller {
         );
         api.publish_number(NumberId::MicGain, self.st.mic_gain_db as f32);
         api.publish_select(SelectId::MusicViz, &self.st.music_viz);
+        api.publish_select(SelectId::ThinkingSound, self.st.thinking_sound_label());
         api.publish_select(SelectId::ClockMusic, &self.st.clock_music);
         api.publish_select(SelectId::ClockFormat, &self.st.clock_format);
         api.publish_select(SelectId::Language, self.st.language.label());
@@ -330,6 +331,13 @@ impl Controller {
                 let _ = self.persist_now();
                 self.api.publish_select(id, pulsar_zigbee::role(role).label);
                 self.exit = Some(ExitReason::ZigbeeRoleChanged);
+            }
+            SelectId::ThinkingSound => {
+                if self.st.set_thinking_sound(&option) {
+                    self.thinking_sound_changed();
+                    self.persist();
+                }
+                self.api.publish_select(id, self.st.thinking_sound_label());
             }
             SelectId::MusicViz => {
                 self.leds.set_music_style(option.clone());

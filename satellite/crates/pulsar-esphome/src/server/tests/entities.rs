@@ -32,6 +32,7 @@ fn selftest(compilation_time: &str) -> (DeviceIdentity, ApiConfig) {
         light_effects: s(&["Rainbow", "Pulse"]),
         clock_faces: s(&["None", "Smiley"]),
         music_styles: s(&["Off", "All styles", "Spectrum"]),
+        thinking_sounds: s(&["Off", "Wood", "Drop"]),
         case_colors: s(&["None", "blue"]),
         clock_music_styles: s(&["Off", "Levels"]),
         clock_formats: s(&["24h", "12h"]),
@@ -59,6 +60,7 @@ fn publish_selftest_states(h: &ApiHandle) {
     h.publish_switch(SwitchId::VoiceIndication, true);
     h.publish_number(NumberId::LedSpeed, 1.0);
     h.publish_select(SelectId::MusicViz, "All styles");
+    h.publish_select(SelectId::ThinkingSound, "Off");
     h.publish_select(SelectId::CaseColor, "None");
     h.publish_select(SelectId::ClockMusic, "Off");
     h.publish_select(SelectId::ClockFormat, "24h");
@@ -1309,14 +1311,14 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
             p.hello("HA").await;
             event(&mut rx).await;
             p.send(msg::LIST_ENTITIES_REQ, &Writer::new()).await;
-            let mut keys = Vec::new();
+            let mut keys = std::collections::HashSet::new();
             loop {
                 let (t, m) = p.recv().await.unwrap();
                 if t == msg::LIST_DONE {
                     break;
                 }
                 let key = field(&m, 2).unwrap().u32();
-                keys.push(key);
+                assert!(keys.insert(key), "duplicate entity key {key}");
                 if key == 45 {
                     assert_eq!(t, msg::LIST_SELECT);
                     assert_eq!(field(&m, 1).unwrap().str(), "language");
@@ -1333,11 +1335,12 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
                     assert_eq!(field(&m, 8).unwrap().u32(), 1);
                 }
             }
-            // 20 сущностей и сервис led_show; нет часов, Lux, аппаратного MUTE, цвета корпуса и
-            // Button. Язык станции доступен и без часов.
-            assert_eq!(keys.len(), 21, "keys: {keys:?}");
+            // 21 сущность и сервис led_show; нет часов, Lux, аппаратного MUTE, цвета корпуса и
+            // Button. Язык станции и звук ожидания доступны и без часов.
+            assert_eq!(keys.len(), 22, "keys: {keys:?}");
             assert!(keys.contains(&45));
             assert!(keys.contains(&44));
+            assert!(keys.contains(&key::SELECT_THINKING_SOUND));
             assert!(keys.contains(&key::NUMBER_FOLLOWUP_DURATION));
             assert!(keys.contains(&key::NUMBER_COMMAND_OFFSET));
             assert!(keys.contains(&key::NUMBER_MIC_GAIN));
@@ -1920,6 +1923,87 @@ async fn mic_gain_is_universal_config_clamped_and_replayed() {
             })
             .await;
     }
+}
+
+#[tokio::test]
+async fn thinking_sound_select_validates_options_and_replays_current_state() {
+    local()
+        .run_until(async {
+            let (id, mut cfg) = selftest("now");
+            cfg.station_languages.clear();
+            let (h, mut rx, port) = start_with(id, cfg);
+            h.publish_select(SelectId::ThinkingSound, "Off");
+            let mut p = Peer::connect(port).await;
+            p.hello("HA").await;
+            event(&mut rx).await;
+
+            let k = key::SELECT_THINKING_SOUND;
+            p.send(msg::LIST_ENTITIES_REQ, &Writer::new()).await;
+            let mut found = false;
+            loop {
+                let (t, m) = p.recv().await.unwrap();
+                if t == msg::LIST_DONE {
+                    break;
+                }
+                if field(&m, 2).unwrap().u32() != k {
+                    continue;
+                }
+                found = true;
+                assert_eq!(t, msg::LIST_SELECT);
+                assert_eq!(field(&m, 1).unwrap().str(), "thinking_sound");
+                assert_eq!(field(&m, 3).unwrap().str(), "Thinking sound");
+                assert_eq!(field(&m, 5).unwrap().str(), "mdi:timer-sand");
+                assert_eq!(field(&m, 8).unwrap().u32(), 1);
+                let mut r = Reader::new(&m);
+                let mut options = Vec::new();
+                while let Some(f) = r.next() {
+                    if f.num == 6 {
+                        options.push(f.str());
+                    }
+                }
+                assert_eq!(options, ["Off", "Wood", "Drop"]);
+            }
+            assert!(found, "Thinking sound must be listed even without Language");
+
+            let state = |frames: Vec<(u32, Vec<u8>)>| {
+                let (_, m) = frames
+                    .iter()
+                    .find(|(t, m)| *t == msg::SELECT_STATE && state_key(m) == Some(k))
+                    .expect("Thinking sound state");
+                assert!(!field(m, 3).is_some_and(|f| f.boolean()));
+                field(m, 2).unwrap().str()
+            };
+            p.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
+            assert_eq!(state(p.sync().await), "Off");
+
+            let select = |value: &str| kv(k, |w| w.str(2, value, true));
+            for invalid in ["Original", "wood", "Wood ", ""] {
+                p.send(msg::SELECT_CMD, &select(invalid)).await;
+            }
+            p.send(msg::SELECT_CMD, &select("Wood")).await;
+            assert_eq!(
+                drain(&mut p, &mut rx).await,
+                [ApiEvent::Select(SelectId::ThinkingSound, "Wood".into())]
+            );
+            h.publish_select(SelectId::ThinkingSound, "Wood");
+            assert_eq!(state(p.sync().await), "Wood");
+
+            let mut second = Peer::connect(port).await;
+            second.hello("second").await;
+            event(&mut rx).await;
+            second.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
+            assert_eq!(state(second.sync().await), "Wood");
+
+            p.send(msg::SELECT_CMD, &select("Off")).await;
+            assert_eq!(
+                drain(&mut p, &mut rx).await,
+                [ApiEvent::Select(SelectId::ThinkingSound, "Off".into())]
+            );
+            h.publish_select(SelectId::ThinkingSound, "Off");
+            assert_eq!(state(p.sync().await), "Off");
+            assert_eq!(state(second.sync().await), "Off");
+        })
+        .await;
 }
 
 #[tokio::test]

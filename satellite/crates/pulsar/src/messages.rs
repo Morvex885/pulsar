@@ -1,4 +1,8 @@
 pulsar_core::messages! {
+    thinking_sound_error(err: impl std::fmt::Display) {
+        Ru => "Звук ожидания: {err}",
+        En => "Thinking sound: {err}"
+    }
     teardown_timeout {
         Ru => "завершение не уложилось в 5 с, _exit\n",
         En => "teardown did not finish in 5 s, _exit\n"

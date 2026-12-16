@@ -383,15 +383,15 @@ pub fn media_state(announcing: bool, music: PlayState, sendspin_streaming: bool)
     }
 }
 
-/// Music (HA media channel and Sendspin) is ducked while a dialog, HA announcement, timer ring
-/// or closing earcon is on.
+/// Проба звука ожидания приглушает музыку и вне диалога.
 pub fn want_duck(
     phase: Phase,
     announcing: bool,
     timer_ringing: bool,
     closing_earcon: bool,
+    thinking_sound: bool,
 ) -> bool {
-    phase != Phase::Idle || announcing || timer_ringing || closing_earcon
+    phase != Phase::Idle || announcing || timer_ringing || closing_earcon || thinking_sound
 }
 
 /// Что вход в LISTENING делает с каналом ANNOUNCE.

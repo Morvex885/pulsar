@@ -356,6 +356,11 @@ impl Server {
                 &self.cfg.music_styles,
                 m::select_music_viz,
             ),
+            key::SELECT_THINKING_SOUND => (
+                SelectId::ThinkingSound,
+                &self.cfg.thinking_sounds,
+                m::select_thinking_sound,
+            ),
             key::SELECT_CASE_COLOR => (
                 SelectId::CaseColor,
                 &self.cfg.case_colors,

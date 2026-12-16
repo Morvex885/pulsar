@@ -456,13 +456,14 @@ fn media_player_state() {
 
 #[test]
 fn ducking() {
-    assert!(!want_duck(Phase::Idle, false, false, false));
+    assert!(!want_duck(Phase::Idle, false, false, false, false));
     for phase in [Phase::Listening, Phase::Processing, Phase::Speaking] {
-        assert!(want_duck(phase, false, false, false));
+        assert!(want_duck(phase, false, false, false, false));
     }
-    assert!(want_duck(Phase::Idle, true, false, false));
-    assert!(want_duck(Phase::Idle, false, true, false));
-    assert!(want_duck(Phase::Idle, false, false, true));
+    assert!(want_duck(Phase::Idle, true, false, false, false));
+    assert!(want_duck(Phase::Idle, false, true, false, false));
+    assert!(want_duck(Phase::Idle, false, false, true, false));
+    assert!(want_duck(Phase::Idle, false, false, false, true));
 }
 
 #[test]

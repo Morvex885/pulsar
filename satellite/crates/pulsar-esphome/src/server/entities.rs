@@ -62,6 +62,7 @@ pub(super) mod key {
     pub const ACTION_BT: u32 = 43;
     pub const EVENT_VOICE_COMMAND: u32 = 44;
     pub const SELECT_LANGUAGE: u32 = 45;
+    pub const SELECT_THINKING_SOUND: u32 = 46;
 }
 
 /// aioesphomeapi VoiceAssistantFeature: voice assistant, API audio, timers, announce, start
@@ -158,6 +159,7 @@ pub(super) struct Cache {
     zigbee_status: StrState,
     bt_status: StrState,
     music_viz: StrState,
+    thinking_sound: StrState,
     case_color: StrState,
     clock_music: StrState,
     clock_format: StrState,
@@ -200,6 +202,7 @@ impl Cache {
             zigbee_status: StrState::default(),
             bt_status: StrState::default(),
             music_viz: StrState::default(),
+            thinking_sound: StrState::default(),
             case_color: StrState::default(),
             clock_music: StrState::default(),
             clock_format: StrState::default(),
@@ -476,6 +479,14 @@ impl Server {
             "Music visualization",
             "mdi:equalizer",
             &self.cfg.music_styles,
+            cfg,
+        ));
+        out.push(select(
+            "thinking_sound",
+            key::SELECT_THINKING_SOUND,
+            "Thinking sound",
+            "mdi:timer-sand",
+            &self.cfg.thinking_sounds,
             cfg,
         ));
         if self.cfg.case_colors.len() > 1 {
@@ -971,6 +982,12 @@ impl Server {
             |c| &c.music_viz,
             to,
         );
+        self.send_cached_str(
+            msg::SELECT_STATE,
+            key::SELECT_THINKING_SOUND,
+            |c| &c.thinking_sound,
+            to,
+        );
         if self.cfg.case_colors.len() > 1 {
             self.send_cached_str(
                 msg::SELECT_STATE,
@@ -1182,6 +1199,7 @@ impl Server {
                     SelectId::ClockFace => key::SELECT_CLOCK_FACE,
                     SelectId::ZigbeeMode => key::SELECT_ZIGBEE_MODE,
                     SelectId::MusicViz => key::SELECT_MUSIC_VIZ,
+                    SelectId::ThinkingSound => key::SELECT_THINKING_SOUND,
                     SelectId::CaseColor => key::SELECT_CASE_COLOR,
                     SelectId::ClockMusic => key::SELECT_CLOCK_MUSIC,
                     SelectId::ClockFormat => key::SELECT_CLOCK_FORMAT,
@@ -1201,6 +1219,7 @@ impl Server {
                     SelectId::ClockFace => &mut c.clock_face,
                     SelectId::ZigbeeMode => &mut c.zigbee_mode,
                     SelectId::MusicViz => &mut c.music_viz,
+                    SelectId::ThinkingSound => &mut c.thinking_sound,
                     SelectId::CaseColor => &mut c.case_color,
                     SelectId::ClockMusic => &mut c.clock_music,
                     SelectId::ClockFormat => &mut c.clock_format,

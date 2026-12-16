@@ -144,6 +144,7 @@ impl Controller {
         if matches!(self.phase, Phase::Listening | Phase::Processing) || self.arbitrating {
             return;
         }
+        self.interrupt_thinking_cue();
         let voice = self.api.voice_subscribed();
         self.bt_voice_until_ms = 0;
         // Станция, проигравшая прошлый арбитраж, может ответить на новый wake.
@@ -289,6 +290,8 @@ impl Controller {
             self.timers.set(Tk::UiAfterNotSubscribed, 1500);
             return;
         }
+        self.stop_thinking_sound();
+        self.thinking.begin_request(self.st.thinking_sound);
         let explicit = !matches!(start, PipelineStart::Automatic);
         let phrase = match start {
             PipelineStart::WakeWord => logic::wake_word_phrase(&self.active_wake_word).to_owned(),
@@ -402,6 +405,7 @@ impl Controller {
                 if self.phase == Phase::Listening {
                     self.stop_streaming();
                 }
+                self.start_thinking_sound();
                 self.update_ui();
             }
             VaEvent::IntentProgress => {
@@ -429,6 +433,7 @@ impl Controller {
                 self.play_tts();
             }
             VaEvent::Error => {
+                self.stop_thinking_sound();
                 let error = get("code");
                 self.followup.record_error(error);
                 // HA accepts one wake word phrase per 2 s across satellites: another one answers.
@@ -453,6 +458,7 @@ impl Controller {
                 }
             }
             VaEvent::RunEnd => {
+                self.stop_thinking_sound();
                 self.stop_streaming();
                 if !self.tts_played {
                     if self.followup.ended_without_text() {
@@ -476,6 +482,9 @@ impl Controller {
         if self.tts_played || self.tts_url.is_empty() {
             return;
         }
+        // Сам ответ заменит сигнал в ANNOUNCE, включая PCM, уже поставленный в очередь.
+        self.thinking.disarm(&mut self.timers);
+        self.update_duck();
         self.tts_played = true;
         self.phase = Phase::Speaking;
         self.update_ui();
@@ -563,6 +572,7 @@ impl Controller {
     }
 
     fn end_interaction(&mut self, keep_numbers: bool) {
+        self.stop_thinking_sound();
         self.timers.cancel(Tk::FollowupWait);
         // The dialog may end before its run does (answer cut short, cancel, timeout): stop the
         // run so HA does not go on generating; whatever it still sends is dropped while idle.

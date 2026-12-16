@@ -23,3 +23,4 @@ __pycache__/
 
 # Test recordings / synthesized speech.
 *.wav
+!/satellite/crates/pulsar/assets/thinking-*.wav
