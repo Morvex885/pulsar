@@ -28,7 +28,7 @@ pub const SAVE_DELAY_MS: u64 = 1000;
 
 /// Стабильные метки для Home Assistant и state.conf, в порядке выбора.
 pub(crate) const THINKING_SOUNDS: &[(&str, &[u8])] = &[
-    ("Original", include_bytes!("../assets/thinking-cue.wav")),
+    ("Triplet", include_bytes!("../assets/thinking-cue.wav")),
     ("Knock", include_bytes!("../assets/thinking-knock.wav")),
     ("Bamboo", include_bytes!("../assets/thinking-bamboo.wav")),
     ("Radar", include_bytes!("../assets/thinking-radar.wav")),
@@ -265,11 +265,7 @@ impl Settings {
                 }
                 b"voice_indication" => self.voice_indication = on,
                 b"wake_sound" => self.wake_sound = on,
-                b"thinking_sound" => {
-                    // Прежний переключатель включал Original.
-                    let label = if v == "1" { "Original" } else { v.as_str() };
-                    self.thinking_sound = thinking_sound_index(label);
-                }
+                b"thinking_sound" => self.thinking_sound = thinking_sound_index(&v),
                 b"followup_duration_s" => {
                     if let Some(s) = pulsar_esphome::followup_duration_s(fv) {
                         self.followup_duration_s = s;

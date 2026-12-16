@@ -30,7 +30,7 @@ fn bluetooth_persists_permission_and_rejects_invalid_values() {
 
 #[test]
 fn thinking_sound_labels_roundtrip() {
-    let labels = ["Original", "Knock", "Bamboo", "Radar", "Pixel", "Rise"];
+    let labels = ["Triplet", "Knock", "Bamboo", "Radar", "Pixel", "Rise"];
     assert!(THINKING_SOUNDS.iter().map(|&(label, _)| label).eq(labels));
 
     let mut settings = Settings::default();
@@ -48,18 +48,17 @@ fn thinking_sound_labels_roundtrip() {
 }
 
 #[test]
-fn thinking_sound_loads_legacy_values_and_defaults_to_off() {
+fn missing_or_unknown_thinking_sound_defaults_to_off() {
     let mut settings = Settings::default();
-    for (input, expected) in [
-        ("volume=0.3\n", "Off"),
-        ("thinking_sound=unknown\n", "Off"),
-        ("thinking_sound=0\n", "Off"),
-        ("thinking_sound=1\n", "Original"),
-        ("thinking_sound=Radar\nthinking_sound=radar\n", "Off"),
+    for input in [
+        "volume=0.3\n",
+        "thinking_sound=unknown\n",
+        "thinking_sound=1\n",
+        "thinking_sound=Radar\nthinking_sound=radar\n",
     ] {
         assert!(settings.set_thinking_sound("Knock"));
         settings.parse(input.as_bytes());
-        assert_eq!(settings.thinking_sound_label(), expected, "{input}");
+        assert_eq!(settings.thinking_sound_label(), "Off", "{input}");
     }
 }
 
