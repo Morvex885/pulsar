@@ -621,7 +621,7 @@ async def test_local_response_is_discarded_after_unload(hass, skill_sources, cha
         else:
             assert await hass.config_entries.async_unload(entry.entry_id)
         release.set()
-    assert result.result() != "Старый прогноз"
+    assert result.result() == "Не удалось подтвердить результат."
     if change == "reload":
         assert await ask() == "Старый прогноз"
 

@@ -249,6 +249,41 @@ async def test_playlist_language_and_default_choices(hass, music_setup_house):
             actions.calls.clear()
 
 
+async def test_all_speakers_room_and_group(hass, music_setup_house):
+    entry, actions, (sat, _, _), (_, player, group) = music_setup_house
+    registry = er.async_get(hass)
+    office = er.async_get_effective_area_id(hass, registry.async_get(player))
+    ar.async_get(hass).async_update(office, name="All Speakers")
+    async_expose_entity(hass, conversation.DOMAIN, player, True)
+    await configure_music_setup(
+        hass, entry, default="library://playlist/7", everywhere=registry.async_get(group).id,
+    )
+    for preposition, expected in (("in", player), ("on", group)):
+        await speak(hass, f"Play music {preposition} All Speakers", sat, language="en")
+        assert [call["entity_id"] for call in actions.played()] == [expected]
+        actions.calls.clear()
+
+
+@pytest.mark.parametrize("exposed", [False, True])
+async def test_dashboard_is_not_an_audio_player(hass, music_setup_house, exposed):
+    entry, actions, (a, b, _), (_, player, _) = music_setup_house
+    registry = er.async_get(hass)
+    office = er.async_get_effective_area_id(hass, registry.async_get(player))
+    ma = hass.config_entries.async_entries("music_assistant")[0]
+    display = registry.async_get_or_create(
+        "media_player", "music_assistant", "dashboard:b", config_entry=ma,
+    )
+    registry.async_update_entity(display.entity_id, area_id=office, aliases=["Monitor"])
+    hass.states.async_set(display.entity_id, "idle")
+    async_expose_entity(hass, conversation.DOMAIN, display.entity_id, exposed)
+    async_expose_entity(hass, conversation.DOMAIN, player, True)
+    await configure_music_setup(hass, entry, favorites="library://playlist/7")
+    await speak(hass, "Play my music in the Office", a, language="en")
+    await speak(hass, "Play my music", b, language="en")
+    await speak(hass, "Play my music on Monitor", a, language="en")
+    assert [call["entity_id"] for call in actions.played()] == [player, player]
+
+
 async def test_named_music_targets_follow_registries(hass, music_setup_house):
     entry, actions, (a, b, _), (pa, pb, _) = music_setup_house
     registry, areas = er.async_get(hass), ar.async_get(hass)
@@ -648,7 +683,11 @@ async def test_music_rechecks_destination_after_queue(hass, music_setup_house, c
     )
     everywhere = change == "group" and not restart
     phrase = "play music everywhere" if everywhere else "play music"
-    await speak(hass, "restart this song" if restart else phrase, a, language="en")
+    reply = await speak(hass, "restart this song" if restart else phrase, a, language="en")
+    if change in ("options", "reload", "unload"):
+        assert reply == "I couldn't confirm the result."
+    else:
+        assert reply == "The Music Assistant player is unavailable."
     assert actions.calls == [
         ("music_assistant", "get_queue", {"entity_id": group if everywhere else pa})
     ]

@@ -16,6 +16,8 @@ MUSIC_PHRASES = {
     ],
 }
 MUSIC_TARGET = '(in|on) {target}'
+MUSIC_DEFAULT_TARGETS = {"all speakers": "in {target}"}
+REQUEST_INTERRUPTED = "I couldn't confirm the result."
 
 MUSIC_REPLIES = {
     "no_device": 'Say the command to an Assist speaker.',

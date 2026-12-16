@@ -17,6 +17,8 @@ MUSIC_PHRASES = {
     ],
 }
 MUSIC_TARGET = '(в|на) {target}'
+MUSIC_DEFAULT_TARGETS = {"всех колонках": "в {target}"}
+REQUEST_INTERRUPTED = "Не удалось подтвердить результат."
 
 MUSIC_REPLIES = {
     "no_device": 'Скажите команду на колонке с Assist.',

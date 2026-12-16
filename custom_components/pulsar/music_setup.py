@@ -48,7 +48,11 @@ def _device_macs(device: dr.DeviceEntry | None) -> set[str]:
 
 
 def _is_player(item: er.RegistryEntry) -> bool:
-    return item.domain == MEDIA and item.platform == MA and not item.disabled
+    # В HA дисплеи MA тоже относятся к media_player, но не управляют очередью.
+    return (
+        item.domain == MEDIA and item.platform == MA and not item.disabled
+        and not item.unique_id.startswith("dashboard:")
+    )
 
 
 def _is_satellite(item: er.RegistryEntry) -> bool:
@@ -345,13 +349,16 @@ class MusicSetup(Music):
             literal = re.sub(r"([\\()\[\]{}<>|;])", r"\\\1", spelling)
             routes = {}
             for language, groups in shortcuts.items():
-                suffix = PACKS[language].MUSIC_TARGET.format(target=literal)
+                pack = PACKS[language]
+                suffix = pack.MUSIC_TARGET.format(target=literal)
+                # Резервируем только предлог групповой команды, даже без настроенной группы.
+                reserved = pack.MUSIC_DEFAULT_TARGETS.get(target)
+                default = reserved.format(target=literal) if reserved else suffix
                 routes[language] = {
-                    group: [f"{phrase} {suffix}" for phrase in phrases]
-                    for group, phrases in groups.items()
-                    if group != "everywhere" and not (
-                        group == "default" and target in ("всех колонках", "all speakers")
-                    )
+                    group: [
+                        f"{phrase} {default if group == 'default' else suffix}" for phrase in phrases
+                    ]
+                    for group, phrases in groups.items() if group != "everywhere"
                 }
             yield routes, partial(self.async_shortcut, target=target)
 
