@@ -69,15 +69,17 @@ def register(
     registry = er.async_get(hass)
     runtime = entry.runtime_data
     # В HA 2026.12 второе совпадение одного триггера прекращает поиск автоматизаций.
-    # «Exchange rate for {q}» и «{q} in rubles» регистрируем отдельно. При пересечении
-    # отвечает только более конкретный запрос, чтобы не вызвать резервного агента дважды.
-    prefixes = [phrase for phrase in routes if phrase.endswith("{q}")]
-    others = [phrase for phrase in routes if not phrase.endswith("{q}")]
+    # «{q} в рублях» пересекается и с курсами, и с именами колонок. Регистрируем
+    # такие фразы отдельно и отвечаем на них только при отсутствии более точной команды.
+    specific = []
+    wildcard = []
+    for phrase in routes:
+        (wildcard if phrase.startswith("{q}") else specific).append(phrase)
     preferred = None
-    if prefixes:
+    if specific and wildcard:
         preferred = Intents.from_dict({
             "language": hass.config.language,
-            "intents": {"prefix": {"data": [{"sentences": prefixes}]}},
+            "intents": {"specific": {"data": [{"sentences": specific}]}},
         })
         preferred.slot_lists["q"] = WildcardSlotList("q")
 
@@ -130,7 +132,7 @@ def register(
 
     manager = get_agent_manager(hass)
     subscriptions = [
-        manager.register_trigger(phrases, trigger) for phrases in (prefixes, others) if phrases
+        manager.register_trigger(phrases, trigger) for phrases in (specific, wildcard) if phrases
     ]
 
     def unsubscribe():

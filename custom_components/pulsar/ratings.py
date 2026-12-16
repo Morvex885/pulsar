@@ -242,6 +242,10 @@ class Ratings:
             target, await self.music.queue(target.player, context)
         ):
             return False
+        # Ответ очереди может отставать от состояния целевого плеера в HA.
+        player = self.music.state(target.player)
+        if not player or player.attributes.get("media_content_id") != uri:
+            return False
         current = self.music.rating_stations()
         if (
             not self.music.current()
@@ -255,13 +259,14 @@ class Ratings:
         if not server or server.domain != MA or server.state is not ConfigEntryState.LOADED:
             return False
 
+        from music_assistant_client.exceptions import MusicAssistantClientException
         from music_assistant_models.errors import MusicAssistantError
 
         # Кнопка favorite_now_playing выбрала бы трек заново уже на сервере MA.
         try:
             async with asyncio.timeout(10):
                 await server.runtime_data.mass.music.add_item_to_favorites(uri)
-        except (MusicAssistantError, OSError):
+        except (MusicAssistantClientException, MusicAssistantError, OSError):
             return False
         return True
 
