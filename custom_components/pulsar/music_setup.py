@@ -2,22 +2,31 @@
 
 from collections import defaultdict
 from collections.abc import Iterable
+from functools import partial
+from itertools import chain
 import re
 
+from hassil.string_matcher import BREAK_WORDS_TABLE
+from hassil.util import fold_case, normalize_for_matching
+from homeassistant.components import conversation
+from homeassistant.components.homeassistant import exposed_entities
 from homeassistant.components.media_player import MediaPlayerEntityFeature
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
-from homeassistant.core import Context, HomeAssistant
+from homeassistant.core import Context, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import intent
+from homeassistant.helpers.event import async_track_state_added_domain, async_track_state_removed_domain
 
 from .const import entry_for, normalize
 from .language import PACKS, language_code
 from .music import ASSIST, MA, MEDIA, Music
 from .music_mcp import loaded_servers
 from .ratings import RatingStation, Ratings
+from .sentences import register
 from .settings import (
     _esphome_service_index,
     _is_pulsar,
@@ -284,6 +293,11 @@ def speakers(hass: HomeAssistant) -> list[dict]:
     return speakers
 
 
+def _target_key(name: str) -> str:
+    # Hassil при несовпадении разбивает слова по дефису и подчёркиванию.
+    return fold_case(name.translate(BREAK_WORDS_TABLE))
+
+
 class MusicSetup(Music):
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry):
         super().__init__(hass)
@@ -297,9 +311,133 @@ class MusicSetup(Music):
             and self.entry.runtime_data["options"] is self.entry.options
         )
 
-    def subscribe(self) -> None:
+    def subscribe(self, skills) -> None:
+        self._subscribe_targets(skills)
         if self.options.get("like"):
             Ratings(self).subscribe(self._rating_bindings)
+
+    def _players(self):
+        for item in er.async_get(self.hass).entities.values():
+            if _is_player(item) and not _known_group(self.hass, item):
+                yield item
+
+    def _target_names(self, item):
+        for alias in er.async_get_entity_aliases(self.hass, item):
+            yield "name", alias
+        area_id = er.async_get_effective_area_id(self.hass, item)
+        if area_id and (area := ar.async_get(self.hass).async_get_area(area_id)):
+            for name in (area.name, *area.aliases):
+                yield "area_name", name
+
+    def _spellings(self, item):
+        for kind, name in self._target_names(item):
+            if not name.isprintable() or not (literal := normalize_for_matching(name).text):
+                continue
+            yield literal, kind, name
+            if not fold_case(literal).startswith("the "):
+                yield f"the {literal}", kind, name
+
+    def _target_skills(self, targets):
+        # HA превращает списки в wildcard: неизвестная цель поглотила бы запрос к поиску.
+        shortcuts = self.shortcuts()
+        for spelling in targets:
+            target = _target_key(spelling)
+            literal = re.sub(r"([\\()\[\]{}<>|;])", r"\\\1", spelling)
+            routes = {}
+            for language, groups in shortcuts.items():
+                suffix = PACKS[language].MUSIC_TARGET.format(target=literal)
+                routes[language] = {
+                    group: [f"{phrase} {suffix}" for phrase in phrases]
+                    for group, phrases in groups.items()
+                    if group != "everywhere" and not (
+                        group == "default" and target in ("всех колонках", "all speakers")
+                    )
+                }
+            yield routes, partial(self.async_shortcut, target=target)
+
+    def _subscribe_targets(self, skills) -> None:
+        entry = self.entry
+        hass = self.hass
+        names = None
+        remove = pending = None
+
+        def refresh():
+            nonlocal names, remove, pending
+            pending = None
+            current = {
+                spelling for item in self._players() if self._exposed(item.entity_id)
+                for spelling, _, _ in self._spellings(item)
+            }
+            if current == names:
+                return
+            if remove:
+                remove()
+            names = current
+            # В одном триггере HA берёт первое совпадение. Отдельный триггер для
+            # «включи мою музыку в рублях» вызвал бы ещё и обработчик «{q} в рублях».
+            remove = register(hass, entry, chain(
+                [(self.shortcuts(), self.async_shortcut)], self._target_skills(names), skills
+            ))
+
+        @callback
+        def schedule(event=None):
+            nonlocal pending
+            if event and event.event_type == er.EVENT_ENTITY_REGISTRY_UPDATED:
+                if not event.data["entity_id"].startswith(f"{MEDIA}."):
+                    return
+            if pending is None:
+                pending = hass.loop.call_soon(refresh)
+
+        def cleanup():
+            if pending:
+                pending.cancel()
+            if remove:
+                remove()
+
+        for event in (ar.EVENT_AREA_REGISTRY_UPDATED, dr.EVENT_DEVICE_REGISTRY_UPDATED,
+                      er.EVENT_ENTITY_REGISTRY_UPDATED):
+            entry.async_on_unload(hass.bus.async_listen(event, schedule))
+        for track in (async_track_state_added_domain, async_track_state_removed_domain):
+            entry.async_on_unload(track(hass, MEDIA, schedule))
+        entry.async_on_unload(
+            exposed_entities.async_listen_entity_updates(hass, conversation.DOMAIN, schedule)
+        )
+        entry.async_on_unload(cleanup)
+        refresh()
+
+    def _named_player(self, target: str) -> dict:
+        # Не исключаем скрытые или временно недоступные колонки для снятия неоднозначности.
+        matches = set()
+        ids = set()
+        states = []
+        for item in self._players():
+            if state := self.hass.states.get(item.entity_id):
+                states.append(state)
+            for spelling, kind, name in self._spellings(item):
+                if _target_key(spelling) == target:
+                    matches.add((kind, name))
+                    ids.add(item.entity_id)
+        if not states or not matches:
+            return _resolution("unclear_target")
+        matched = set()
+        for kind, name in matches:
+            result = intent.async_match_targets(
+                self.hass,
+                intent.MatchTargetsConstraints(
+                    domains={MEDIA}, allow_duplicate_names=True, **{kind: name}
+                ),
+                states=states,
+            )
+            matched.update(state.entity_id for state in result.states)
+        if len(ids) != 1 or matched != ids:
+            return _resolution("unclear_target")
+        entity_id = ids.pop()
+        if not self._exposed(entity_id):
+            return _resolution("unavailable")
+        item = er.async_get(self.hass).async_get(entity_id)
+        device = dr.async_get(self.hass).async_get(item.device_id) if item.device_id else None
+        status = _player_status(self.hass, item, device)
+        return _resolution(status, player=item.id if status == "ready" else None)
 
     def _rating_bindings(self) -> Iterable[str]:
         registry = er.async_get(self.hass)
@@ -324,7 +462,9 @@ class MusicSetup(Music):
         return {
             language: {
                 name: phrases for name, phrases in pack.MUSIC_PHRASES.items()
-                if self.options.get(name) and (name != "everywhere" or self.options.get("default"))
+                if name == "restart" or (
+                    self.options.get(name) and (name != "everywhere" or self.options.get("default"))
+                )
             }
             for language, pack in PACKS.items()
         }
@@ -355,36 +495,50 @@ class MusicSetup(Music):
             ))
         return stations
 
-    async def async_shortcut(self, trigger: dict, context: Context) -> str:
+    async def async_shortcut(
+        self, trigger: dict, context: Context, *, target: str | None = None
+    ) -> str:
         phrase_language = language_code(trigger.get("phrase_language"), "ru")
         replies = PACKS[language_code(trigger.get("language"), phrase_language)].MUSIC_REPLIES
         group = trigger["id"]
         key = "default" if group == "everywhere" else group
         if key == "default" and self.options.get(key) in ("wave", "favorites"):
             key = self.options[key]
-        target = self.options.get(key)
-        if not target:
+        source = self.options.get(key)
+        restart = group == "restart"
+        if not restart and not source:
             return replies["not_configured"]
 
-        status, player = self._destination(trigger, resume=target == "resume")
+        resume = source == "resume"
+        status, player = self._destination(trigger, target, resume=resume)
         if status != "ready":
             return replies[status]
         assert player is not None
 
         try:
-            if target == "resume":
+            check_access = restart or target is not None
+            if check_access and not await self._can_access(player.entity_id, context):
+                return replies["unavailable"]
+            if restart or resume:
+                before = self.state(player.entity_id)
+                if restart and (error := self._seek_error(before)):
+                    return replies[error]
                 runtime = _runtime(self.hass, player)
                 satellite = entry_for(self.hass, trigger["satellite_id"])
-                if not await self.has_queue(player.entity_id, context):
-                    return replies["empty_queue"]
-                # За время get_queue имя сущности мог получить другой плеер.
+                queue = await self._current_queue(player.entity_id, context)
+                # Пока читали очередь, права или владелец entity_id могли измениться.
                 if (
-                    not self.current()
-                    or self._destination(trigger, resume=True) != ("ready", player)
+                    (check_access and not await self._can_access(player.entity_id, context))
+                    or not self.current()
+                    or self._destination(trigger, target, resume=resume) != ("ready", player)
                     or _runtime(self.hass, player) is not runtime
                     or entry_for(self.hass, trigger["satellite_id"]) != satellite
                 ):
                     return replies["unavailable"]
+                if restart:
+                    return replies[await self.restart(before, queue, context)]
+                if not queue.get("current_item"):
+                    return replies["empty_queue"]
                 await self.call(MEDIA, "media_play", context, entity_id=player.entity_id)
             else:
                 servers = loaded_servers(self.hass)
@@ -392,19 +546,19 @@ class MusicSetup(Music):
                     return replies["single_server"]
                 if self.options.get(f"{key}_server") != player.config_entry_id:
                     return replies["reselect_playlist"]
-                await self.start(player.entity_id, target, context)
+                await self.start(player.entity_id, source, context)
         except (HomeAssistantError, TimeoutError):
             return replies["failed"]
         return replies["done"]
 
-    def _destination(self, trigger, *, resume):
+    def _destination(self, trigger, target, *, resume):
         if trigger["id"] == "everywhere":
             player = entry_for(self.hass, self.options.get("everywhere"))
             status = group_status(self.hass, player)
             if status == "no_group":
                 return "group_missing", None
         else:
-            resolution = self._from_trigger(trigger)
+            resolution = self._named_player(target) if target else self._from_trigger(trigger)
             status = resolution["status"]
             player = entry_for(self.hass, resolution["player"])
         if status == "ready" and resume:

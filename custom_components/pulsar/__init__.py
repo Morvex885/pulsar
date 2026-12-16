@@ -49,9 +49,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         skills.append((skill.phrases, handler))
     if entry.options.get("music_setup", {}).get("enabled"):
         music = entry.runtime_data["music_setup"] = MusicSetup(hass, entry)
-        music.subscribe()
-        skills.append((music.shortcuts(), music.async_shortcut))
-    register(hass, entry, skills)
+        music.subscribe(skills)
+    elif unsubscribe := register(hass, entry, skills):
+        entry.async_on_unload(unsubscribe)
     await async_notify_version(hass, entry)
     return True
 

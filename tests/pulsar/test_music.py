@@ -1,11 +1,16 @@
 """Команды Music Assistant и локальный лайк на определённых плеерах."""
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
+from homeassistant.auth.permissions.const import CAT_ENTITIES, POLICY_READ
+from homeassistant.auth.permissions.entities import ENTITY_ENTITY_IDS
+from homeassistant.components import conversation
 from homeassistant.components.conversation import async_converse
+from homeassistant.components.homeassistant.exposed_entities import async_expose_entity
 from homeassistant.components.media_player import MediaPlayerEntityFeature
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context, SupportsResponse
@@ -13,8 +18,10 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import intent
+from homeassistant.setup import async_setup_component
 from homeassistant.util.dt import utcnow
-from pytest_homeassistant.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry, MockUser
 
 from custom_components.pulsar import ratings
 from custom_components.pulsar.const import DOMAIN
@@ -22,6 +29,7 @@ from custom_components.pulsar.music_setup import resolve_player, speakers
 from custom_components.pulsar.settings import music_setup_defaults
 
 _PLAYABLE = MediaPlayerEntityFeature.PLAY_MEDIA | MediaPlayerEntityFeature.PLAY
+_SEEKABLE = _PLAYABLE | MediaPlayerEntityFeature.SEEK
 
 
 @dataclass
@@ -55,17 +63,25 @@ async def speak(hass, phrase, sat=None, *, language="ru"):
 def queue_on(player, item="current"):
     return {
         "queue_id": player,
+        "active": True,
+        "current_index": 0,
         "current_item": {
             "queue_item_id": item,
+            "duration": 230,
             "media_item": {"media_type": "track", "name": "Кино", "uri": f"library://track/{item}"},
         },
     }
 
 
-def setup_state(hass, player, state="idle", kind="player"):
-    attrs = {"supported_features": _PLAYABLE, "mass_player_type": kind}
-    if state == "playing":
-        attrs["media_content_id"] = "library://track/current"
+def setup_state(
+    hass, player, state="idle", kind="player", *, queue_id=None, item="current",
+    features=_SEEKABLE,
+):
+    attrs = {"supported_features": features, "mass_player_type": kind}
+    if queue_id is not None:
+        attrs["active_queue"] = queue_id
+    if item is not None and (queue_id is not None or state == "playing"):
+        attrs["media_content_id"] = f"library://track/{item}"
     hass.states.async_set(player, state, attrs)
 
 
@@ -119,6 +135,7 @@ async def music_setup_house(hass):
     )
     hass.services.async_register("music_assistant", "play_media", actions.handle)
     hass.services.async_register("media_player", "media_play", actions.handle)
+    hass.services.async_register("media_player", "media_seek", actions.handle)
     yield entry, actions, sats, players
     # У тестового клиента нет фонового подключения, которое выгружает интеграция MA.
     ma.mock_state(hass, ConfigEntryState.NOT_LOADED)
@@ -184,6 +201,327 @@ async def test_music_setup_assist_shortcuts_are_exact(hass, music_setup_house, l
     assert await hass.config_entries.async_unload(entry.entry_id)
     await speak(hass, phrases[0], a, language=language)
     assert not actions.calls
+
+
+async def test_playlist_language_and_default_choices(hass, music_setup_house):
+    entry, actions, (sat, _, _), (player, _, group) = music_setup_house
+    sources = {"wave": "library://playlist/1", "favorites": "library://playlist/2"}
+    er.async_get(hass).async_update_entity(
+        player, aliases=["всех колонках", "all speakers", "all-speakers", "всех_колонках"]
+    )
+    async_expose_entity(hass, conversation.DOMAIN, player, True)
+    for default in ("favorites", "wave"):
+        await configure_music_setup(
+            hass, entry, **sources, default=default, everywhere=er.async_get(hass).async_get(group).id
+        )
+        for phrase, target in (
+            ("Включи музыку", player), ("Включи музыку на всех колонках", group),
+            ("play music on all speakers", group),
+            ("play music on all-speakers", group), ("включи музыку на всех_колонках", group),
+        ):
+            await speak(hass, phrase, sat)
+            assert actions.played() == [
+                {"entity_id": target, "media_id": sources[default], "enqueue": "replace"}
+            ]
+            actions.calls.clear()
+    for source, phrases in (
+        ("favorites", (
+            "Включи мою музыку.", "Поставь мою музыку", "Включи любимую музыку",
+            "Включи мою любимую музыку", "Включи мои любимые песни",
+            "Включи мои любимые треки", "Поставь избранное", "Включи понравившиеся треки",
+            "play my music", "play my favourite songs", "play my liked tracks",
+        )),
+        ("wave", ("Включи мою волну", "Поставь мою волну")),
+    ):
+        for phrase in phrases:
+            await speak(hass, phrase, sat, language="en" if phrase.startswith("play") else "ru")
+            assert actions.calls == [
+                ("music_assistant", "play_media", {
+                    "entity_id": player, "media_id": sources[source], "enqueue": "replace",
+                })
+            ], phrase
+            actions.calls.clear()
+
+
+async def test_named_music_targets_follow_registries(hass, music_setup_house):
+    entry, actions, (a, b, _), (pa, pb, _) = music_setup_house
+    registry, areas = er.async_get(hass), ar.async_get(hass)
+    den, office = (er.async_get_effective_area_id(hass, registry.async_get(p)) for p in (pa, pb))
+    for player in (pa, pb):
+        async_expose_entity(hass, conversation.DOMAIN, player, True)
+    source = "library://playlist/7"
+    await configure_music_setup(hass, entry, favorites=source, wave="library://playlist/8")
+    areas.async_update(office, aliases={"Спальня", "спальне"})
+    areas.async_update(den, aliases={"Кухня", "кухне"})
+    registry.async_update_entity(pb, aliases=["Альфа", "зал|офис", "Спальня"])
+    extra = registry.async_get_or_create("media_player", "esphome", "other")
+    registry.async_update_entity(extra.entity_id, area_id=office, aliases=["Альфа"])
+    hass.states.async_set(extra.entity_id, "playing")
+    await hass.async_block_till_done()
+    for phrase in (
+        "Включи мою музыку в спальне", "Поставь мою музыку на Альфа",
+        "play my music in the Office", "play my music in Спальня", "Включи мою музыку на зал|офис",
+    ):
+        await speak(hass, phrase, a)
+        assert actions.played() == [
+            {"entity_id": pb, "media_id": source, "enqueue": "replace"}
+        ], phrase
+        actions.calls.clear()
+    await speak(hass, "поставь мою волну на кухне", b)
+    assert actions.played() == [
+        {"entity_id": pa, "media_id": "library://playlist/8", "enqueue": "replace"}
+    ]
+    actions.calls.clear()
+    setup_state(hass, pb, "paused", queue_id="b")
+    actions.queue[pb] = queue_on("b")
+    assert await speak(hass, "Повтори песню в спальне", a) == "Готово."
+    assert actions.calls == [
+        ("music_assistant", "get_queue", {"entity_id": pb}),
+        ("media_player", "media_seek", {"entity_id": pb, "seek_position": 0}),
+    ]
+    actions.calls.clear()
+    for phrase in ("включи мою музыку на зал", "включи мою музыку на офис"):
+        await speak(hass, phrase, a)
+    denied = MockUser().add_to_hass(hass)
+    denied.mock_policy({})
+    phrase = "включи мою музыку в спальне"
+    await async_converse(hass, phrase, None, Context(user_id=denied.id), language="ru", satellite_id=a)
+    assert not actions.calls
+    registry.async_update_entity(pa, aliases=["спальне"])
+    await hass.async_block_till_done()
+    assert await speak(hass, phrase, a) == "Не удалось определить колонку. Уточните её имя или псевдоним."
+    registry.async_update_entity(pa, aliases=[])
+    device = registry.async_get(pa).device_id
+    dr.async_get(hass).async_update_device(device, area_id=office)
+    async_expose_entity(hass, conversation.DOMAIN, pa, False)
+    await hass.async_block_till_done()
+    assert await speak(hass, phrase, a) == "Не удалось определить колонку. Уточните её имя или псевдоним."
+    dr.async_get(hass).async_update_device(device, area_id=den)
+    async_expose_entity(hass, conversation.DOMAIN, pb, False)
+    await hass.async_block_till_done()
+    await speak(hass, phrase, a)
+    async_expose_entity(hass, conversation.DOMAIN, pb, True)
+    areas.async_update(office, aliases={"кабинете"})
+    registry.async_update_entity(pb, aliases=["Бета"])
+    await hass.async_block_till_done()
+    await speak(hass, phrase, a)
+    await speak(hass, "поставь мою музыку на Альфа", a)
+    assert not actions.calls
+    for _ in range(2):
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        await speak(hass, "поставь мою музыку на Бета", a)
+        assert [call["entity_id"] for call in actions.played()] == [pb]
+        actions.calls.clear()
+    registry.async_remove(pb)
+    await hass.async_block_till_done()
+    await speak(hass, "включи мою музыку в кабинете", a)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await speak(hass, "включи мою музыку на кухне", b)
+    assert not actions.calls
+
+
+async def test_named_target_uses_hassil_equivalence(hass, music_setup_house):
+    entry, actions, (sat, _, _), (pa, pb, _) = music_setup_house
+    registry = er.async_get(hass)
+    registry.async_update_entity(pa, aliases=["Living-Room", "Studıo"])
+    registry.async_update_entity(pb, aliases=["Living Room", "Studio", "Straße"])
+    async_expose_entity(hass, conversation.DOMAIN, pb, True)
+    await configure_music_setup(hass, entry, favorites="library://playlist/7")
+    for visible in (False, True):
+        async_expose_entity(hass, conversation.DOMAIN, pa, visible)
+        await hass.async_block_till_done()
+        for target in ("Living-Room", "Living_Room", "Studio"):
+            answer = await speak(hass, f"play my music in {target}", sat, language="en")
+            assert answer == "I couldn't identify the speaker. Specify its name or alias."
+            assert not actions.calls
+    await speak(hass, "play my music on Straße", sat, language="en")
+    assert [data["entity_id"] for data in actions.played()] == [pb]
+
+
+async def test_named_music_precedes_currency_wildcard(hass, music_setup_house, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from custom_components.pulsar.currency import RatesSource
+
+    entry, actions, (sat, _, _), (_, player, _) = music_setup_house
+    er.async_get(hass).async_update_entity(player, aliases=["рублях"])
+    async_expose_entity(hass, conversation.DOMAIN, player, True)
+    await configure_music_setup(hass, entry, favorites="library://playlist/7")
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "currency": True})
+    rates = AsyncMock(return_value=None)
+    monkeypatch.setattr(RatesSource, "async_rates", rates)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert await speak(hass, "включи мою музыку в рублях", sat) == "Готово."
+    await hass.async_block_till_done()
+    rates.assert_not_awaited()
+    assert [data["entity_id"] for data in actions.played()] == [player]
+    await speak(hass, "десять долларов в рублях", sat)
+    rates.assert_awaited_once()
+
+
+async def test_named_restart_keeps_context_with_two_servers(hass, music_setup_house):
+    entry, actions, (sat, _, _), (_, player, _) = music_setup_house
+    async_expose_entity(hass, conversation.DOMAIN, player, True)
+    setup_state(hass, player, "playing", queue_id="b")
+    actions.queue[player] = queue_on("b")
+    other = MockConfigEntry(domain="music_assistant", state=ConfigEntryState.LOADED)
+    other.add_to_hass(hass)
+    context = Context()
+
+    async def handle(call):
+        assert call.context is context
+        return await actions.handle(call)
+
+    hass.services.async_register(
+        "music_assistant", "get_queue", handle, supports_response=SupportsResponse.ONLY
+    )
+    hass.services.async_register("media_player", "media_seek", handle)
+    try:
+        await configure_music_setup(hass, entry)
+        await async_converse(
+            hass, "restart this song in the Office", None, context, language="en", satellite_id=sat
+        )
+        assert actions.calls == [
+            ("music_assistant", "get_queue", {"entity_id": player}),
+            ("media_player", "media_seek", {"entity_id": player, "seek_position": 0}),
+        ]
+    finally:
+        other.mock_state(hass, ConfigEntryState.NOT_LOADED)
+
+
+@pytest.mark.parametrize("phrase", ["restart this song", "play music in the Office"])
+@pytest.mark.parametrize("revoke", ["exposure", "read"])
+async def test_music_access_revoked_during_queue_read(hass, music_setup_house, phrase, revoke):
+    entry, actions, (_, sat, _), (_, player, _) = music_setup_house
+    user = MockUser().add_to_hass(hass)
+    user.mock_policy({CAT_ENTITIES: {ENTITY_ENTITY_IDS: {player: {POLICY_READ: True}}}})
+    async_expose_entity(hass, conversation.DOMAIN, player, True)
+    setup_state(hass, player, "playing", queue_id="b")
+    await configure_music_setup(hass, entry, default="resume")
+
+    def revoke_access(entity):
+        if revoke == "exposure":
+            async_expose_entity(hass, conversation.DOMAIN, entity, False)
+        else:
+            user.mock_policy({})
+        return queue_on("b")
+
+    actions.queue_hook = revoke_access
+    result = await async_converse(
+        hass, phrase, None, Context(user_id=user.id), language="en", satellite_id=sat
+    )
+    assert actions.calls == [("music_assistant", "get_queue", {"entity_id": player})]
+    assert result.as_dict()["response"]["speech"]["plain"]["speech"] == (
+        "The Music Assistant player is unavailable."
+    )
+
+
+class _MusicAgent(conversation.ConversationEntity):
+    _attr_name = "Music conversation"
+    _attr_supported_features = conversation.ConversationEntityFeature.CONTROL
+    supported_languages = ["ru"]
+
+    def __init__(self):
+        self.calls = []
+
+    async def async_process(self, user_input):
+        self.calls.append(user_input.text)
+        follow_up = user_input.text == "Задай вопрос"
+        response = intent.IntentResponse(user_input.language)
+        response.async_set_speech("Какой плейлист?" if follow_up else "Ответ агента.")
+        return conversation.ConversationResult(
+            response, user_input.conversation_id, continue_conversation=follow_up
+        )
+
+
+async def test_music_pipeline_fallback_and_follow_up(hass, hass_ws_client, music_setup_house):
+    entry, actions, (sat, _, _), (player, _, _) = music_setup_house
+    assert await async_setup_component(hass, "assist_pipeline", {})
+    async_expose_entity(hass, conversation.DOMAIN, player, True)
+    setup_state(hass, player, "playing", queue_id="a")
+    actions.queue[player] = queue_on("a")
+    device = er.async_get(hass).async_get(sat).device_id
+    agent = _MusicAgent()
+    await hass.data[conversation.DATA_COMPONENT].async_add_entities([agent])
+    try:
+        client = await hass_ws_client()
+        await client.send_json_auto_id({
+            "type": "assist_pipeline/pipeline/create", "name": "Music test",
+            "language": "ru", "conversation_language": "ru",
+            "conversation_engine": agent.entity_id, "prefer_local_intents": True,
+            "stt_engine": None, "stt_language": None, "tts_engine": None,
+            "tts_language": None, "tts_voice": None, "wake_word_entity": None,
+            "wake_word_id": None,
+        })
+        reply = await client.receive_json()
+        assert reply["success"], reply
+        pipeline = reply["result"]["id"]
+
+        async def run(text, session=None):
+            request = {
+                "type": "assist_pipeline/run", "pipeline": pipeline, "device_id": device,
+                "start_stage": "intent", "end_stage": "intent", "input": {"text": text},
+            }
+            if session:
+                request["conversation_id"] = session
+            await client.send_json_auto_id(request)
+            reply = await client.receive_json()
+            assert reply["success"], reply
+            events = {}
+            async with asyncio.timeout(5):
+                while "run-end" not in events:
+                    event = (await client.receive_json())["event"]
+                    assert event["type"] != "error", event
+                    events[event["type"]] = event.get("data")
+            result = events["intent-end"]
+            return result["processed_locally"], result["intent_output"]["conversation_id"]
+
+        favorites = "Включи мою музыку."
+        restart = "Включи эту песню сначала."
+        await configure_music_setup(hass, entry, default="resume", wave="library://playlist/1")
+        assert not (await run(favorites))[0]
+        assert agent.calls == [favorites] and not actions.calls
+        agent.calls.clear()
+        await configure_music_setup(
+            hass, entry, default="resume", favorites="library://playlist/2"
+        )
+        for phrase in (favorites, restart):
+            assert (await run(phrase))[0]
+        assert not agent.calls
+        assert [service for _, service, _ in actions.calls] == ["play_media", "get_queue", "media_seek"]
+        actions.calls.clear()
+        named = "Включи мою музыку на Альфа"
+        registry = er.async_get(hass)
+        registry.async_update_entity(player, aliases=["Альфа"])
+        await hass.async_block_till_done()
+        for visible in (True, False, True):
+            async_expose_entity(hass, conversation.DOMAIN, player, visible)
+            await hass.async_block_till_done()
+            assert (await run(named))[0] is visible
+            assert len(actions.played()) == int(visible)
+            actions.calls.clear()
+        assert agent.calls == [named]
+        registry.async_update_entity(player, aliases=["Бета", "всех колонках", "всех-колонках"])
+        await hass.async_block_till_done()
+        assert not (await run(named))[0]
+        assert agent.calls == [named, named]
+        for text in (
+            "Включи песню Сначала группы Кино", "Включи музыку Queen",
+            "Включи плейлист Моя музыка", "Включи музыку в стиле рок",
+            "Включи понравившиеся треки из Яндекс Музыки", "Включи мою музыку в подвале",
+            "Поставь на повтор", "Включи музыку на всех колонках",
+            "Включи музыку на всех-колонках", "Задай вопрос",
+        ):
+            local, session = await run(text)
+            assert not local and agent.calls[-1] == text
+        count = len(agent.calls)
+        assert not (await run(favorites, session))[0]
+        assert agent.calls[count:] == [favorites] and not actions.calls
+        assert (await run(favorites, session))[0]
+        assert len(actions.played()) == 1
+    finally:
+        await agent.async_remove()
 
 
 async def test_music_setup_resolves_non_esphome_satellite_and_rejects_mic_room_conflict(hass, music_setup_house):
@@ -255,12 +593,17 @@ async def test_music_setup_resume_never_falls_back_to_other_player(hass, music_s
 @pytest.mark.parametrize(
     "change", ["options", "reload", "unload", "room", "replaced", "group", "server"]
 )
-async def test_resume_rechecks_destination_after_queue(hass, music_setup_house, change):
+@pytest.mark.parametrize("restart", [False, True])
+async def test_music_rechecks_destination_after_queue(hass, music_setup_house, change, restart):
     entry, actions, (a, _, _), (pa, pb, group) = music_setup_house
     registry = er.async_get(hass)
     await configure_music_setup(
         hass, entry, default="resume", everywhere=registry.async_get(group).id,
     )
+
+    if restart:
+        async_expose_entity(hass, conversation.DOMAIN, pa, True)
+        setup_state(hass, pa, "playing", queue_id="a")
 
     async def get_queue(call):
         entity = call.data["entity_id"]
@@ -275,7 +618,10 @@ async def test_resume_rechecks_destination_after_queue(hass, music_setup_house, 
         elif change == "room":
             dr.async_get(hass).async_update_device(registry.async_get(a).device_id, area_id=None)
         elif change == "group":
-            setup_state(hass, group, kind="player")
+            if restart:
+                setup_state(hass, pa, "playing", kind="group", queue_id="a")
+            else:
+                setup_state(hass, group, kind="player")
         elif change == "server":
             server.runtime_data = SimpleNamespace(mass=SimpleNamespace(players={}))
         else:
@@ -285,7 +631,8 @@ async def test_resume_rechecks_destination_after_queue(hass, music_setup_house, 
             replacement = registry.async_update_entity(
                 pb, new_entity_id=entity, name="Office player", area_id=area
             )
-            setup_state(hass, entity)
+            setup_state(hass, entity, "playing", queue_id="a")
+            async_expose_entity(hass, conversation.DOMAIN, entity, True)
             assert resolve_player(hass, registry.async_get(a).device_id)["player"] == replacement.id
         actions.calls.append(("music_assistant", "get_queue", dict(call.data)))
         return {entity: queue_on(player.unique_id)}
@@ -293,10 +640,11 @@ async def test_resume_rechecks_destination_after_queue(hass, music_setup_house, 
     hass.services.async_register(
         "music_assistant", "get_queue", get_queue, supports_response=SupportsResponse.ONLY
     )
-    phrase = "play music everywhere" if change == "group" else "play music"
-    await speak(hass, phrase, a, language="en")
+    everywhere = change == "group" and not restart
+    phrase = "play music everywhere" if everywhere else "play music"
+    await speak(hass, "restart this song" if restart else phrase, a, language="en")
     assert actions.calls == [
-        ("music_assistant", "get_queue", {"entity_id": group if change == "group" else pa})
+        ("music_assistant", "get_queue", {"entity_id": group if everywhere else pa})
     ]
 
 
@@ -619,3 +967,163 @@ async def test_music_setup_like_never_writes_without_one_verified_source(
         assert rating_effects(actions) == [("favorite", {"uri": "library://track/current"})]
     else:
         assert not actions.calls
+
+
+@pytest.fixture
+async def music_setup_restart(hass, music_setup_house):
+    entry, actions, (satellite, _, _), (player, _, _) = music_setup_house
+    async_expose_entity(hass, "conversation", player, True)
+    await configure_music_setup(hass, entry)
+    setup_state(hass, player, "playing", queue_id="a")
+    actions.queue[player] = queue_on("a")
+    return actions, satellite, player
+
+
+@pytest.mark.parametrize(
+    ("language", "phrase", "state", "queue_id", "success"),
+    [
+        ("ru", "Включи эту песню сначала.", "playing", "a", "Готово."),
+        ("ru", "Включи песню сначала", "paused", "a", "Готово."),
+        ("ru", "Повтори песню", "idle", "a", "Готово."),
+        ("ru", "Поставь этот трек с начала", "playing", "group", "Готово."),
+        ("ru", "Включи ещё раз эту песню", "playing", "a", "Готово."),
+        ("en", "Restart the current track", "playing", "a", "Done."),
+        ("en", "Play this song from the beginning", "paused", "a", "Done."),
+        ("en", "Replay the current song", "idle", "a", "Done."),
+    ],
+)
+async def test_music_setup_restart_seeks_only_the_current_track(
+    hass, music_setup_restart, language, phrase, state, queue_id, success
+):
+    actions, satellite, player = music_setup_restart
+    setup_state(hass, player, state, queue_id=queue_id)
+    actions.queue[player] = queue_on(queue_id)
+
+    assert await speak(hass, phrase, satellite, language=language) == success
+    assert actions.calls == [
+        ("music_assistant", "get_queue", {"entity_id": player}),
+        ("media_player", "media_seek", {"entity_id": player, "seek_position": 0}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("state", "attributes", "reply"),
+    [
+        ("playing", {"active_queue": "a", "media_content_id": "library://track/current",
+                     "supported_features": _PLAYABLE}, "I can't seek in this track."),
+        ("idle", {"media_title": "Кино"}, "I couldn't identify the current track."),
+        ("playing", {"media_content_id": "library://track/current"}, "I couldn't identify the current track."),
+        ("playing", {"active_queue": "a"}, "I couldn't identify the current track."),
+        ("buffering", {"active_queue": "a", "media_content_id": "library://track/current"},
+         "I couldn't identify the current track."),
+        ("unavailable", {}, "The Music Assistant player is unavailable."),
+    ],
+)
+async def test_music_setup_restart_rejects_ineligible_player_state(
+    hass, music_setup_restart, state, attributes, reply
+):
+    actions, satellite, player = music_setup_restart
+    hass.states.async_set(player, state, {"supported_features": _SEEKABLE, **attributes})
+    assert await speak(hass, "restart this song", satellite, language="en") == reply
+    assert not actions.calls
+
+
+@pytest.mark.parametrize(
+    ("changes", "item_changes", "reply"),
+    [
+        ({"current_item": None}, None, "I couldn't identify the current track."),
+        ({"current_index": None}, None, "I couldn't identify the current track."),
+        ({"active": False}, None, "I couldn't identify the current track."),
+        ({"queue_id": "other"}, None, "I couldn't identify the current track."),
+        ({}, {"queue_item_id": ""}, "I couldn't identify the current track."),
+        ({}, {"media_item": None}, "I couldn't identify the current track."),
+        ({}, {"media_item": {"media_type": "radio", "uri": "library://track/current"}},
+         "I couldn't identify the current track."),
+        ({}, {"media_item": {"media_type": "track", "uri": "library://track/next"}},
+         "I couldn't identify the current track."),
+        ({}, {"duration": None}, "I can't seek in this track."),
+        ({}, {"duration": 0}, "I can't seek in this track."),
+        ({}, {"duration": -1}, "I can't seek in this track."),
+    ],
+)
+async def test_music_setup_restart_requires_verified_queue_item(
+    hass, music_setup_restart, changes, item_changes, reply
+):
+    actions, satellite, player = music_setup_restart
+    queue = actions.queue[player]
+    queue.update(changes)
+    if item_changes is not None:
+        queue["current_item"].update(item_changes)
+
+    assert await speak(hass, "restart this song", satellite, language="en") == reply
+    assert actions.calls == [("music_assistant", "get_queue", {"entity_id": player})]
+
+
+@pytest.mark.parametrize(
+    ("state", "queue_id", "item", "features", "reply"),
+    [
+        ("playing", "a", "new", _SEEKABLE, "I couldn't identify the current track."),
+        ("playing", "b", "current", _SEEKABLE, "I couldn't identify the current track."),
+        ("unavailable", "a", "current", _SEEKABLE, "The Music Assistant player is unavailable."),
+        ("paused", "a", "current", _PLAYABLE, "I can't seek in this track."),
+    ],
+)
+async def test_music_setup_restart_rechecks_state_after_queue_read(
+    hass, music_setup_restart, state, queue_id, item, features, reply
+):
+    actions, satellite, player = music_setup_restart
+
+    def change_player(entity):
+        setup_state(hass, entity, state, queue_id=queue_id, item=item, features=features)
+        return actions.queue[entity]
+
+    actions.queue_hook = change_player
+    assert await speak(hass, "restart this song", satellite, language="en") == reply
+    assert actions.calls == [("music_assistant", "get_queue", {"entity_id": player})]
+
+
+@pytest.mark.parametrize("with_error", [False, True])
+async def test_music_setup_restart_handles_empty_queue(hass, music_setup_restart, with_error):
+    actions, satellite, player = music_setup_restart
+    actions.queue.clear()
+
+    if with_error:
+        def no_active_queue(_entity):
+            raise HomeAssistantError(translation_key="no_active_queue")
+
+        actions.queue_hook = no_active_queue
+
+    assert await speak(hass, "restart this song", satellite, language="en") == (
+        "I couldn't identify the current track."
+    )
+    assert actions.calls == [("music_assistant", "get_queue", {"entity_id": player})]
+
+
+@pytest.mark.parametrize("service", ["get_queue", "media_seek"])
+@pytest.mark.parametrize("failure", [TimeoutError, HomeAssistantError])
+async def test_music_setup_restart_never_retries_or_claims_failed_seek(
+    hass, music_setup_restart, service, failure
+):
+    actions, satellite, player = music_setup_restart
+
+    async def fail(call):
+        await actions.handle(call)
+        raise failure("failed")
+
+    queue_read = ("music_assistant", "get_queue", {"entity_id": player})
+    if service == "get_queue":
+        hass.services.async_register(
+            "music_assistant", service, fail, supports_response=SupportsResponse.ONLY
+        )
+        expected = [queue_read]
+    else:
+        hass.services.async_register("media_player", service, fail)
+        expected = [
+            queue_read,
+            ("media_player", "media_seek", {"entity_id": player, "seek_position": 0}),
+        ]
+
+    assert await speak(hass, "restart this song", satellite, language="en") == (
+        "I couldn't complete the command."
+    )
+    assert actions.calls == expected

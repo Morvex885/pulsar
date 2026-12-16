@@ -3,13 +3,13 @@
 from homeassistant.components import conversation
 from homeassistant.components.homeassistant.const import DATA_EXPOSED_ENTITIES
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.const import CONF_LLM_HASS_API
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er, llm
 
 from .music_mcp import (
     MusicMCP,
+    agent_apis,
     has_music_tools,
     loaded_servers,
     music_mcp_apis,
@@ -20,28 +20,6 @@ from .sentences import async_action
 from .settings import valid_music_uri
 
 PLAYLIST_LIMIT = 25
-_KNOWN_AGENTS = {"open_router", "llama_cpp", "openai_conversation", "ollama"}
-
-
-def _agent_apis(hass: HomeAssistant, item: er.RegistryEntry) -> set[str] | None:
-    if item.platform not in _KNOWN_AGENTS:
-        return None
-    entry = hass.config_entries.async_get_entry(item.config_entry_id)
-    if entry is None or entry.state is not ConfigEntryState.LOADED:
-        return None
-    subentry = entry.subentries.get(item.config_subentry_id)
-    if subentry is None or subentry.subentry_type != "conversation":
-        return None
-    # Эти платформы читают именно данные подзаписи; отсутствие ключа там
-    # означает, что агент не выбрал ни одного набора инструментов HA.
-    selected = subentry.data.get(CONF_LLM_HASS_API)
-    if selected is None:
-        return set()
-    if isinstance(selected, str):
-        return {selected}
-    if isinstance(selected, list) and all(isinstance(api, str) for api in selected):
-        return set(selected)
-    return None
 
 
 async def _agent_status(
@@ -76,7 +54,7 @@ async def _agent_status(
         name=state.name if state is not None else er.async_get_full_entity_name(hass, item),
         platform=item.platform,
     )
-    if (selected := _agent_apis(hass, item)) is None:
+    if (selected := agent_apis(hass, item)) is None:
         return result
     result["assist"] = llm.LLM_API_ASSIST in selected
     result["ma_tools"] = False

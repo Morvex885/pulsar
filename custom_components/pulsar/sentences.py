@@ -55,7 +55,7 @@ def register(
     hass: HomeAssistant,
     entry: ConfigEntry,
     skills: Iterable[tuple[dict[str, dict[str, list[str]]], Handler]],
-) -> None:
+) -> Callable[[], None] | None:
     routes = {}
     for languages, handler in skills:
         for language, groups in languages.items():
@@ -65,7 +65,7 @@ def register(
                     if routes.setdefault(phrase, route) != route:
                         raise ValueError(message(hass, "duplicate_sentence", phrase=phrase))
     if not routes:
-        return
+        return None
     registry = er.async_get(hass)
     runtime = entry.runtime_data
     # В HA 2026.12 второе совпадение одного триггера прекращает поиск автоматизаций.
@@ -128,6 +128,12 @@ def register(
         return answer if current() else None
 
     manager = get_agent_manager(hass)
-    for phrases in (prefixes, others):
-        if phrases:
-            entry.async_on_unload(manager.register_trigger(phrases, trigger))
+    subscriptions = [
+        manager.register_trigger(phrases, trigger) for phrases in (prefixes, others) if phrases
+    ]
+
+    def unsubscribe():
+        for remove in subscriptions:
+            remove()
+
+    return unsubscribe

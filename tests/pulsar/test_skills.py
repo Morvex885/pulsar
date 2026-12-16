@@ -3,7 +3,7 @@
 import asyncio
 from datetime import UTC, datetime
 import json
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import probatio as p
@@ -15,7 +15,8 @@ from homeassistant.components.conversation import async_converse
 from homeassistant.components.homeassistant.const import DATA_EXPOSED_ENTITIES
 from homeassistant.components.homeassistant.exposed_entities import async_expose_entity
 from homeassistant.components.media_player import MediaPlayerEntityFeature
-from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
+from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState, ConfigSubentry
+from homeassistant.const import CONF_LLM_HASS_API
 from homeassistant.core import Context, SupportsResponse
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
@@ -308,9 +309,9 @@ async def _load_skills(hass, sources, **options):
 
 
 async def _assist(hass, context=None, *, language="ru", assistant=conversation.DOMAIN,
-                  device_id=None, api_id=llm.LLM_API_ASSIST):
+                  device_id=None, api_id=llm.LLM_API_ASSIST, platform="test", agent_id=None):
     return await llm.async_get_api(
-        hass, api_id, llm.LLMContext("test", context, language, assistant, device_id)
+        hass, api_id, llm.LLMContext(platform, context, language, assistant, device_id, agent_id)
     )
 
 
@@ -808,6 +809,30 @@ async def music_context(hass):
         "http://test-music:8094/mcp/example-private-path",
         speakers[0][2].unique_id, slug="test_music",
     )
+
+    def add_agent(platform, selected):
+        agent_entry = config(platform, {})
+        subentry = ConfigSubentry(
+            subentry_type="conversation", title="Agent", unique_id=None,
+            data=MappingProxyType({CONF_LLM_HASS_API: selected}),
+        )
+        hass.config_entries.async_add_subentry(agent_entry, subentry)
+        agent = entities.async_get_or_create(
+            conversation.DOMAIN, platform, f"{platform}-agent", config_entry=agent_entry,
+            config_subentry_id=subentry.subentry_id,
+        )
+        hass.states.async_set(agent.entity_id, "unknown", {
+            "supported_features": conversation.ConversationEntityFeature.CONTROL,
+        })
+        return agent, agent_entry, subentry
+
+    agent, agent_entry, subentry = add_agent("open_router", [llm.LLM_API_ASSIST, api_id])
+
+    def select(*apis):
+        hass.config_entries.async_update_subentry(
+            agent_entry, subentry, data={CONF_LLM_HASS_API: list(apis)}
+        )
+
     entry = MockConfigEntry(
         domain=DOMAIN,
         options={"music_setup": {**music_setup_defaults(), "agent_context": True}},
@@ -816,54 +841,76 @@ async def music_context(hass):
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
-    yield entry, speakers, ma, mcp, api_id, config, add_mcp
+    yield SimpleNamespace(
+        entry=entry, speakers=speakers, mcp=mcp, api_id=api_id, config=config,
+        add_mcp=add_mcp, agent=agent, subentry=subentry, select=select, add_agent=add_agent,
+    )
 
     for config_entry in config_entries:
         config_entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
 
 
-async def _music_api(hass, device_id, language="ru", api_id=llm.LLM_API_ASSIST):
-    return await llm.async_get_api(
-        hass, api_id, llm.LLMContext("test", Context(), language, "conversation", device_id)
+async def _music_api(hass, music, device_id, language="ru", *, context=None, api_id=None):
+    return await _assist(
+        hass, context if context is not None else Context(), device_id=device_id,
+        language=language, platform=music.agent.platform, agent_id=music.agent.entity_id,
+        api_id=music.subentry.data[CONF_LLM_HASS_API] if api_id is None else api_id,
     )
 
 
+def _assert_no_music_target(api, music, *, ask=False):
+    assert (PACKS["ru"].PROMPTS["music_ask"] in api.api_prompt) is ask
+    assert all(pack.PROMPTS["music_heading"] not in api.api_prompt for pack in PACKS.values())
+    assert all(player.unique_id not in api.api_prompt for _, _, player in music.speakers)
+
+
 async def test_music_and_skill_contexts_keep_separate_access(hass, music_context, skill_sources):
-    entry, speakers, _, _, mcp_api, _, _ = music_context
-    device, _, player = speakers[0]
+    entry = music_context.entry
+    device, _, player = music_context.speakers[0]
     hass.config_entries.async_update_entry(entry, options={**entry.options, **skill_sources.options})
     assert await hass.config_entries.async_reload(entry.entry_id)
 
     async_expose_entity(hass, conversation.DOMAIN, skill_sources.house, False)
-    api = await _music_api(hass, device.id, "en-GB")
+    api = await _music_api(hass, music_context, device.id, "en-GB")
     assert set(_skill_tools(api)) == {_RATES}
     assert "not retail quotes" in api.api_prompt
     assert player.unique_id in api.api_prompt
     assert (await _tool(api, _RATES, base="USD")).data["converted"] == 93.52
 
     async_expose_entity(hass, conversation.DOMAIN, skill_sources.house, True)
-    api = await _music_api(hass, device.id)
+    api = await _music_api(hass, music_context, device.id)
     assert set(_skill_tools(api)) == {_HOME, _RATES}
     assert player.unique_id in api.api_prompt
     assert "Плеер Music Assistant у микрофона" in api.api_prompt
     assert "погода дома" in api.api_prompt
-    english = await _music_api(hass, device.id, "en-US")
+    english = await _music_api(hass, music_context, device.id, "en-US")
     assert "Music Assistant player at the microphone" in english.api_prompt
     assert "weather at home" in english.api_prompt
     async_expose_entity(hass, conversation.DOMAIN, skill_sources.house, False)
     await _error(api, _HOME, "not_available", period="hourly")
     assert not skill_sources.calls
 
-    outside = await _music_api(hass, device.id, api_id=mcp_api)
+    outside = await _music_api(hass, music_context, device.id, api_id=music_context.api_id)
     assert not _skill_tools(outside)
-    assert player.unique_id not in outside.api_prompt
+    _assert_no_music_target(outside, music_context)
+
+    music_context.select(llm.LLM_API_ASSIST)
+    assist_only = await _music_api(hass, music_context, device.id)
+    assert set(_skill_tools(assist_only)) == {_RATES}
+    _assert_no_music_target(assist_only, music_context)
+
+    music_context.select(music_context.api_id)
+    stale = await _music_api(
+        hass, music_context, device.id, api_id=[llm.LLM_API_ASSIST, music_context.api_id]
+    )
+    _assert_no_music_target(stale, music_context)
+    assert set(_skill_tools(stale)) == {_RATES}
 
 
 async def test_music_context_assist_targets_only_the_current_microphone(hass, music_context):
-    entry, speakers, _, _, mcp_api, _, _ = music_context
-    tool_names = {}
+    speakers = music_context.speakers
     for language, (device, _, player) in zip(("ru-RU", "en-GB", "ru"), speakers, strict=True):
-        api = await _music_api(hass, device.id, language)
+        api = await _music_api(hass, music_context, device.id, language)
         prompt_line = next(line for line in api.api_prompt.splitlines() if '{"name":' in line)
         assert json.loads(prompt_line[prompt_line.index("{"):]) == {
             "name": device.name, "player_id": player.unique_id,
@@ -875,18 +922,14 @@ async def test_music_context_assist_targets_only_the_current_microphone(hass, mu
             for _, _, other in speakers if other.id != player.id
         )
         assert player.entity_id not in prompt_line and device.id not in prompt_line
-        tool_names[device.id] = {tool.name for tool in api.tools}
-        assert not any(name.startswith(f"{DOMAIN}__") for name in tool_names[device.id])
+        assert not _skill_tools(api)
+        assert _PlayerList.name in {tool.name for tool in api.tools}
 
     device, satellite, player = speakers[0]
-    outside = await _music_api(hass, device.id, api_id=mcp_api)
-    assert player.unique_id not in outside.api_prompt
-    assert "Плеер Music Assistant у микрофона" not in outside.api_prompt
 
     async def assert_no_target(device_id):
-        api = await _music_api(hass, device_id)
-        assert "уточни комнату или плеер, не угадывай" in api.api_prompt
-        assert not any(item.unique_id in api.api_prompt for _, _, item in speakers)
+        api = await _music_api(hass, music_context, device_id)
+        _assert_no_music_target(api, music_context, ask=True)
 
     await assert_no_target(None)
     await assert_no_target("nonexistent-device")
@@ -898,76 +941,110 @@ async def test_music_context_assist_targets_only_the_current_microphone(hass, mu
     )
     await assert_no_target(device.id)
 
+
+@pytest.mark.parametrize("disabled_option", ("agent_context", "enabled"))
+async def test_music_context_revokes_consent_before_reload(hass, music_context, disabled_option):
+    entry = music_context.entry
+    device, _, player = music_context.speakers[0]
+    assert player.unique_id in (await _music_api(hass, music_context, device.id)).api_prompt
     hass.config_entries.async_update_entry(
-        entry, options={"music_setup": {**entry.options["music_setup"], "agent_context": False}}
+        entry, options={"music_setup": {**entry.options["music_setup"], disabled_option: False}}
     )
-    other_device, _, other_player = speakers[1]
-    stale = await _music_api(hass, other_device.id, "en-GB")
-    assert other_player.unique_id not in stale.api_prompt
-    assert "Music Assistant player at the microphone" not in stale.api_prompt
+    _assert_no_music_target(await _music_api(hass, music_context, device.id), music_context)
     assert await hass.config_entries.async_reload(entry.entry_id)
-    api = await _music_api(hass, other_device.id, "en-GB")
-    assert "Music Assistant player at the microphone" not in api.api_prompt
-    assert {tool.name for tool in api.tools} == tool_names[other_device.id]
+    _assert_no_music_target(await _music_api(hass, music_context, device.id), music_context)
+
+
+async def test_music_context_follows_integration_unload(hass, music_context):
+    device, _, player = music_context.speakers[0]
+    assert player.unique_id in (await _music_api(hass, music_context, device.id)).api_prompt
+    assert await hass.config_entries.async_unload(music_context.entry.entry_id)
+    _assert_no_music_target(await _music_api(hass, music_context, device.id), music_context)
+
+
+async def test_music_context_requires_current_supported_conversation_agent(hass, music_context):
+    device, _, _ = music_context.speakers[0]
+    apis = music_context.subentry.data[CONF_LLM_HASS_API]
+    unknown, _, _ = music_context.add_agent("extended_openai_conversation", apis)
+    invalid, _, _ = music_context.add_agent("ollama", [*apis, 42])
+    agent = music_context.agent
+    for platform, agent_id in (
+        (agent.platform, None),
+        (agent.platform, conversation.HOME_ASSISTANT_AGENT),
+        (agent.platform, "conversation.not_registered"),
+        (unknown.platform, unknown.entity_id),
+        (unknown.platform, agent.entity_id),
+        (invalid.platform, invalid.entity_id),
+    ):
+        api = await _assist(
+            hass, Context(), device_id=device.id, platform=platform, agent_id=agent_id,
+            api_id=apis,
+        )
+        _assert_no_music_target(api, music_context)
+
+    er.async_get(hass).async_update_entity(
+        agent.entity_id, disabled_by=er.RegistryEntryDisabler.USER
+    )
+    _assert_no_music_target(await _music_api(hass, music_context, device.id), music_context)
 
 
 async def test_music_context_requires_read_access_to_player(hass, music_context):
-    _, speakers, _, _, _, _, _ = music_context
-    device, _, player = speakers[0]
+    device, _, player = music_context.speakers[0]
     user = MockUser().add_to_hass(hass)
     user.mock_policy(
         {CAT_ENTITIES: {ENTITY_ENTITY_IDS: {player.entity_id: {POLICY_READ: True}}}}
     )
 
     context = Context(user_id=user.id)
-    assert player.unique_id in (await _assist(hass, context, device_id=device.id)).api_prompt
+    api = await _music_api(hass, music_context, device.id, context=context)
+    assert player.unique_id in api.api_prompt
     user.mock_policy({})
 
-    for user_id in (user.id, MockUser(is_active=False).add_to_hass(hass).id, "missing-user"):
-        api = await _assist(hass, Context(user_id=user_id), device_id=device.id)
-        assert "уточни комнату или плеер, не угадывай" in api.api_prompt
-        assert player.unique_id not in api.api_prompt
+    inactive = MockUser(is_active=False).add_to_hass(hass)
+    inactive.mock_policy(
+        {CAT_ENTITIES: {ENTITY_ENTITY_IDS: {player.entity_id: {POLICY_READ: True}}}}
+    )
+    for user_id in (user.id, inactive.id, "missing-user"):
+        api = await _music_api(hass, music_context, device.id, context=Context(user_id=user_id))
+        _assert_no_music_target(api, music_context, ask=True)
 
 
 async def test_music_context_does_not_use_exposure_to_resolve_ambiguity(hass, music_context):
-    _, speakers, _, _, _, _, _ = music_context
-    device, _, player = speakers[0]
-    other = speakers[1][2]
+    device, _, player = music_context.speakers[0]
+    other = music_context.speakers[1][2]
     devices = dr.async_get(hass)
     devices.async_update_device(other.device_id, area_id=device.area_id)
     devices.async_update_device(device.id, name="Name with no match")
     async_expose_entity(hass, "conversation", other.entity_id, False)
     hass.states.async_set(other.entity_id, "unavailable")
 
-    api = await _music_api(hass, device.id)
-    assert "уточни комнату или плеер, не угадывай" in api.api_prompt
-    assert player.unique_id not in api.api_prompt and other.unique_id not in api.api_prompt
+    api = await _music_api(hass, music_context, device.id)
+    _assert_no_music_target(api, music_context, ask=True)
 
     er.async_get(hass).async_update_entity(
         other.entity_id, disabled_by=er.RegistryEntryDisabler.USER
     )
-    api = await _music_api(hass, device.id)
+    api = await _music_api(hass, music_context, device.id)
     assert player.unique_id in api.api_prompt
 
 
 async def test_music_context_rejects_identical_player_ids_on_multiple_servers(hass, music_context):
-    _, speakers, _, mcp, first_api, config, add_mcp = music_context
-    device, _, player = speakers[0]
+    device, _, player = music_context.speakers[0]
 
     async def assert_no_target():
-        api = await _music_api(hass, device.id)
-        assert "уточни комнату или плеер, не угадывай" in api.api_prompt
-        assert player.unique_id not in api.api_prompt and device.name not in api.api_prompt
+        _assert_no_music_target(await _music_api(hass, music_context, device.id), music_context)
 
-    second_mcp, second_api = add_mcp("http://different-music:8095/mcp", player.unique_id)
-    for api_id in (first_api, second_api):
-        api = await _music_api(hass, device.id, api_id=api_id)
+    second_mcp, second_api = music_context.add_mcp(
+        "http://different-music:8095/mcp", player.unique_id
+    )
+    for api_id in (music_context.api_id, second_api):
+        api = await _music_api(hass, music_context, device.id, api_id=api_id)
         result = await api.async_call_tool(llm.ToolInput(_PlayerList.name, {}))
         assert result.data == {"players": [{"player_id": player.unique_id}]}
     await assert_no_target()
 
     second_mcp.mock_state(hass, ConfigEntryState.NOT_LOADED)
-    second_ma = config(
+    second_ma = music_context.config(
         "music_assistant", {"url": "http://different-music:8095"}, ConfigEntryState.NOT_LOADED
     )
     await assert_no_target()
@@ -975,11 +1052,24 @@ async def test_music_context_rejects_identical_player_ids_on_multiple_servers(ha
     await assert_no_target()
     second_ma.mock_state(hass, ConfigEntryState.NOT_LOADED)
     await hass.config_entries.async_set_disabled_by(second_ma.entry_id, ConfigEntryDisabler.USER)
-    assert player.unique_id in (await _music_api(hass, device.id)).api_prompt
+    assert player.unique_id in (await _music_api(hass, music_context, device.id)).api_prompt
+
+    # Без зарегистрированного API и после выгрузки подсказки нет.
+    first_mcp = music_context.mcp
+    original = first_mcp.data
+    hass.config_entries.async_update_entry(
+        first_mcp, data={**original, "url": "http://test-music:8095/mcp/private"}
+    )
+    await assert_no_target()
+    hass.config_entries.async_update_entry(first_mcp, data={**original, "slug": "not_registered"})
+    await assert_no_target()
+    hass.config_entries.async_update_entry(first_mcp, data=original)
+    first_mcp.mock_state(hass, ConfigEntryState.NOT_LOADED)
+    await assert_no_target()
 
     # Оставшийся API не принадлежит серверу, на котором зарегистрирован плеер.
-    mcp.mock_state(hass, ConfigEntryState.NOT_LOADED)
     second_mcp.mock_state(hass, ConfigEntryState.LOADED)
+    music_context.select(llm.LLM_API_ASSIST, second_api)
     await assert_no_target()
 
     # Отображаемое название не заменяет идентификатор MCP сервера.
@@ -993,4 +1083,7 @@ async def test_music_context_rejects_identical_player_ids_on_multiple_servers(ha
         second_mcp,
         data={"url": "http://test-music:8094/mcp", "server_name": "Music Assistant"},
     )
-    assert player.unique_id in (await _music_api(hass, device.id)).api_prompt
+    assert player.unique_id in (await _music_api(hass, music_context, device.id)).api_prompt
+
+    music_context.select(llm.LLM_API_ASSIST, music_context.api_id)
+    await assert_no_target()
