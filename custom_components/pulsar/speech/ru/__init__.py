@@ -22,6 +22,7 @@ MUSIC_REPLIES = {
     "group_missing": 'Группа Music Assistant не найдена.',
     "empty_queue": 'Очередь пуста. Скажите, что включить.',
     "single_server": 'Для этой команды нужен один сервер Music Assistant.',
+    "reselect_playlist": 'Выберите плейлист заново в настройках музыки Pulsar.',
     "failed": 'Не удалось выполнить команду.',
     "done": 'Готово.',
 }

@@ -125,6 +125,10 @@ async def music_setup_house(hass):
 
 
 async def configure_music_setup(hass, entry, **options):
+    server = hass.config_entries.async_entries("music_assistant")[0]
+    for key in ("wave", "favorites", "default"):
+        if "://" in (options.get(key) or ""):
+            options.setdefault(f"{key}_server", server.entry_id)
     hass.config_entries.async_update_entry(
         entry,
         options={"music_setup": {**music_setup_defaults(), **options}},
@@ -246,6 +250,72 @@ async def test_music_setup_resume_never_falls_back_to_other_player(hass, music_s
         assert not actions.calls
     finally:
         ma.mock_state(hass, ConfigEntryState.NOT_LOADED)
+
+
+@pytest.mark.parametrize(
+    "change", ["options", "reload", "unload", "room", "replaced", "group", "server"]
+)
+async def test_resume_rechecks_destination_after_queue(hass, music_setup_house, change):
+    entry, actions, (a, _, _), (pa, pb, group) = music_setup_house
+    registry = er.async_get(hass)
+    await configure_music_setup(
+        hass, entry, default="resume", everywhere=registry.async_get(group).id,
+    )
+
+    async def get_queue(call):
+        entity = call.data["entity_id"]
+        player = registry.async_get(entity)
+        server = hass.config_entries.async_get_entry(player.config_entry_id)
+        if change == "options":
+            hass.config_entries.async_update_entry(entry, options={})
+        elif change == "reload":
+            assert await hass.config_entries.async_reload(entry.entry_id)
+        elif change == "unload":
+            assert await hass.config_entries.async_unload(entry.entry_id)
+        elif change == "room":
+            dr.async_get(hass).async_update_device(registry.async_get(a).device_id, area_id=None)
+        elif change == "group":
+            setup_state(hass, group, kind="player")
+        elif change == "server":
+            server.runtime_data = SimpleNamespace(mass=SimpleNamespace(players={}))
+        else:
+            registry.async_remove(entity)
+            hass.states.async_remove(entity)
+            area = dr.async_get(hass).async_get(player.device_id).area_id
+            replacement = registry.async_update_entity(
+                pb, new_entity_id=entity, name="Office player", area_id=area
+            )
+            setup_state(hass, entity)
+            assert resolve_player(hass, registry.async_get(a).device_id)["player"] == replacement.id
+        actions.calls.append(("music_assistant", "get_queue", dict(call.data)))
+        return {entity: queue_on(player.unique_id)}
+
+    hass.services.async_register(
+        "music_assistant", "get_queue", get_queue, supports_response=SupportsResponse.ONLY
+    )
+    phrase = "play music everywhere" if change == "group" else "play music"
+    await speak(hass, phrase, a, language="en")
+    assert actions.calls == [
+        ("music_assistant", "get_queue", {"entity_id": group if change == "group" else pa})
+    ]
+
+
+@pytest.mark.parametrize("owner", [None, "previous-server"])
+async def test_playlist_must_belong_to_current_server(hass, music_setup_house, owner):
+    entry, actions, (a, _, _), (pa, _, group) = music_setup_house
+    uri = "library://playlist/7"
+    await configure_music_setup(
+        hass, entry, wave=uri, wave_server=owner, default="wave",
+        everywhere=er.async_get(hass).async_get(group).id,
+    )
+    for phrase in ("play my wave", "play music", "play music everywhere"):
+        assert await speak(hass, phrase, a, language="en") == (
+            "Select the playlist again in the Pulsar music settings."
+        )
+    assert not actions.calls
+    await configure_music_setup(hass, entry, wave=uri, default="wave")
+    assert await speak(hass, "play music", a, language="en") == "Done."
+    assert actions.played() == [{"entity_id": pa, "media_id": uri, "enqueue": "replace"}]
 
 
 @pytest.mark.parametrize("failure", [TimeoutError, HomeAssistantError])
@@ -465,6 +535,7 @@ async def test_music_setup_like_rechecks_renamed_event_and_ignores_duplicates(
     [
         "track_changed", "competing_queue", "follower_switched", "no_feedback",
         "removed", "shared", "duplicate_event", "disabled", "disabled_during_read", "new_uri",
+        "revoked", "revoked_during_read",
     ],
 )
 async def test_music_setup_like_never_writes_without_one_verified_source(
@@ -478,6 +549,18 @@ async def test_music_setup_like_never_writes_without_one_verified_source(
         actions.queue[pb] = queue_on("b")
     elif cause == "new_uri":
         actions.queue[pa] = queue_on("a", "next")
+    elif cause in ("revoked", "revoked_during_read"):
+        def revoke(player):
+            hass.config_entries.async_update_entry(
+                entry, options={"music_setup": {**entry.options["music_setup"], "like": False}}
+            )
+            actions.queue_hook = None
+            return actions.queue[player]
+
+        if cause == "revoked":
+            revoke(pa)
+        else:
+            actions.queue_hook = revoke
     elif cause == "disabled_during_read":
         def disable(player):
             er.async_get(hass).async_update_entity(event, disabled_by=er.RegistryEntryDisabler.USER)
@@ -526,7 +609,7 @@ async def test_music_setup_like_never_writes_without_one_verified_source(
     setup_emit(hass, event)
     await hass.async_block_till_done(wait_background_tasks=True)
 
-    if cause == "disabled_during_read":
+    if cause in ("disabled_during_read", "revoked_during_read"):
         assert actions.calls and not rating_effects(actions)
     elif cause in ("track_changed", "competing_queue", "follower_switched", "shared", "new_uri"):
         assert rating_effects(actions) == [

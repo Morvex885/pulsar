@@ -22,6 +22,7 @@ MUSIC_REPLIES = {
     "group_missing": "The Music Assistant group wasn't found.",
     "empty_queue": 'The queue is empty. Say what to play.',
     "single_server": 'This command requires a single Music Assistant server.',
+    "reselect_playlist": 'Select the playlist again in the Pulsar music settings.',
     "failed": "I couldn't complete the command.",
     "done": 'Done.',
 }

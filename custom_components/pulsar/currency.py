@@ -23,7 +23,7 @@ from .const import entity_id
 from .http import read_json
 from .language import PACKS, language_code
 from .sentences import async_action, async_can_read
-from .speech.models import CurrencyQuery, CurrencyReport
+from .speech.models import CurrencyQuery, CurrencyReport, InvalidAmount
 
 PHRASES = {code: pack.currency.PHRASES for code, pack in PACKS.items()}
 
@@ -372,7 +372,11 @@ async def async_load(
             return speech.UNKNOWN
         if (rates := await source.async_rates(context)) is None:
             return speech.UNAVAILABLE
-        if (query := PACKS[phrase_language].currency.parse(trigger)) is not None:
+        try:
+            query = PACKS[phrase_language].currency.parse(trigger)
+        except InvalidAmount:
+            return speech.UNKNOWN
+        if query is not None:
             quote = query.quote or source.default_quote(rates)
             return speech.render(_report(rates, query, quote))
         if isinstance(rates, _Table) and rates.date is not None and rates.date > dt.now().date():

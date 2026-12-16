@@ -549,6 +549,26 @@ mod tests {
     }
 
     #[test]
+    fn english_numeric_hours_with_meridiem() {
+        for (text, expected) in [
+            ("Rain will stop at 2 PM.", &["14:00"][..]),
+            ("Chance of rain: 2% PM.", &["2"]),
+            ("It costs $2 PM.", &["2"]),
+            ("It costs $ 2 PM.", &["2"]),
+            ("Meet at ~2 PM or ≈3 PM.", &["14:00", "15:00"]),
+            ("At (2 PM) or “3 PM”.", &["14:00", "15:00"]),
+            ("From 12 AM to 12 PM.", &["00:00", "12:00"]),
+            ("From 1 a.m. to 11 p.m.", &["01:00", "23:00"]),
+            ("At 0 AM, 13 PM or 256 PM.", &["0", "13", "256"]),
+            ("At 2. PM, then 3; AM.", &["2", "3"]),
+            ("13 2 PM, then 13, 2 PM.", &["13", "2", "13", "14:00"]),
+            ("-2 PM, 2.5 PM, 2°F PM or 2.", &["-2", "2.5", "2", "2"]),
+        ] {
+            assert_eq!(from_text(text), expected, "{text}");
+        }
+    }
+
+    #[test]
     fn extraction_stops_at_one_hundred_values() {
         let reply = format!("{} minus two, then three", "one, ".repeat(99));
         let numbers = from_text(&reply);

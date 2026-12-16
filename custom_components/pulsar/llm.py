@@ -46,6 +46,7 @@ def _music_context(hass: HomeAssistant, llm_context: llm.LLMContext, language: s
     enabled = any(
         entry.state is ConfigEntryState.LOADED
         and (music := entry.runtime_data.get("music_setup")) is not None
+        and music.current()
         and music.options.get("agent_context")
         for entry in hass.config_entries.async_entries(DOMAIN)
     )

@@ -378,6 +378,32 @@ async def test_weather_through_assist(
     assert result.as_dict()["response"]["speech"]["plain"]["speech"] == expected
 
 
+@pytest.mark.parametrize(
+    "sentence,state,expected,periods",
+    [
+        ("Will it rain now?", "sunny", "No rain right now.", []),
+        ("Will it rain now?", "rainy", "Yes, rain has already started.", []),
+        ("Will it rain today?", "sunny", "Yes, rain will start at 7 PM.", ["daily", "hourly"]),
+        ("Will it rain now in the evening?", "sunny", "Yes, rain will start at 7 PM.", ["hourly"]),
+    ],
+)
+async def test_english_rain_now_through_assist(
+    hass, fixed_time, forecast_service, forecasts, sentence, state, expected, periods
+):
+    entity = "weather.test_assist"
+    hass.states.async_set(entity, state, CURRENT)
+    forecasts["hourly"] = [forecast(13, 10, 5, "sunny"), forecast(13, 19, 7, "rainy")]
+    context, calls = forecast_service
+    entry = MockConfigEntry(domain=DOMAIN, options={"weather": True, "weather_entity": entity})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+
+    assert_phrase("en", sentence, "precip")
+    result = await async_converse(hass, sentence, None, context, language="en")
+    assert result.as_dict()["response"]["speech"]["plain"]["speech"] == expected
+    assert calls == periods
+
+
 async def test_local_weather_checks_read_access_before_and_after_forecast(hass, fixed_time):
     entity = "weather.test_assist"
     hass.states.async_set(entity, "cloudy", CURRENT)

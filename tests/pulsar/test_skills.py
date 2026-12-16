@@ -901,11 +901,14 @@ async def test_music_context_assist_targets_only_the_current_microphone(hass, mu
     hass.config_entries.async_update_entry(
         entry, options={"music_setup": {**entry.options["music_setup"], "agent_context": False}}
     )
+    other_device, _, other_player = speakers[1]
+    stale = await _music_api(hass, other_device.id, "en-GB")
+    assert other_player.unique_id not in stale.api_prompt
+    assert "Music Assistant player at the microphone" not in stale.api_prompt
     assert await hass.config_entries.async_reload(entry.entry_id)
-    other_device = speakers[1][0].id
-    api = await _music_api(hass, other_device, "en-GB")
+    api = await _music_api(hass, other_device.id, "en-GB")
     assert "Music Assistant player at the microphone" not in api.api_prompt
-    assert {tool.name for tool in api.tools} == tool_names[other_device]
+    assert {tool.name for tool in api.tools} == tool_names[other_device.id]
 
 
 async def test_music_context_requires_read_access_to_player(hass, music_context):

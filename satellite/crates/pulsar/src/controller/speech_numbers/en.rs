@@ -145,15 +145,18 @@ fn minutes(tokens: &[Token<'_>], i: usize) -> Option<(i32, usize)> {
     Some((minute, len))
 }
 
-fn meridiem(hour: u8, suffix: &str) -> Option<u8> {
-    if !(1..=12).contains(&hour) {
-        return None;
-    }
+fn meridiem_offset(suffix: &str) -> Option<u8> {
     match suffix {
-        "am" | "a.m" => Some(hour % 12),
-        "pm" | "p.m" => Some(hour % 12 + 12),
+        "am" | "a.m" => Some(0),
+        "pm" | "p.m" => Some(12),
         _ => None,
     }
+}
+
+fn clock_with_meridiem(hour: u8, minute: u8, offset: u8) -> Option<Clock> {
+    (1..=12)
+        .contains(&hour)
+        .then(|| Clock(hour % 12 + offset, minute))
 }
 
 fn duration_unit(word: &str) -> bool {
@@ -182,11 +185,29 @@ fn continues_duration(tokens: &[Token<'_>], i: usize) -> bool {
 
 fn clock(tokens: &[Token<'_>], i: usize) -> Option<(Clock, usize)> {
     let token = tokens.get(i)?;
-    if let Some(Literal::Clock(Clock(hour, minute))) = token.literal() {
+    // Не начинать новые часы с минут неподдерживаемой фразы «thirteen oh five AM».
+    let follows_number =
+        || i > 0 && !tokens[i - 1].boundary() && super::kind(&tokens[i - 1]) == Kind::Number;
+    if let Some(literal) = token.literal() {
         if token.boundary() {
             return None;
         }
-        return Some((Clock(meridiem(hour, word_at(tokens, i + 1))?, minute), 2));
+        let offset = meridiem_offset(word_at(tokens, i + 1))?;
+        let (hour, minute) = match literal {
+            Literal::Clock(Clock(hour, minute)) => (hour, minute),
+            Literal::Scalar { digits, .. } if !follows_number() => {
+                // word теряет не только кавычки, но и знаки величин: «2%», «$2».
+                let bare = token.raw.trim_matches(|c| "()[]{}«»“”‘’\"'".contains(c));
+                if bare.trim_start_matches(['~', '≈']) != digits
+                    || i > 0 && tokens[i - 1].raw.ends_with(['$', '€', '£', '₽', '¥', '₹'])
+                {
+                    return None;
+                }
+                (literal.as_integer()?, 0)
+            }
+            _ => return None,
+        };
+        return Some((clock_with_meridiem(hour, minute, offset)?, 2));
     }
     let (hour @ 0..=23, hour_len) = cardinal(tokens, i)? else {
         return None;
@@ -209,13 +230,12 @@ fn clock(tokens: &[Token<'_>], i: usize) -> Option<(Clock, usize)> {
     } else {
         ""
     };
-    if matches!(suffix, "am" | "pm" | "a.m" | "p.m") {
-        // Не начинать новые часы с минут неподдерживаемой фразы «thirteen oh five AM».
-        if i > 0 && !tokens[i - 1].boundary() && super::kind(&tokens[i - 1]) == Kind::Number {
+    if let Some(offset) = meridiem_offset(suffix) {
+        if follows_number() {
             return None;
         }
         return Some((
-            Clock(meridiem(hour as u8, suffix)?, minute as u8),
+            clock_with_meridiem(hour as u8, minute as u8, offset)?,
             end + 1 - i,
         ));
     }

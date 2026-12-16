@@ -16,6 +16,7 @@ function el(tag, text, cls) {
 const draftDefaults = () => ({
   enabled: true, agent_context: false, like: false, feedback: false,
   wave: null, favorites: null, default: null, everywhere: null,
+  wave_server: null, favorites_server: null, default_server: null,
 });
 const hasUri = (values) => values.wave || values.favorites ||
   (values.default && !defaults.includes(values.default));
@@ -168,6 +169,7 @@ export class MusicSetup {
   }
 
   set(key, value) {
+    if (targets.includes(key) && (!value || defaults.includes(value))) this.draft[`${key}_server`] = null;
     this.draft[key] = value;
     delete this.panel.errors[key];
     if (this.panel.errors.base === "multiple_servers") delete this.panel.errors.base;
@@ -332,6 +334,12 @@ export class MusicSetup {
     ));
   }
 
+  setUri(key, value, server) {
+    this.draft[`${key}_server`] = server;
+    this.set(key, value);
+    this.reconcileCommands();
+  }
+
   uriField(key) {
     const input = el("input");
     input.type = "text";
@@ -339,9 +347,14 @@ export class MusicSetup {
     input.spellcheck = false;
     input.placeholder = this.t("music_unset");
     input.value = this.draft[key] ?? "";
-    input.oninput = () => {
-      this.set(key, input.value.trim() || null);
-      this.reconcileCommands();
+    input.oninput = (event) => {
+      const value = input.value.trim() || null;
+      const pasted = event.inputType === "insertFromPaste" && event.data?.trim() === value;
+      if (!pasted && value === this.draft[key]) return;
+      const server = this.servers.length === 1 ? this.servers[0].entry_id : null;
+      // Правка пробелов или отмена ввода не переносит URI в другую библиотеку.
+      const owner = !pasted && value === this.saved?.[key] ? this.saved[`${key}_server`] : server;
+      this.setUri(key, value, owner);
       this.updateCommandControls(input.closest(".music-setup"));
     };
     const wrapper = this.field(key, `uri_${key}`, input, key === "default" ? "uri_help" : `help_${key}`);
@@ -492,8 +505,7 @@ export class MusicSetup {
     }
     for (const [index, { name, uri }] of s.items.entries()) {
       const pick = this.button("pick_playlist", () => {
-        this.set(s.target, uri);
-        this.reconcileCommands();
+        this.setUri(s.target, uri, s.server);
         this.stopSearch();
         this.panel.render();
         this.panel.page.querySelector(`#music-setup-field-uri_${s.target}`)?.focus();
@@ -556,16 +568,22 @@ export class MusicSetup {
       list.append(el("li", this.t("music_resolved", { ready, total: data.speakers.length })));
     }
     const mark = (condition) => this.t(condition ? "on" : "off");
-    const available = (target, usesUri) => this.t(!target ? "music_unset" : !enabled ? "music_saved_inactive" :
-      usesUri && this.servers.length > 1 ? "offline" : "music_configured");
+    const available = (key) => {
+      if (!values[key]) return this.t("music_unset");
+      if (!enabled) return this.t("music_saved_inactive");
+      if (key === "everywhere") key = "default";
+      if (key === "default" && ["wave", "favorites"].includes(values.default)) key = values.default;
+      if (data && values[key] !== "resume") {
+        if (this.servers.length !== 1) return this.t("offline");
+        if (values[`${key}_server`] !== this.servers[0].entry_id) return this.t("error_reselect_playlist");
+      }
+      return this.t("music_configured");
+    };
     line("review_context", mark(enabled && values.agent_context));
     if (enabled && values.agent_context && (!data || data.agent?.assist !== true || data.agent.ma_tools !== true || data.agent.ambiguous)) {
       list.append(el("li", this.t("music_review_agent_next")));
     }
-    line("review_wave", available(values.wave, true));
-    line("review_favorites", available(values.favorites, true));
-    line("review_default", available(values.default, values.default !== "resume"));
-    line("review_everywhere", available(values.everywhere, values.default !== "resume"));
+    for (const key of [...targets, "everywhere"]) line(`review_${key}`, available(key));
     const likes = enabled && values.like;
     const canLike = data?.speakers.some((s) => s.event && s.player);
     line("review_like", likes && data && !canLike ? this.t("offline") : mark(likes));

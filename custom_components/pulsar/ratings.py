@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntry, ConfigEntryState
+from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryState
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
@@ -43,10 +43,10 @@ def timestamp(state):
 
 
 class Ratings:
-    def __init__(self, music: "MusicSetup", entry: ConfigEntry):
+    def __init__(self, music: "MusicSetup"):
         self.music = music
         self.hass = music.hass
-        self.entry = entry
+        self.entry = music.entry
         self.busy = False
         self.until = 0.0
 
@@ -74,7 +74,7 @@ class Ratings:
             if state.attributes.get("event_type") != "like":
                 return
             now = monotonic()
-            if self.busy or now < self.until:
+            if self.busy or now < self.until or not self.music.current():
                 return
             stations = self.music.rating_stations()
             target = next((row for row in stations if row.event == state.entity_id), None)
@@ -148,11 +148,11 @@ class Ratings:
     async def handle(self, stations, target, binding, uri, context):
         try:
             liked = False
-            if uri:
+            if uri and self.music.current():
                 with suppress(HomeAssistantError, TimeoutError):
                     liked = await self.favorite(stations, target, binding, uri, context)
             source = entity_id(self.hass, binding)
-            if not source:
+            if not source or not self.music.current():
                 return
             target = next(
                 (row for row in self.music.rating_stations() if row.event == source), None
@@ -244,7 +244,8 @@ class Ratings:
             return False
         current = self.music.rating_stations()
         if (
-            entity_id(self.hass, binding) != target.event
+            not self.music.current()
+            or entity_id(self.hass, binding) != target.event
             or target not in current
             or self.leader(current, initial) != leader
             or self.playing(current) != playing
@@ -272,6 +273,6 @@ class Ratings:
         }
 
     async def feedback(self, row, action, context, **data):
-        if self.music.options.get("feedback") and (name := row.actions.get(action)):
+        if self.music.current() and self.music.options.get("feedback") and (name := row.actions.get(action)):
             with suppress(HomeAssistantError, TimeoutError):
                 await self.music.call("esphome", name, context, **data)

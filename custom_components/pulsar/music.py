@@ -34,7 +34,7 @@ class Music:
         )
         return (result or {}).get(player) or {}
 
-    async def resume(self, player, context) -> bool:
+    async def has_queue(self, player, context) -> bool:
         try:
             queue = await self.queue(player, context)
         except HomeAssistantError as exc:
@@ -42,10 +42,7 @@ class Music:
             if exc.translation_key != "no_active_queue":
                 raise
             return False
-        if not queue.get("current_item"):
-            return False
-        await self.call(MEDIA, "media_play", context, entity_id=player)
-        return True
+        return bool(queue.get("current_item"))
 
     async def start(self, player, uri, context):
         await self.call(
