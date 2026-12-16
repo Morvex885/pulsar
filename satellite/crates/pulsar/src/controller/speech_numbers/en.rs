@@ -197,7 +197,10 @@ fn clock(tokens: &[Token<'_>], i: usize) -> Option<(Clock, usize)> {
             Literal::Clock(Clock(hour, minute)) => (hour, minute),
             Literal::Scalar { digits, .. } if !follows_number() => {
                 // word теряет не только кавычки, но и знаки величин: «2%», «$2».
-                if token.raw.trim_matches(|c| "()[]{}«»“”‘’\"'".contains(c)) != digits {
+                let bare = token.raw.trim_matches(|c| "()[]{}«»“”‘’\"'".contains(c));
+                if bare.trim_start_matches(['~', '≈']) != digits
+                    || i > 0 && tokens[i - 1].raw.ends_with(['$', '€', '£', '₽', '¥', '₹'])
+                {
                     return None;
                 }
                 (literal.as_integer()?, 0)

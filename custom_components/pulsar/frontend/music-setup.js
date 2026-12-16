@@ -168,10 +168,8 @@ export class MusicSetup {
     return wrapper;
   }
 
-  set(key, value, server = this.servers.length === 1 ? this.servers[0].entry_id : null) {
-    if (targets.includes(key)) {
-      this.draft[`${key}_server`] = value && !defaults.includes(value) ? server : null;
-    }
+  set(key, value) {
+    if (targets.includes(key) && (!value || defaults.includes(value))) this.draft[`${key}_server`] = null;
     this.draft[key] = value;
     delete this.panel.errors[key];
     if (this.panel.errors.base === "multiple_servers") delete this.panel.errors.base;
@@ -336,6 +334,12 @@ export class MusicSetup {
     ));
   }
 
+  setUri(key, value, server) {
+    this.draft[`${key}_server`] = server;
+    this.set(key, value);
+    this.reconcileCommands();
+  }
+
   uriField(key) {
     const input = el("input");
     input.type = "text";
@@ -343,9 +347,14 @@ export class MusicSetup {
     input.spellcheck = false;
     input.placeholder = this.t("music_unset");
     input.value = this.draft[key] ?? "";
-    input.oninput = () => {
-      this.set(key, input.value.trim() || null);
-      this.reconcileCommands();
+    input.oninput = (event) => {
+      const value = input.value.trim() || null;
+      const pasted = event.inputType === "insertFromPaste" && event.data?.trim() === value;
+      if (!pasted && value === this.draft[key]) return;
+      const server = this.servers.length === 1 ? this.servers[0].entry_id : null;
+      // Правка пробелов или отмена ввода не переносит URI в другую библиотеку.
+      const owner = !pasted && value === this.saved?.[key] ? this.saved[`${key}_server`] : server;
+      this.setUri(key, value, owner);
       this.updateCommandControls(input.closest(".music-setup"));
     };
     const wrapper = this.field(key, `uri_${key}`, input, key === "default" ? "uri_help" : `help_${key}`);
@@ -496,8 +505,7 @@ export class MusicSetup {
     }
     for (const [index, { name, uri }] of s.items.entries()) {
       const pick = this.button("pick_playlist", () => {
-        this.set(s.target, uri, s.server);
-        this.reconcileCommands();
+        this.setUri(s.target, uri, s.server);
         this.stopSearch();
         this.panel.render();
         this.panel.page.querySelector(`#music-setup-field-uri_${s.target}`)?.focus();
