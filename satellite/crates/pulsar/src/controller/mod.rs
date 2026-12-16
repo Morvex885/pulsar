@@ -25,7 +25,7 @@ use pulsar_esphome::{ApiConfig, ApiEvent, ApiHandle, WakeWordInfo};
 use pulsar_hw::{InputEvent, InputHandle, LedsHandle, Rgb};
 use pulsar_lan::arbiter::{self, ArbiterEvent, ArbiterHandle};
 use pulsar_lan::mdns::{self, MdnsHandle, MdnsService};
-use pulsar_media::{Channel, Mixer, PlayId, PlayState, PlayerEvent, PlayerHandle};
+use pulsar_media::{Channel, Mixer, PlayId, PlayOutcome, PlayState, PlayerEvent, PlayerHandle};
 use pulsar_sendspin::{SendspinConfig, SendspinEvent, SendspinHandle};
 use pulsar_update::{Release, UpdateEvent, UpdaterHandle};
 use pulsar_zigbee::{ZigbeeConfig, ZigbeeEvent, ZigbeeHandle};
@@ -387,6 +387,13 @@ impl Controller {
             light_effects: strings(pulsar_hw::effect_names(model.led_layout)),
             clock_faces: with_none(strings(pulsar_clock::face_names())),
             music_styles: strings(pulsar_hw::music_styles()),
+            thinking_sounds: std::iter::once("Off".to_owned())
+                .chain(
+                    crate::settings::THINKING_SOUNDS
+                        .iter()
+                        .map(|(name, _)| (*name).to_owned()),
+                )
+                .collect(),
             case_colors: with_none(case_colors.clone()),
             clock_music_styles: strings(pulsar_clock::music_styles()),
             clock_formats: strings(pulsar_clock::time_formats()),
@@ -859,12 +866,19 @@ impl Controller {
                 }
                 self.publish_media();
             }
-            PlayerEvent::Done { id, ok } => {
+            PlayerEvent::Done { id, outcome } => {
+                if self
+                    .thinking
+                    .complete(id, outcome, self.st.thinking_sound, &mut self.timers)
+                {
+                    self.update_duck();
+                    return;
+                }
                 if self.music_play_id == Some(id) {
                     self.music_play_id = None;
                 }
                 if let Some(p) = self.pending.remove(&id) {
-                    self.play_done(p, ok);
+                    self.play_done(p, outcome == PlayOutcome::Played);
                 }
             }
         }

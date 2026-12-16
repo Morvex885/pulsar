@@ -48,6 +48,8 @@ pub struct ApiConfig {
     pub clock_faces: Vec<String>,
     /// Select «Music visualization» options.
     pub music_styles: Vec<String>,
+    /// Select «Thinking sound» options, "Off" first.
+    pub thinking_sounds: Vec<String>,
     /// Select «Case color» options, "None" first.
     pub case_colors: Vec<String>,
     /// Select «Clock music» options.
@@ -91,6 +93,7 @@ impl Default for ApiConfig {
             light_effects: Vec::new(),
             clock_faces: Vec::new(),
             music_styles: Vec::new(),
+            thinking_sounds: vec!["Off".into()],
             case_colors: Vec::new(),
             clock_music_styles: Vec::new(),
             clock_formats: Vec::new(),
@@ -282,7 +285,6 @@ pub enum SwitchId {
     ClockColonBlink = 10,
     /// Разрешает входящий A2DP; не отражает видимость окна сопряжения (`ApiConfig::bluetooth`).
     Bluetooth = 11,
-    ThinkingSound = 12,
 }
 
 #[repr(u32)]
@@ -364,6 +366,7 @@ pub enum SelectId {
     ClockMusic = 5,
     ClockFormat = 6,
     Language = 7,
+    ThinkingSound = 8,
 }
 
 #[repr(u32)]

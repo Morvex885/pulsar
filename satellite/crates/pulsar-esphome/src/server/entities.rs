@@ -58,11 +58,11 @@ pub(super) mod key {
     pub const SW_WAKE_SOUND: u32 = 39;
     pub const SW_CLOCK_COLON_BLINK: u32 = 40;
     pub const SW_BLUETOOTH: u32 = 41;
-    pub const SW_THINKING_SOUND: u32 = 45;
     pub const TEXT_BLUETOOTH: u32 = 42;
     pub const ACTION_BT: u32 = 43;
     pub const EVENT_VOICE_COMMAND: u32 = 44;
     pub const SELECT_LANGUAGE: u32 = 45;
+    pub const SELECT_THINKING_SOUND: u32 = 46;
 }
 
 /// aioesphomeapi VoiceAssistantFeature: voice assistant, API audio, timers, announce, start
@@ -142,7 +142,6 @@ pub(super) struct Cache {
     sw_nearest_answers: BoolState,
     sw_voice_indication: BoolState,
     sw_wake_sound: BoolState,
-    sw_thinking_sound: BoolState,
     sw_bluetooth: BoolState,
     bs_hw_mute: BoolState,
     update: UpdateState,
@@ -160,6 +159,7 @@ pub(super) struct Cache {
     zigbee_status: StrState,
     bt_status: StrState,
     music_viz: StrState,
+    thinking_sound: StrState,
     case_color: StrState,
     clock_music: StrState,
     clock_format: StrState,
@@ -185,7 +185,6 @@ impl Cache {
             sw_nearest_answers: BoolState::default(),
             sw_voice_indication: BoolState::default(),
             sw_wake_sound: BoolState::default(),
-            sw_thinking_sound: BoolState::default(),
             sw_bluetooth: BoolState::default(),
             bs_hw_mute: BoolState::default(),
             update: UpdateState::default(),
@@ -203,6 +202,7 @@ impl Cache {
             zigbee_status: StrState::default(),
             bt_status: StrState::default(),
             music_viz: StrState::default(),
+            thinking_sound: StrState::default(),
             case_color: StrState::default(),
             clock_music: StrState::default(),
             clock_format: StrState::default(),
@@ -297,8 +297,7 @@ impl Server {
             | SwitchId::AutoUpdate
             | SwitchId::NearestAnswers
             | SwitchId::VoiceIndication
-            | SwitchId::WakeSound
-            | SwitchId::ThinkingSound => true,
+            | SwitchId::WakeSound => true,
             SwitchId::Bluetooth => self.cfg.bluetooth,
         }
     }
@@ -405,13 +404,6 @@ impl Server {
             "mdi:volume-high",
             cfg,
         ));
-        out.push(switch(
-            "thinking_sound",
-            key::SW_THINKING_SOUND,
-            "Thinking sound",
-            "mdi:timer-sand",
-            cfg,
-        ));
         if self.cfg.bluetooth {
             out.push(switch(
                 "bluetooth",
@@ -487,6 +479,14 @@ impl Server {
             "Music visualization",
             "mdi:equalizer",
             &self.cfg.music_styles,
+            cfg,
+        ));
+        out.push(select(
+            "thinking_sound",
+            key::SELECT_THINKING_SOUND,
+            "Thinking sound",
+            "mdi:timer-sand",
+            &self.cfg.thinking_sounds,
             cfg,
         ));
         if self.cfg.case_colors.len() > 1 {
@@ -897,7 +897,6 @@ impl Server {
             c.bs_hw_mute,
         );
         let colon_blink = c.sw_clock_colon_blink;
-        let thinking_sound = c.sw_thinking_sound;
         let (lux, bri, scroll, speed) = (c.lux, c.clock_bri, c.clock_scroll, c.led_speed);
         self.send_media(to);
         self.send_bool(msg::SWITCH_STATE, key::SW_MICROPHONES, mic, to);
@@ -922,12 +921,6 @@ impl Server {
         self.send_bool(msg::SWITCH_STATE, key::SW_NEAREST_ANSWERS, nearest, to);
         self.send_bool(msg::SWITCH_STATE, key::SW_VOICE_INDICATION, voice, to);
         self.send_bool(msg::SWITCH_STATE, key::SW_WAKE_SOUND, wake_sound, to);
-        self.send_bool(
-            msg::SWITCH_STATE,
-            key::SW_THINKING_SOUND,
-            thinking_sound,
-            to,
-        );
         if self.cfg.bluetooth {
             self.send_bool(msg::SWITCH_STATE, key::SW_BLUETOOTH, bt, to);
         }
@@ -987,6 +980,12 @@ impl Server {
             msg::SELECT_STATE,
             key::SELECT_MUSIC_VIZ,
             |c| &c.music_viz,
+            to,
+        );
+        self.send_cached_str(
+            msg::SELECT_STATE,
+            key::SELECT_THINKING_SOUND,
+            |c| &c.thinking_sound,
             to,
         );
         if self.cfg.case_colors.len() > 1 {
@@ -1114,7 +1113,6 @@ impl Server {
                         (&mut c.sw_voice_indication, key::SW_VOICE_INDICATION)
                     }
                     SwitchId::WakeSound => (&mut c.sw_wake_sound, key::SW_WAKE_SOUND),
-                    SwitchId::ThinkingSound => (&mut c.sw_thinking_sound, key::SW_THINKING_SOUND),
                     SwitchId::Bluetooth => (&mut c.sw_bluetooth, key::SW_BLUETOOTH),
                 };
                 *s = BoolState { has: true, v };
@@ -1201,6 +1199,7 @@ impl Server {
                     SelectId::ClockFace => key::SELECT_CLOCK_FACE,
                     SelectId::ZigbeeMode => key::SELECT_ZIGBEE_MODE,
                     SelectId::MusicViz => key::SELECT_MUSIC_VIZ,
+                    SelectId::ThinkingSound => key::SELECT_THINKING_SOUND,
                     SelectId::CaseColor => key::SELECT_CASE_COLOR,
                     SelectId::ClockMusic => key::SELECT_CLOCK_MUSIC,
                     SelectId::ClockFormat => key::SELECT_CLOCK_FORMAT,
@@ -1220,6 +1219,7 @@ impl Server {
                     SelectId::ClockFace => &mut c.clock_face,
                     SelectId::ZigbeeMode => &mut c.zigbee_mode,
                     SelectId::MusicViz => &mut c.music_viz,
+                    SelectId::ThinkingSound => &mut c.thinking_sound,
                     SelectId::CaseColor => &mut c.case_color,
                     SelectId::ClockMusic => &mut c.clock_music,
                     SelectId::ClockFormat => &mut c.clock_format,

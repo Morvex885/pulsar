@@ -80,9 +80,19 @@ impl PlayState {
     }
 }
 
-/// Identifies one `play()` call; its [`PlayerEvent::Done`] carries it.
+/// Identifies one playback request; its [`PlayerEvent::Done`] carries it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct PlayId(pub u64);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlayOutcome {
+    /// Every URL played to its end.
+    Played,
+    /// The request was stopped or replaced.
+    Interrupted,
+    /// A URL could not play to its end, or no playable list was available.
+    Failed,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PlayerEvent {
@@ -96,15 +106,12 @@ pub enum PlayerEvent {
     Started {
         id: PlayId,
     },
-    /// Exactly once per `play()`: ok = every url played to its end. A list cut short by `stop()`
-    /// or by a later `play()` on the same channel gets ok = false, sent by that call itself (so
-    /// it precedes anything the new playback reports). Intended difference from C++: a list that
-    /// already ended on the GLib thread before that `stop()` / `play()` gets its actual ok (C++
-    /// re-checked on the Loop and reported false), so ok = true can arrive for a list the
-    /// caller has meanwhile replaced; callers match the id against what is current.
+    /// Exactly once per accepted playback request. A stop or replacement reports
+    /// `Interrupted` before the new playback reports anything. If the GLib thread already
+    /// completed the list, its actual outcome stands; callers match the id to their current request.
     Done {
         id: PlayId,
-        ok: bool,
+        outcome: PlayOutcome,
     },
 }
 
@@ -323,7 +330,7 @@ impl Shared {
     }
 
     /// Caller side: `new` (a play()) or nothing (stop()) replaces the list whose Done is owed,
-    /// which gets Done(false) now.
+    /// which is reported as interrupted now.
     fn supersede(&self, ch: Channel, new: Option<PlayId>) {
         let mut p = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         let new = new.map(|id| PendingPlay {
@@ -337,7 +344,7 @@ impl Shared {
         if let Some(old) = std::mem::replace(&mut p[ch.index()], new) {
             self.send(PlayerEvent::Done {
                 id: old.id,
-                ok: false,
+                outcome: PlayOutcome::Interrupted,
             });
         }
     }
@@ -365,20 +372,22 @@ impl Shared {
         let music = &mut pending[Channel::Music.index()];
         let id = music.as_ref().filter(|play| play.order < order)?.id;
         *music = None;
-        self.send(PlayerEvent::Done { id, ok: false });
+        self.send(PlayerEvent::Done {
+            id,
+            outcome: PlayOutcome::Interrupted,
+        });
         Some(id)
     }
 
-    /// Delivers the result of list `id` unless a later play() / stop() superseded it meanwhile
-    /// (that call already delivered false).
-    fn complete(&self, ch: Channel, id: PlayId, ok: bool) -> bool {
+    /// Delivers the outcome of list `id` only if its Done is still owed.
+    fn complete(&self, ch: Channel, id: PlayId, outcome: PlayOutcome) -> bool {
         let mut p = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         let slot = &mut p[ch.index()];
         if slot.as_ref().is_none_or(|play| play.id != id) {
             return false;
         }
         *slot = None;
-        self.send(PlayerEvent::Done { id, ok });
+        self.send(PlayerEvent::Done { id, outcome });
         true
     }
 }
@@ -509,7 +518,12 @@ impl Machine {
     fn finish(&mut self, ch: Channel, ok: bool) {
         self.halt(ch, !ok);
         let item = self.chans[ch.index()].item;
-        self.shared.complete(ch, item, ok);
+        let outcome = if ok {
+            PlayOutcome::Played
+        } else {
+            PlayOutcome::Failed
+        };
+        self.shared.complete(ch, item, outcome);
     }
 
     // Every (re)start passes through NULL: GstPipeline's auto-flush-bus (on by default) drops
@@ -784,7 +798,7 @@ impl Machine {
     fn play(&mut self, ch: Channel, id: PlayId, urls: Vec<String>) {
         if urls.is_empty() {
             self.halt(ch, true);
-            self.shared.complete(ch, id, false);
+            self.shared.complete(ch, id, PlayOutcome::Failed);
             return;
         }
         self.cancel_retry(ch);
@@ -1097,7 +1111,7 @@ fn start(shared: &Arc<Shared>, model: &'static Model) -> Option<GlibThread> {
 struct Inner {
     shared: Arc<Shared>,
     next_id: Cell<u64>,
-    /// None: degraded (init failed), every play() is Done(false) at once.
+    /// None: degraded (init failed), ordinary play() reports Failed at once.
     exec: Option<Box<dyn Exec>>,
 }
 
@@ -1108,8 +1122,8 @@ pub struct PlayerHandle {
 }
 
 /// Starts the player on the model's ALSA PCM (`Model::playback_pcm`) with its output gates. A
-/// failed dlopen / gst_init is logged and gives a degraded handle: every
-/// play() ends with Done(false) at once and state() stays Idle.
+/// failed dlopen / gst_init is logged and gives a degraded handle: ordinary play() reports
+/// `Failed` at once, idle announcements are rejected, and state() stays Idle.
 pub fn spawn(model: &'static Model) -> (PlayerHandle, UnboundedReceiver<PlayerEvent>) {
     let (tx, rx) = unbounded_channel();
     let shared = Arc::new(Shared::new(tx));
@@ -1139,16 +1153,21 @@ impl PlayerHandle {
         }
     }
 
+    fn next_play_id(&self) -> PlayId {
+        let id = PlayId(self.inner.next_id.get());
+        self.inner.next_id.set(id.0 + 1);
+        id
+    }
+
     /// Plays urls sequentially (http(s)://, file://, or an absolute path), replacing the
     /// channel's current playback. MUSIC retries an http(s) url that fails for network reasons
     /// (3 times, 1/2/4 s apart, resuming at the position reached) before moving on; local files
     /// and ANNOUNCE fail at once.
     pub fn play(&self, ch: Channel, urls: Vec<String>) -> PlayId {
-        let id = PlayId(self.inner.next_id.get());
-        self.inner.next_id.set(id.0 + 1);
+        let id = self.next_play_id();
         self.inner.shared.supersede(ch, Some(id));
         if self.inner.exec.is_none() {
-            self.inner.shared.complete(ch, id, false);
+            self.inner.shared.complete(ch, id, PlayOutcome::Failed);
         }
         self.invoke(move |m| m.play(ch, id, urls));
         id
@@ -1157,22 +1176,45 @@ impl PlayerHandle {
     /// Фоновый сигнал не должен заменять звуки с более высоким приоритетом, включая те,
     /// которые ещё стоят в очереди GLib и не успели сменить публичное состояние канала.
     pub fn play_idle_announce(&self, url: String) -> Option<PlayId> {
-        let pending = self
-            .inner
-            .shared
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if pending[Channel::Announce.index()].is_some() {
-            return None;
-        }
-        drop(pending);
-        Some(self.play(Channel::Announce, vec![url]))
+        self.inner.exec.as_ref()?;
+        let ch = Channel::Announce;
+        let id = {
+            let mut pending = self
+                .inner
+                .shared
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let slot = &mut pending[ch.index()];
+            if slot.is_some() {
+                return None;
+            }
+            let id = self.next_play_id();
+            *slot = Some(PendingPlay { id, order: 0 });
+            id
+        };
+        self.invoke(move |m| {
+            let still_pending = m
+                .shared
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)[ch.index()]
+            .as_ref()
+            .is_some_and(|play| play.id == id);
+            if still_pending {
+                m.play(ch, id, vec![url]);
+            }
+        });
+        Some(id)
     }
 
     /// Отмена сигнала не должна обрывать объявление или ответ, занявший канал после него.
     pub fn stop_announce(&self, id: PlayId) {
-        if self.inner.shared.complete(Channel::Announce, id, false) {
+        if self
+            .inner
+            .shared
+            .complete(Channel::Announce, id, PlayOutcome::Interrupted)
+        {
             self.invoke(move |m| {
                 if m.chans[Channel::Announce.index()].item == id {
                     m.stop(Channel::Announce);
@@ -1224,6 +1266,7 @@ mod tests {
     use super::*;
 
     use Channel::{Announce, Music};
+    use PlayOutcome::{Failed as PlayFailed, Interrupted, Played};
     use PlayState::{Error as Failed, Idle, Loading, Paused, Playing};
     use PlayerEvent::{Done, MusicStarted, Started, State};
 
@@ -1580,7 +1623,16 @@ mod tests {
         assert_eq!(r.h.state(Music), Playing);
         r.msg(Music, Msg::Eos);
         assert_eq!(r.calls(), ["ch0 Null"]);
-        assert_eq!(r.events(), [State(Music, Idle), Done { id, ok: true }]);
+        assert_eq!(
+            r.events(),
+            [
+                State(Music, Idle),
+                Done {
+                    id,
+                    outcome: Played
+                }
+            ]
+        );
         // Messages of an idle channel are ignored.
         r.msg(Music, Msg::Eos);
         assert!(r.events().is_empty());
@@ -1610,7 +1662,16 @@ mod tests {
         let newer = pulsar_core::audio_start_order();
         assert_eq!(r.h.stop_music_before(newer), Some(id));
         r.pump();
-        assert_eq!(r.events(), [Done { id, ok: false }, State(Music, Idle)]);
+        assert_eq!(
+            r.events(),
+            [
+                Done {
+                    id,
+                    outcome: Interrupted
+                },
+                State(Music, Idle)
+            ]
+        );
     }
 
     #[test]
@@ -1625,7 +1686,13 @@ mod tests {
 
         assert_eq!(r.h.state(Music), Playing);
         assert_eq!(r.h.stop_music_before(other), None);
-        assert_eq!(r.events(), [Done { id: old, ok: false }]);
+        assert_eq!(
+            r.events(),
+            [Done {
+                id: old,
+                outcome: Interrupted
+            }]
+        );
         r.pump();
         assert_eq!(r.events(), [State(Music, Loading)]);
 
@@ -1636,7 +1703,10 @@ mod tests {
         assert_eq!(
             r.events(),
             [
-                Done { id: new, ok: false },
+                Done {
+                    id: new,
+                    outcome: Interrupted
+                },
                 State(Music, Playing),
                 State(Music, Idle),
             ]
@@ -1655,7 +1725,10 @@ mod tests {
                 State(Music, Loading),
                 State(Music, Failed),
                 State(Music, Idle),
-                Done { id, ok: false }
+                Done {
+                    id,
+                    outcome: PlayFailed
+                }
             ]
         );
     }
@@ -1717,39 +1790,103 @@ mod tests {
             [
                 State(Announce, Failed),
                 State(Announce, Idle),
-                Done { id, ok: false }
+                Done {
+                    id,
+                    outcome: PlayFailed
+                }
             ]
         );
     }
 
     #[test]
-    fn idle_announce_cannot_replace_or_stop_new_playback() {
-        let r = Rig::new();
+    fn idle_announce_stopped_before_pump_never_opens_the_uri() {
+        let mut r = Rig::new();
         let cue = r.h.play_idle_announce("/thinking.wav".into()).unwrap();
-        assert!(r.h.play_idle_announce("/extra.wav".into()).is_none());
-        r.h.play(Announce, urls(&["/answer.wav"]));
         r.h.stop_announce(cue);
-        assert!(r.h.play_idle_announce("/extra.wav".into()).is_none());
         r.pump();
-        let calls = r.calls();
-        assert!(
-            calls
-                .iter()
-                .any(|call| call == "ch1 uri file:///answer.wav")
+        assert!(r.calls().is_empty());
+        assert_eq!(
+            r.events(),
+            [Done {
+                id: cue,
+                outcome: Interrupted
+            }]
         );
-        assert!(!calls.iter().any(|call| call.contains("extra.wav")));
-        assert_eq!(calls.last().map(String::as_str), Some("ch1 Playing"));
     }
 
     #[test]
-    fn current_idle_announce_can_be_stopped() {
-        let r = Rig::new();
+    fn queued_idle_announce_yields_to_answer_and_cannot_stop_it() {
+        let mut r = Rig::new();
+        let cue = r.h.play_idle_announce("/thinking.wav".into()).unwrap();
+        assert!(r.h.play_idle_announce("/extra.wav".into()).is_none());
+        let answer = r.h.play(Announce, urls(&["/answer.wav"]));
+        assert!(r.h.play_idle_announce("/extra.wav".into()).is_none());
+        r.pump();
+        assert_eq!(
+            r.calls(),
+            [
+                "ch1 Null",
+                "out flush",
+                "ch1 uri file:///answer.wav",
+                "out begin 1",
+                "ch1 Playing",
+            ]
+        );
+        assert_eq!(
+            r.events(),
+            [
+                Done {
+                    id: cue,
+                    outcome: Interrupted
+                },
+                State(Announce, Loading)
+            ]
+        );
+        r.out(OutEvent::Started(1));
+        r.h.stop_announce(cue);
+        r.pump();
+        assert!(r.calls().is_empty());
+        r.msg(Announce, Msg::Eos);
+        r.out(OutEvent::PlayedOut(1));
+        assert_eq!(
+            r.events(),
+            [
+                State(Announce, Playing),
+                Started { id: answer },
+                State(Announce, Idle),
+                Done {
+                    id: answer,
+                    outcome: Played
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn stopping_active_idle_announce_flushes_output_and_reports_interruption_once() {
+        let mut r = Rig::new();
+        // Music makes the cue's PlayId differ from its output generation.
+        r.h.play(Music, urls(&["/music.mp3"]));
         let cue = r.h.play_idle_announce("/thinking.wav".into()).unwrap();
         r.pump();
+        r.out(OutEvent::Started(1));
         r.calls();
+        r.events();
+
         r.h.stop_announce(cue);
         r.pump();
         assert_eq!(r.calls(), ["ch1 Null", "out flush"]);
+        r.out(OutEvent::Failed(1));
+        assert_eq!(
+            r.events(),
+            [
+                Done {
+                    id: cue,
+                    outcome: Interrupted
+                },
+                State(Announce, Idle)
+            ]
+        );
     }
 
     #[test]
@@ -1765,7 +1902,13 @@ mod tests {
         assert_eq!(r.events(), [State(Announce, Loading)]);
         let b = r.h.play(Announce, urls(&["/b.wav"]));
         r.pump();
-        assert_eq!(r.events(), [Done { id: a, ok: false }]);
+        assert_eq!(
+            r.events(),
+            [Done {
+                id: a,
+                outcome: Interrupted
+            }]
+        );
         r.calls();
         r.out(OutEvent::Started(1));
         r.out(OutEvent::PlayedOut(1));
@@ -1781,7 +1924,10 @@ mod tests {
             [
                 State(Announce, Failed),
                 State(Announce, Idle),
-                Done { id: b, ok: false }
+                Done {
+                    id: b,
+                    outcome: PlayFailed
+                }
             ]
         );
         // After the list ended, a late event of its item changes nothing.
@@ -1806,7 +1952,7 @@ mod tests {
     }
 
     #[test]
-    fn replacing_play_delivers_false_once_before_the_new_list_reports() {
+    fn replacing_play_reports_interruption_once_before_the_new_list_reports() {
         let mut r = Rig::new();
         let a = r.h.play(Music, urls(&["/a.mp3"]));
         r.pump();
@@ -1815,7 +1961,13 @@ mod tests {
         let b = r.h.play(Music, urls(&["/b.mp3"]));
         assert_eq!(b, PlayId(2));
         // Queued by play() itself; the state still shows the old playback.
-        assert_eq!(r.events(), [Done { id: a, ok: false }]);
+        assert_eq!(
+            r.events(),
+            [Done {
+                id: a,
+                outcome: Interrupted
+            }]
+        );
         assert_eq!(r.h.state(Music), Playing);
         r.pump();
         assert_eq!(r.events(), [State(Music, Loading)]);
@@ -1826,7 +1978,7 @@ mod tests {
             [
                 MusicStarted { id: started, .. },
                 State(Music, Idle),
-                Done { id: ended, ok: true }
+                Done { id: ended, outcome: Played }
             ] if *started == b && *ended == b
         ));
     }
@@ -1844,17 +1996,29 @@ mod tests {
             r.events(),
             [
                 State(Music, Loading),
-                Done { id: a, ok: false },
+                Done {
+                    id: a,
+                    outcome: Interrupted
+                },
                 State(Music, Idle),
                 State(Music, Loading)
             ]
         );
         r.msg(Music, Msg::Eos);
-        assert_eq!(r.events(), [State(Music, Idle), Done { id: b, ok: true }]);
+        assert_eq!(
+            r.events(),
+            [
+                State(Music, Idle),
+                Done {
+                    id: b,
+                    outcome: Played
+                }
+            ]
+        );
     }
 
     #[test]
-    fn stop_delivers_false_once() {
+    fn stop_reports_interruption_once() {
         let mut r = Rig::new();
         // Nothing owed, nothing playing: no event.
         r.h.stop(Music);
@@ -1866,7 +2030,13 @@ mod tests {
         r.events();
         r.calls();
         r.h.stop(Music);
-        assert_eq!(r.events(), [Done { id: a, ok: false }]);
+        assert_eq!(
+            r.events(),
+            [Done {
+                id: a,
+                outcome: Interrupted
+            }]
+        );
         assert_eq!(r.h.state(Music), Playing);
         r.pump();
         assert_eq!(r.calls(), ["ch0 Null"]);
@@ -1887,7 +2057,10 @@ mod tests {
             [
                 State(Announce, Failed),
                 State(Announce, Idle),
-                Done { id, ok: false }
+                Done {
+                    id,
+                    outcome: PlayFailed
+                }
             ]
         );
     }
@@ -1944,7 +2117,16 @@ mod tests {
         r.pump();
         r.state_changed(Music, GstState::Playing);
         assert_eq!(r.calls(), ["ch0 Null"]);
-        assert_eq!(r.events(), [Done { id, ok: false }, State(Music, Idle)]);
+        assert_eq!(
+            r.events(),
+            [
+                Done {
+                    id,
+                    outcome: Interrupted
+                },
+                State(Music, Idle)
+            ]
+        );
     }
 
     #[test]
@@ -2049,7 +2231,10 @@ mod tests {
                 State(Music, Loading),
                 State(Music, Failed),
                 State(Music, Idle),
-                Done { id, ok: false }
+                Done {
+                    id,
+                    outcome: PlayFailed
+                }
             ]
         );
     }
@@ -2088,7 +2273,16 @@ mod tests {
         r.h.stop(Music);
         r.pump();
         assert!(r.timers().is_empty());
-        assert_eq!(r.events(), [Done { id, ok: false }, State(Music, Idle)]);
+        assert_eq!(
+            r.events(),
+            [
+                Done {
+                    id,
+                    outcome: Interrupted
+                },
+                State(Music, Idle)
+            ]
+        );
     }
 
     #[test]
@@ -2110,14 +2304,23 @@ mod tests {
                 State(Music, Loading),
                 State(Music, Failed),
                 State(Music, Idle),
-                Done { id, ok: false }
+                Done {
+                    id,
+                    outcome: PlayFailed
+                }
             ]
         );
         let id = r.h.play(Music, urls(&["/data/a.mp3"]));
         r.pump();
         r.msg(Music, Msg::Error(err(None, Some((7, 5)))));
         assert!(r.timers().is_empty());
-        assert_eq!(r.events().last(), Some(&Done { id, ok: false }));
+        assert_eq!(
+            r.events().last(),
+            Some(&Done {
+                id,
+                outcome: PlayFailed
+            })
+        );
     }
 
     #[test]
@@ -2144,7 +2347,10 @@ mod tests {
                 State(Music, Loading),
                 State(Music, Failed),
                 State(Music, Idle),
-                Done { id, ok: false }
+                Done {
+                    id,
+                    outcome: PlayFailed
+                }
             ]
         );
     }
@@ -2200,18 +2406,31 @@ mod tests {
     }
 
     #[test]
-    fn degraded_player_fails_every_play_at_once() {
-        // No firmware GStreamer on the host: spawn() gives the degraded handle.
-        let model = pulsar_core::model::model_from_compatible(b"yandex,cucumber\0").unwrap();
-        let (h, mut rx) = spawn(model);
+    fn degraded_player_rejects_idle_announce_and_fails_ordinary_play_at_once() {
+        let (tx, mut rx) = unbounded_channel();
+        let h = PlayerHandle::new(Arc::new(Shared::new(tx)), None);
         let a = h.play(Music, urls(&["/a.mp3"]));
-        assert_eq!(rx.try_recv().unwrap(), Done { id: a, ok: false });
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Done {
+                id: a,
+                outcome: PlayFailed
+            }
+        );
         h.pause(Music);
         h.stop(Music);
         h.set_channel_gain(Music, 0.5);
+        assert!(h.play_idle_announce("/thinking.wav".into()).is_none());
+        assert!(rx.try_recv().is_err());
         let b = h.play(Announce, Vec::new());
         assert_eq!(b, PlayId(2));
-        assert_eq!(rx.try_recv().unwrap(), Done { id: b, ok: false });
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Done {
+                id: b,
+                outcome: PlayFailed
+            }
+        );
         assert!(rx.try_recv().is_err());
         assert_eq!(h.state(Music), Idle);
         assert_eq!(h.state(Announce), Idle);

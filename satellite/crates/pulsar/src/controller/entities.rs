@@ -79,7 +79,6 @@ impl Controller {
         api.publish_switch(SwitchId::NearestAnswers, self.st.nearest_answers);
         api.publish_switch(SwitchId::VoiceIndication, self.st.voice_indication);
         api.publish_switch(SwitchId::WakeSound, self.st.wake_sound);
-        api.publish_switch(SwitchId::ThinkingSound, self.st.thinking_sound);
         self.publish_update();
         let api = &self.api;
         api.publish_binary_sensor(BinarySensorId::HwMicMute, self.hw_mic_muted);
@@ -98,6 +97,7 @@ impl Controller {
         );
         api.publish_number(NumberId::MicGain, self.st.mic_gain_db as f32);
         api.publish_select(SelectId::MusicViz, &self.st.music_viz);
+        api.publish_select(SelectId::ThinkingSound, self.st.thinking_sound_label());
         api.publish_select(SelectId::ClockMusic, &self.st.clock_music);
         api.publish_select(SelectId::ClockFormat, &self.st.clock_format);
         api.publish_select(SelectId::Language, self.st.language.label());
@@ -189,12 +189,6 @@ impl Controller {
                 self.clock.set_colon_blink(state);
             }
             SwitchId::WakeSound => self.st.wake_sound = state,
-            SwitchId::ThinkingSound => {
-                self.st.thinking_sound = state;
-                if !state {
-                    self.stop_thinking_sound();
-                }
-            }
             SwitchId::ClockSpokenNumbers => {
                 self.st.clock_spoken_numbers = state;
                 if !state {
@@ -337,6 +331,13 @@ impl Controller {
                 let _ = self.persist_now();
                 self.api.publish_select(id, pulsar_zigbee::role(role).label);
                 self.exit = Some(ExitReason::ZigbeeRoleChanged);
+            }
+            SelectId::ThinkingSound => {
+                if self.st.set_thinking_sound(&option) {
+                    self.thinking_sound_changed();
+                    self.persist();
+                }
+                self.api.publish_select(id, self.st.thinking_sound_label());
             }
             SelectId::MusicViz => {
                 self.leds.set_music_style(option.clone());

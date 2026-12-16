@@ -18,7 +18,7 @@ impl Controller {
             self.announcing,
             self.timer_ringing,
             self.closing_earcon,
-        );
+        ) || self.thinking.is_playing();
         if want == self.ducked {
             return;
         }
@@ -87,6 +87,9 @@ impl Controller {
 
     pub(super) fn set_muted(&mut self, m: bool) {
         self.st.muted = m;
+        if m {
+            self.interrupt_thinking_cue();
+        }
         self.mixer.set_muted(m);
         self.apply_gains();
         if let Some(ss) = &self.sendspin {

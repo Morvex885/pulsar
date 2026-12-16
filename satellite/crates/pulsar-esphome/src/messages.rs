@@ -83,6 +83,7 @@ pulsar_core::messages! {
     select_clock_format { Ru => "Формат часов", En => "clock format" }
     select_language { Ru => "Язык", En => "language" }
     select_music_viz { Ru => "Визуализация музыки", En => "music visualization" }
+    select_thinking_sound { Ru => "Звук ожидания", En => "thinking sound" }
     select_case_color { Ru => "Цвет корпуса", En => "case color" }
     select_clock_face { Ru => "Циферблат", En => "clock face" }
     bad_action(key: u32, args: usize) { Ru => "api: неверный вызов действия: ключ {key}, аргументов {args}", En => "api: bad action call key={key} args={args}" }

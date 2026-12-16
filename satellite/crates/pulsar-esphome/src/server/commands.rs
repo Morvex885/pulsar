@@ -251,7 +251,6 @@ impl Server {
             key::SW_NEAREST_ANSWERS => SwitchId::NearestAnswers,
             key::SW_VOICE_INDICATION => SwitchId::VoiceIndication,
             key::SW_WAKE_SOUND => SwitchId::WakeSound,
-            key::SW_THINKING_SOUND => SwitchId::ThinkingSound,
             key::SW_CLOCK_COLON_BLINK => SwitchId::ClockColonBlink,
             key::SW_BLUETOOTH => SwitchId::Bluetooth,
             _ => return,
@@ -356,6 +355,11 @@ impl Server {
                 SelectId::MusicViz,
                 &self.cfg.music_styles,
                 m::select_music_viz,
+            ),
+            key::SELECT_THINKING_SOUND => (
+                SelectId::ThinkingSound,
+                &self.cfg.thinking_sounds,
+                m::select_thinking_sound,
             ),
             key::SELECT_CASE_COLOR => (
                 SelectId::CaseColor,

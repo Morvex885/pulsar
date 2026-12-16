@@ -310,6 +310,7 @@ async fn run(port: u16, name: String, run_s: i64, key_path: Option<PathBuf>) -> 
         light_effects: strings(&["Rainbow", "Pulse"]),
         clock_faces: strings(&["None", "Smiley"]),
         music_styles: strings(&["Off", "All styles", "Spectrum"]),
+        thinking_sounds: strings(&["Off", "Wood", "Drop"]),
         case_colors: strings(&["None", "blue"]),
         clock_music_styles: strings(&["Off", "Levels"]),
         clock_formats: strings(&["24h", "12h"]),
@@ -337,6 +338,7 @@ async fn run(port: u16, name: String, run_s: i64, key_path: Option<PathBuf>) -> 
     api.publish_switch(SwitchId::VoiceIndication, true);
     api.publish_number(NumberId::LedSpeed, 1.0);
     api.publish_select(SelectId::MusicViz, "All styles");
+    api.publish_select(SelectId::ThinkingSound, "Off");
     api.publish_select(SelectId::CaseColor, "None");
     api.publish_select(SelectId::ClockMusic, "Off");
     api.publish_select(SelectId::ClockFormat, "24h");

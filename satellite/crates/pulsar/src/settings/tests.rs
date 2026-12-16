@@ -6,6 +6,7 @@
 // `command_start_offset_ms` (0); `clock_spoken_numbers` (0); `mic_gain_db` (0);
 // `wake_sound` (1); `clock_colon_blink` (1); `bluetooth_enabled` (0); `language` (ru). `wake_preroll` (бывший
 // переключатель) больше не пишется и не читается; в load_odd.in остался как неизвестный ключ.
+// `thinking_sound` хранится как метка звука (по умолчанию `Off`).
 // В load_edge.in нет выбранной фразы: в load_edge.out больше нет строки `wake_word=alisa`.
 
 use super::*;
@@ -27,13 +28,58 @@ fn bluetooth_persists_permission_and_rejects_invalid_values() {
     assert!(!restored.bluetooth_enabled);
 }
 
+#[test]
+fn thinking_sound_labels_roundtrip() {
+    let labels = ["Original", "Knock", "Bamboo", "Radar", "Pixel", "Rise"];
+    assert!(THINKING_SOUNDS.iter().map(|&(label, _)| label).eq(labels));
+
+    let mut settings = Settings::default();
+    assert_eq!(settings.thinking_sound_label(), "Off");
+    for label in labels.into_iter().chain(["Off"]) {
+        assert!(settings.set_thinking_sound(label), "{label}");
+        assert!(!settings.set_thinking_sound(label), "{label}");
+        let saved = settings.serialize();
+        let entry = format!("thinking_sound={label}");
+        assert!(saved.lines().any(|line| line == entry), "{saved}");
+        let mut restored = Settings::default();
+        restored.parse(saved.as_bytes());
+        assert_eq!(restored.thinking_sound_label(), label);
+    }
+}
+
+#[test]
+fn thinking_sound_loads_legacy_values_and_defaults_to_off() {
+    let mut settings = Settings::default();
+    for (input, expected) in [
+        ("volume=0.3\n", "Off"),
+        ("thinking_sound=unknown\n", "Off"),
+        ("thinking_sound=0\n", "Off"),
+        ("thinking_sound=1\n", "Original"),
+        ("thinking_sound=Radar\nthinking_sound=radar\n", "Off"),
+    ] {
+        assert!(settings.set_thinking_sound("Knock"));
+        settings.parse(input.as_bytes());
+        assert_eq!(settings.thinking_sound_label(), expected, "{input}");
+    }
+}
+
+#[test]
+fn thinking_sound_rejects_unknown_command_labels() {
+    let mut settings = Settings::default();
+    assert!(settings.set_thinking_sound("Radar"));
+    for label in ["unknown", "radar", "0", "1"] {
+        assert!(!settings.set_thinking_sound(label));
+        assert_eq!(settings.thinking_sound_label(), "Radar");
+    }
+}
+
 /// As the harness read its arguments (strtof).
 fn f(s: &str) -> f32 {
     parse_f32_prefix(s)
 }
 
 fn values() -> Settings {
-    Settings {
+    let mut settings = Settings {
         has_wake_word: true,
         volume: f("0.30000001"),
         volume_legacy: f("0.123456789"),
@@ -57,7 +103,9 @@ fn values() -> Settings {
         mic_muted: false,
         clock_on: true,
         ..Settings::default()
-    }
+    };
+    settings.set_thinking_sound("Bamboo");
+    settings
 }
 
 #[test]

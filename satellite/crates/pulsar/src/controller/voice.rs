@@ -144,6 +144,7 @@ impl Controller {
         if matches!(self.phase, Phase::Listening | Phase::Processing) || self.arbitrating {
             return;
         }
+        self.interrupt_thinking_cue();
         let voice = self.api.voice_subscribed();
         self.bt_voice_until_ms = 0;
         // Станция, проигравшая прошлый арбитраж, может ответить на новый wake.
@@ -481,8 +482,8 @@ impl Controller {
             return;
         }
         // Сам ответ заменит сигнал в ANNOUNCE, включая PCM, уже поставленный в очередь.
-        self.timers.cancel(Tk::ThinkingCue);
-        self.thinking.clear_playback();
+        self.thinking.disarm(&mut self.timers);
+        self.update_duck();
         self.tts_played = true;
         self.phase = Phase::Speaking;
         self.update_ui();
