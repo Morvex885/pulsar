@@ -12,7 +12,7 @@ from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
-from .language import language_code, message
+from .language import PACKS, language_code, message
 
 
 async def async_can_read(
@@ -55,7 +55,7 @@ def register(
     hass: HomeAssistant,
     entry: ConfigEntry,
     skills: Iterable[tuple[dict[str, dict[str, list[str]]], Handler]],
-) -> None:
+) -> Callable[[], None] | None:
     routes = {}
     for languages, handler in skills:
         for language, groups in languages.items():
@@ -65,7 +65,7 @@ def register(
                     if routes.setdefault(phrase, route) != route:
                         raise ValueError(message(hass, "duplicate_sentence", phrase=phrase))
     if not routes:
-        return
+        return None
     registry = er.async_get(hass)
     runtime = entry.runtime_data
     # В HA 2026.12 второе совпадение одного триггера прекращает поиск автоматизаций.
@@ -89,12 +89,13 @@ def register(
         )
 
     async def trigger(user_input, result):
-        if not current():
-            return None
         phrase = result.intent_sentence.text
         if preferred and phrase.startswith("{q}") and recognize(user_input.text, preferred):
             return None
         phrase_language, group, handler = routes[phrase]
+        language = language_code(user_input.language, phrase_language)
+        if not current():
+            return PACKS[language].REQUEST_INTERRUPTED
         details = {
             name: {
                 "name": name,
@@ -111,7 +112,7 @@ def register(
             {
                 "id": group,
                 "phrase_language": phrase_language,
-                "language": language_code(user_input.language, phrase_language),
+                "language": language,
                 "platform": "conversation",
                 "sentence": user_input.text,
                 "details": details,
@@ -124,10 +125,16 @@ def register(
             },
             user_input.context,
         )
-        # Снятие триггера при выгрузке не отменяет уже начатый запрос.
-        return answer if current() else None
+        # После выгрузки нельзя отдавать старый ответ, а None для HA означает «Готово».
+        return answer if current() else PACKS[language].REQUEST_INTERRUPTED
 
     manager = get_agent_manager(hass)
-    for phrases in (prefixes, others):
-        if phrases:
-            entry.async_on_unload(manager.register_trigger(phrases, trigger))
+    subscriptions = [
+        manager.register_trigger(phrases, trigger) for phrases in (prefixes, others) if phrases
+    ]
+
+    def unsubscribe():
+        for remove in subscriptions:
+            remove()
+
+    return unsubscribe

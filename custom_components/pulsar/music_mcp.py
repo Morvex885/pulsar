@@ -2,16 +2,38 @@
 
 from dataclasses import dataclass, field
 
-from homeassistant.config_entries import ConfigEntry, ConfigEntryState
-from homeassistant.const import CONF_URL
+from homeassistant.config_entries import SOURCE_HASSIO, ConfigEntry, ConfigEntryState
+from homeassistant.const import CONF_LLM_HASS_API, CONF_URL
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import llm
+from homeassistant.helpers import entity_registry as er, llm
 from yarl import URL
 
 from .music import MA
 
 _SERVER_NAME = "Music Assistant"
 _TOOL_NAMES = {"get_players", "get_queue", "play", "search_music"}
+_KNOWN_AGENTS = {"open_router", "llama_cpp", "openai_conversation", "ollama"}
+
+
+def agent_apis(hass: HomeAssistant, item: er.RegistryEntry) -> set[str] | None:
+    if item.platform not in _KNOWN_AGENTS or not item.config_entry_id:
+        return None
+    entry = hass.config_entries.async_get_entry(item.config_entry_id)
+    if entry is None or entry.disabled_by or entry.state is not ConfigEntryState.LOADED:
+        return None
+    subentry = entry.subentries.get(item.config_subentry_id)
+    if subentry is None or subentry.subentry_type != "conversation":
+        return None
+    # Эти платформы читают именно данные подзаписи; отсутствие ключа там
+    # означает, что агент не выбрал ни одного набора инструментов HA.
+    selected = subentry.data.get(CONF_LLM_HASS_API)
+    if selected is None:
+        return set()
+    if isinstance(selected, str):
+        return {selected}
+    if isinstance(selected, list) and all(isinstance(api, str) for api in selected):
+        return set(selected)
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,25 +87,27 @@ def _same_server(ma: ConfigEntry, mcp: ConfigEntry) -> bool:
     return bool(
         slug
         and ma_url.host == mcp_url.host
+        and (
+            ma_url.origin() == mcp_url.origin()
+            or (ma.source == SOURCE_HASSIO and mcp.source == SOURCE_HASSIO)
+        )
         and ma_url.host.replace("_", "-") == slug.replace("_", "-")
         and (mcp_url.path == "/mcp" or mcp_url.path.startswith("/mcp/"))
     )
 
 
 def matching_music_mcp(
-    hass: HomeAssistant, apis: list[MusicMCP], *, player_entry_id: str | None = None
-) -> MusicMCP | None:
+    hass: HomeAssistant, apis: list[MusicMCP]
+) -> tuple[MusicMCP, str] | None:
     servers = _configured_servers(hass)
     if len(servers) != 1:
         return None
     (ma,) = servers
-    if ma.state is not ConfigEntryState.LOADED or (
-        player_entry_id is not None and player_entry_id != ma.entry_id
-    ):
+    if ma.state is not ConfigEntryState.LOADED:
         return None
     available = [api for api in apis if api.available]
     if len(available) == 1 and _same_server(ma, available[0]._entry):
-        return available[0]
+        return available[0], ma.entry_id
     return None
 
 
