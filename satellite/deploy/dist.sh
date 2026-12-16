@@ -35,6 +35,9 @@ put ssh/start.sh 755
 put README.md 644
 [ -s "$ROOT/README.en.md" ] || { echo "missing README.en.md" >&2; exit 1; }
 for f in "$ROOT"/README.*.md; do put "${f##*/}" 644; done
+for image in pulsar voice music home assist-music assist-weather assist-rates assist-voice; do
+  put "docs/assets/$image.svg" 644
+done
 put LICENSE 644
 cp "$INST" "$P/" && chmod 755 "$P/$(basename "$INST")"
 rm -f "$OUT"
