@@ -4,15 +4,18 @@
 //! 128-byte blocks, CRC-16 or checksum as the receiver asks). This is maind's own update path
 //! (ncp_manager.cpp updateFirmware); the bootloader itself (flash 0..0x7FFF) is never written.
 
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use log::{error, info};
+use pulsar_core::i18n::{Language, language};
 use pulsar_core::sysfs;
 
+use crate::messages as msg;
 use crate::{RadioLines, os_error_text, sys};
 
 const SOH: u8 = 0x01;
@@ -67,24 +70,82 @@ pub(crate) fn crc16_xmodem(p: &[u8]) -> u16 {
     c
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YblError {
+    TooShort,
+    SizeMismatch,
+    TooLarge,
+    NoStartFlag,
+    CrcMismatch,
+    WrongRadio,
+}
+
+impl YblError {
+    pub fn render(self, lang: Language) -> &'static str {
+        match self {
+            Self::TooShort => msg::ybl_short(lang),
+            Self::SizeMismatch => msg::ybl_size(lang),
+            Self::TooLarge => msg::ybl_large(lang),
+            Self::NoStartFlag => msg::ybl_flag(lang),
+            Self::CrcMismatch => msg::ybl_crc(lang),
+            Self::WrongRadio => msg::ybl_radio(lang),
+        }
+    }
+}
+
+impl fmt::Display for YblError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.render(language()))
+    }
+}
+
+impl std::error::Error for YblError {}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct YblLoadError {
+    path: PathBuf,
+    cause: Option<YblError>,
+}
+
+impl YblLoadError {
+    pub fn render(&self, lang: Language) -> impl fmt::Display {
+        fmt::from_fn(move |f| match self.cause {
+            Some(cause) => write!(f, "{}: {}", self.path.display(), cause.render(lang)),
+            None => write!(f, "{}", msg::ybl_read(lang, self.path.display())),
+        })
+    }
+}
+
+impl fmt::Display for YblLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.render(language()), f)
+    }
+}
+
+impl std::error::Error for YblLoadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause.as_ref().map(|cause| cause as _)
+    }
+}
+
 /// Checks a .ybl the way maind does before uploading (size field, Telink start flag, CRC-32,
 /// manufacturer 0x140A, image type 0x0580).
-pub fn ybl_parse(f: &[u8]) -> Result<YblInfo, &'static str> {
+pub fn ybl_parse(f: &[u8]) -> Result<YblInfo, YblError> {
     if f.len() < 0x40 + 4 {
-        return Err("file too short");
+        return Err(YblError::TooShort);
     }
     let size = le32(&f[0x18..]) as usize;
     if size.checked_add(4) != Some(f.len()) {
-        return Err("size field does not match the file");
+        return Err(YblError::SizeMismatch);
     }
     if size > MAX_IMAGE {
-        return Err("image too large");
+        return Err(YblError::TooLarge);
     }
     if &f[0x20..0x24] != b"KNLT" {
-        return Err("no Telink start flag");
+        return Err(YblError::NoStartFlag);
     }
     if crc32(&f[..size]) != le32(&f[size..]) {
-        return Err("CRC-32 mismatch");
+        return Err(YblError::CrcMismatch);
     }
     let i = YblInfo {
         version: le32(&f[2..]),
@@ -92,15 +153,18 @@ pub fn ybl_parse(f: &[u8]) -> Result<YblInfo, &'static str> {
         image_type: u16::from_le_bytes([f[0x14], f[0x15]]),
     };
     if i.manufacturer != MANUFACTURER || i.image_type != IMAGE_TYPE {
-        return Err("not an image for this radio");
+        return Err(YblError::WrongRadio);
     }
     Ok(i)
 }
 
 /// Reads and checks an image file. Errors name the path.
-pub fn ybl_load(path: &Path) -> Result<(Vec<u8>, YblInfo), String> {
+pub fn ybl_load(path: &Path) -> Result<(Vec<u8>, YblInfo), YblLoadError> {
     let Ok(mut f) = File::open(path) else {
-        return Err(format!("cannot read {}", path.display()));
+        return Err(YblLoadError {
+            path: path.into(),
+            cause: None,
+        });
     };
     // What a failing read left is checked as it is (a directory reads as empty), as the C++
     // stream did.
@@ -108,7 +172,10 @@ pub fn ybl_load(path: &Path) -> Result<(Vec<u8>, YblInfo), String> {
     let _ = f.read_to_end(&mut file);
     match ybl_parse(&file) {
         Ok(info) => Ok((file, info)),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+        Err(e) => Err(YblLoadError {
+            path: path.into(),
+            cause: Some(e),
+        }),
     }
 }
 
@@ -172,8 +239,43 @@ fn printable(seen: &[u8]) -> String {
     String::from_utf8_lossy(seen).replace('\n', "|")
 }
 
-fn fail(why: String) -> Result<(), String> {
-    error!("zigbee flash: {why}");
+#[derive(Debug)]
+pub enum FlashError {
+    Open { tty: String, error: io::Error },
+    Lines,
+    Prompt(String),
+    Xmodem,
+    Cancelled(usize),
+    NoAck(usize),
+    NoEot,
+}
+
+impl FlashError {
+    pub fn render(&self, lang: Language) -> impl fmt::Display {
+        fmt::from_fn(move |f| match self {
+            Self::Open { tty, error } => {
+                write!(f, "{}", msg::flash_open(lang, tty, os_error_text(error)))
+            }
+            Self::Lines => f.write_str(msg::flash_lines(lang)),
+            Self::Prompt(seen) => write!(f, "{}", msg::flash_prompt(lang, seen)),
+            Self::Xmodem => f.write_str(msg::flash_xmodem(lang)),
+            Self::Cancelled(number) => write!(f, "{}", msg::flash_cancel(lang, *number)),
+            Self::NoAck(number) => write!(f, "{}", msg::flash_no_ack(lang, *number)),
+            Self::NoEot => f.write_str(msg::flash_no_eot(lang)),
+        })
+    }
+}
+
+impl fmt::Display for FlashError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.render(language()), f)
+    }
+}
+
+impl std::error::Error for FlashError {}
+
+fn fail(why: FlashError) -> Result<(), FlashError> {
+    error!("{}", msg::flash_failure(language(), &why));
     Err(why)
 }
 
@@ -187,16 +289,21 @@ pub fn radio_flash(
     lines: &RadioLines,
     image: &[u8],
     progress: &mut dyn FnMut(f32),
-) -> Result<(), String> {
+) -> Result<(), FlashError> {
     let mut port = match Port::open(&lines.tty) {
         Ok(p) => p,
-        Err(e) => return fail(format!("cannot open {}: {}", lines.tty, os_error_text(&e))),
+        Err(e) => {
+            return fail(FlashError::Open {
+                tty: lines.tty.clone(),
+                error: e,
+            });
+        }
     };
 
     // Bootloader entry exactly as maind (zb_control): boot and reset asserted, reset released
     // after 100 ms, boot 100 ms later.
     if !sysfs::write_file(&lines.boot, "1") || !sysfs::write_file(&lines.reset, "1") {
-        return fail("cannot drive the radio's reset/boot lines".into());
+        return fail(FlashError::Lines);
     }
     sleep(Duration::from_millis(100));
     sysfs::write_file(&lines.reset, "0");
@@ -219,9 +326,9 @@ pub fn radio_flash(
         sysfs::write_file(&lines.reset, "1");
         sleep(Duration::from_millis(100));
         sysfs::write_file(&lines.reset, "0");
-        return fail(format!("no bootloader prompt (got '{}')", printable(&seen)));
+        return fail(FlashError::Prompt(printable(&seen)));
     }
-    info!("zigbee flash: bootloader: {}", printable(&seen));
+    info!("{}", msg::flash_bootloader(language(), printable(&seen)));
 
     // "1. upload ybl", then XMODEM: the receiver asks with 'C' (CRC-16) or NAK (checksum).
     port.put(b"1");
@@ -234,7 +341,7 @@ pub fn radio_flash(
         }
         if Instant::now() > deadline {
             port.put(b"2");
-            return fail("bootloader did not start XMODEM".into());
+            return fail(FlashError::Xmodem);
         }
     };
 
@@ -267,10 +374,7 @@ pub fn radio_flash(
                     break;
                 }
                 Some(CAN) if port.get(1000) == Some(CAN) => {
-                    return fail(format!(
-                        "bootloader cancelled the transfer at block {}",
-                        b + 1
-                    ));
+                    return fail(FlashError::Cancelled(b + 1));
                 }
                 _ => {}
             }
@@ -279,7 +383,7 @@ pub fn radio_flash(
             for _ in 0..3 {
                 port.put(&[CAN]);
             }
-            return fail(format!("block {} not acknowledged", b + 1));
+            return fail(FlashError::NoAck(b + 1));
         }
         progress((b + 1) as f32 / blocks as f32);
     }
@@ -292,12 +396,12 @@ pub fn radio_flash(
         }
     }
     if !done {
-        return fail("end of transfer not acknowledged".into());
+        return fail(FlashError::NoEot);
     }
 
     seen.clear();
     port.expect(b"BL >", 5000, &mut seen);
-    info!("zigbee flash: upload done: {}", printable(&seen));
+    info!("{}", msg::flash_uploaded(language(), printable(&seen)));
     port.put(b"2"); // run
     Ok(())
 }

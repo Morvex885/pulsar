@@ -1,30 +1,4 @@
 #!/usr/bin/env python3
-"""Sendspin test server for pulsar.
-
-Drives a Sendspin *client* (the speaker, e.g. sendspin-cpp inside `sendspin_probe`) the way
-Music Assistant does: the server dials the client's WebSocket endpoint
-(`ws://<host>:<port>/sendspin`, server-initiated connection), runs the Noise handshake with
-the sentinel PSK (unpaired access) and then:
-
-  1. prints the client's hello (client_id, name, roles, supported formats),
-  2. streams a gentle 440 Hz sine (-20 dBFS) once per codec in --codecs (FLAC, then PCM by
-     default), with the group STOPPED for ~2 s between the runs,
-  3. sends player volume/mute commands during the first stream (never above 20 %),
-  4. publishes group/update playing/stopped around every stream,
-  5. advertises play/pause/stop/next/previous in the controller state and records every
-     client/command the client sends,
-  6. lets aiosendspin's visualizer role send the audio-derived frames the client requests
-     (loudness, f_peak, spectrum, peak), plus beat frames from a synthetic 120 BPM beat
-     schedule (aiosendspin has no beat detector; beats come from the application),
-  7. stops, disconnects and prints a summary.
-
-Built on aiosendspin's server API (the library Music Assistant uses), which needs the
-`server` extra: `aiosendspin[server]` (PyAV, numpy, pillow). No mDNS advertising or
-discovery is started: the server never listens, it only dials the given client URL.
-
-Example:
-    sendspin_server.py 192.168.1.50 --port 18928 --seconds 10 --volume 15
-"""
 
 from __future__ import annotations
 
@@ -73,6 +47,8 @@ from aiosendspin.server.events import GroupEvent
 from aiosendspin.server.roles.controller import ControllerEvent, ControllerGroupRole
 from aiosendspin.server.roles.player import PlayerV1Role
 from aiosendspin.server.roles.visualizer import VisualizerGroupRole, VisualizerV1Role
+
+from i18n import tr
 
 AIOSENDSPIN_VERSION = version("aiosendspin")
 
@@ -198,7 +174,7 @@ class WireTap:
             return False
         if player.volume is not None and player.volume > MAX_VOLUME:
             self.record.blocked_volumes.append(player.volume)
-            log(f"BLOCKED server/command player volume={player.volume} (> {MAX_VOLUME})")
+            log(tr("sendspin_blocked_volume", volume=player.volume, max=MAX_VOLUME))
             return True
         return False
 
@@ -211,8 +187,7 @@ class WireTap:
         rec = self.record
         if kind == "server/activate":
             log(
-                f"sent server/activate activities={payload.get('activities')} "
-                f"active_roles={payload.get('active_roles')}"
+                tr("sendspin_sent_activate", activities=payload.get("activities"), roles=payload.get("active_roles"))
             )
         elif kind == "stream/start":
             for role, obj in payload.items():
@@ -222,47 +197,53 @@ class WireTap:
                     rec.player_stream_starts.setdefault(rec.run, []).append(obj)
                     header = obj.get("codec_header")
                     log(
-                        f"sent stream/start player codec={obj.get('codec')} "
-                        f"rate={obj.get('sample_rate')} channels={obj.get('channels')} "
-                        f"bit_depth={obj.get('bit_depth')}"
-                        + (f" codec_header={len(header)}b64-chars" if header else "")
+                        tr(
+                            "sendspin_sent_player_start",
+                            codec=obj.get("codec"),
+                            rate=obj.get("sample_rate"),
+                            channels=obj.get("channels"),
+                            depth=obj.get("bit_depth"),
+                            header=tr("sendspin_codec_header", length=len(header)) if header else "",
+                        )
                     )
                 else:
-                    log(f"sent stream/start {role} {json.dumps(obj, sort_keys=True)}")
+                    log(tr("sendspin_sent_with_payload", kind=kind, data=f"{role} {json.dumps(obj, sort_keys=True)}"))
         elif kind in ("stream/end", "stream/clear"):
-            log(f"sent {kind} roles={payload.get('roles')}")
+            log(tr("sendspin_sent_with_payload", kind=kind, data=f"roles={payload.get('roles')}"))
         elif kind == "group/update":
             state = payload.get("playback_state")
             if state is not None:
                 rec.group_states.append(state)
             log(
-                f"sent group/update group_id={payload.get('group_id')} "
-                f"name={payload.get('group_name')!r} state={state}"
+                tr("sendspin_sent_group", group_id=payload.get("group_id"), name=payload.get("group_name"), state=state)
             )
         elif kind == "server/command":
             player = payload.get("player") or {}
             if player.get("command") == "volume":
                 rec.volumes_sent.append(player["volume"])
-                log(f"sent server/command player volume={player['volume']}")
+                log(tr("sendspin_sent_with_payload", kind=kind, data=f"player volume={player['volume']}"))
             elif player.get("command") == "mute":
                 rec.mutes_sent.append(player["mute"])
-                log(f"sent server/command player mute={str(player['mute']).lower()}")
+                log(tr("sendspin_sent_with_payload", kind=kind, data=f"player mute={str(player['mute']).lower()}"))
             else:
-                log(f"sent server/command {json.dumps(payload, sort_keys=True)}")
+                log(tr("sendspin_sent_with_payload", kind=kind, data=json.dumps(payload, sort_keys=True)))
         elif kind == "server/state":
             controller = payload.get("controller")
             if controller is not None:
                 rec.controller_supported = controller.get("supported_commands")
                 log(
-                    "sent server/state controller "
-                    f"supported_commands={controller.get('supported_commands')} "
-                    f"volume={controller.get('volume')} muted={controller.get('muted')}"
+                    tr(
+                        "sendspin_sent_controller",
+                        commands=controller.get("supported_commands"),
+                        volume=controller.get("volume"),
+                        muted=controller.get("muted"),
+                    )
                 )
             others = sorted(k for k in payload if k != "controller")
             if others:
-                log(f"sent server/state {others}")
+                log(tr("sendspin_sent_with_payload", kind=kind, data=others))
         else:
-            log(f"sent {kind}")
+            log(tr("sendspin_sent", kind=kind))
 
     def on_received(self, message: Any) -> None:
         if isinstance(message, ClientCommandMessage):
@@ -270,9 +251,9 @@ class WireTap:
             if controller is not None:
                 command = controller.command.value
                 self.record.controller_commands.append(command)
-                log(f"controller command received: {command}")
+                log(tr("sendspin_controller_command_received", command=command))
             else:
-                log(f"client/command received without controller object: {message.payload}")
+                log(tr("sendspin_controller_command_missing", data=message.payload))
         elif isinstance(message, ClientStateMessage):
             payload = message.payload
             player = payload.player
@@ -288,8 +269,7 @@ class WireTap:
                 log(
                     f"client/state visualizer types={list(vis.types)} rate_max={vis.rate_max}"
                     + (
-                        f" spectrum={spectrum.n_disp_bins} bins {spectrum.scale} "
-                        f"{spectrum.f_min}-{spectrum.f_max} Hz"
+                        tr("sendspin_client_visualizer_spectrum", bins=spectrum.n_disp_bins, scale=spectrum.scale, min=spectrum.f_min, max=spectrum.f_max)
                         if spectrum is not None
                         else ""
                     )
@@ -312,7 +292,7 @@ def tone_chunk() -> bytes:
 
 def print_hello(client: SendspinClient) -> None:
     info = client.info
-    log(f"client hello: client_id={client.client_id} name={info.name!r}")
+    log(tr("sendspin_client_hello", id=client.client_id, name=info.name))
     log(f"  supported_roles={info.supported_roles}")
     if info.device_info is not None:
         log(f"  device_info={info.device_info}")
@@ -320,8 +300,7 @@ def print_hello(client: SendspinClient) -> None:
         support = info.player_support
         for fmt in support.supported_formats:
             log(
-                f"  player format: {fmt.codec.value} {fmt.channels}ch "
-                f"{fmt.sample_rate} Hz {fmt.bit_depth} bit"
+                tr("sendspin_client_player_format", codec=fmt.codec.value, channels=fmt.channels, rate=fmt.sample_rate, depth=fmt.bit_depth)
             )
         log(f"  player buffer_capacity={support.buffer_capacity}")
     if info.visualizer_support is not None:
@@ -332,7 +311,7 @@ def print_hello(client: SendspinClient) -> None:
     security = client.connection_security
     if security is not None:
         log(f"  connection psk_category={security.psk_category.value}")
-    log(f"  active roles: {client.active_role_ids}")
+    log(tr("sendspin_client_active_roles", roles=client.active_role_ids))
 
 
 async def volume_mute_sequence(
@@ -340,25 +319,23 @@ async def volume_mute_sequence(
 ) -> None:
     """Send volume, volume - 5, mute on, mute off, `interval_s` apart."""
     steps: list[tuple[str, Callable[[], None], PlayerCommand]] = [
-        (f"volume {volume}", lambda: player.set_volume(volume), PlayerCommand.VOLUME),
+        (tr("sendspin_volume", volume=volume), lambda: player.set_volume(volume), PlayerCommand.VOLUME),
         (
-            f"volume {max(volume - 5, 0)}",
+            tr("sendspin_volume", volume=max(volume - 5, 0)),
             lambda: player.set_volume(max(volume - 5, 0)),
             PlayerCommand.VOLUME,
         ),
-        ("mute on", lambda: player.set_mute(True), PlayerCommand.MUTE),
-        ("mute off", lambda: player.set_mute(False), PlayerCommand.MUTE),
+        (tr("sendspin_mute_on"), lambda: player.set_mute(True), PlayerCommand.MUTE),
+        (tr("sendspin_mute_off"), lambda: player.set_mute(False), PlayerCommand.MUTE),
     ]
     for label, action, command in steps:
         await asyncio.sleep(interval_s)
         if command not in player.state_supported_commands:
             log(
-                f"player command {label}: client did not declare '{command.value}' in its "
-                f"client/state supported_commands {[c.value for c in player.state_supported_commands]}"
-                " - not sent"
+                tr("sendspin_player_command_skipped", action=label, command=command.value, supported=[c.value for c in player.state_supported_commands])
             )
             continue
-        log(f"player command: {label}")
+        log(tr("sendspin_player_command", action=label))
         action()
         done.append(label)
 
@@ -375,23 +352,30 @@ async def stream_tone(
     volume: int | None,
 ) -> None:
     """Stream the tone with `codec` for `seconds`, then stop the group."""
+    label = tr("sendspin_stream_label", run=run)
     audio_format = AudioFormat(sample_rate=SAMPLE_RATE, bit_depth=BIT_DEPTH, channels=CHANNELS)
     if not player.set_preferred_format(audio_format, codec):
         log(
-            f"{run}: client does not accept {codec.value} {SAMPLE_RATE}/{BIT_DEPTH}/{CHANNELS}"
-            " (not in its supported_formats or not encodable) - skipped"
+            tr("sendspin_format_skipped", run=label, codec=codec.value, rate=SAMPLE_RATE, depth=BIT_DEPTH, channels=CHANNELS)
         )
         return
     log(
-        f"{run}: preferred format set to {codec.value} {SAMPLE_RATE} Hz {BIT_DEPTH} bit "
-        f"{CHANNELS}ch (player.preferred_codec={player.preferred_codec.value if player.preferred_codec else None})"
+        tr(
+            "sendspin_format_set",
+            run=label,
+            codec=codec.value,
+            rate=SAMPLE_RATE,
+            depth=BIT_DEPTH,
+            channels=CHANNELS,
+            preferred=player.preferred_codec.value if player.preferred_codec else None,
+        )
     )
     tap.record.run = run
     chunk = tone_chunk()
     n_chunks = max(1, round(seconds * 1_000_000 / CHUNK_US))
     visualizer_group = group.group_role("visualizer")
 
-    log(f"{run}: start_stream, group state -> playing")
+    log(tr("sendspin_stream_start", run=label))
     stream = group.start_stream()
     commands_task: asyncio.Task[None] | None = None
     commands_done: list[str] = []
@@ -404,19 +388,19 @@ async def stream_tone(
     last_start_us = 0
     for index in range(n_chunks):
         if not client.is_connected:
-            log(f"{run}: client disconnected, aborting stream")
+            log(tr("sendspin_stream_disconnect", run=label))
             break
         stream.prepare_audio(chunk, audio_format)
         last_start_us = await stream.commit_audio()
         if index == 0:
-            log(f"{run}: first chunk plays at server time {last_start_us} us")
+            log(tr("sendspin_stream_first_chunk", run=label, time=last_start_us))
             if isinstance(visualizer_group, VisualizerGroupRole):
                 beats = [
                     BeatTiming(timestamp_us=last_start_us + i * BEAT_INTERVAL_US, is_downbeat=i % 4 == 0)
                     for i in range(int(seconds * 1_000_000 // BEAT_INTERVAL_US))
                 ]
                 visualizer_group.append_beat_schedule(beats)
-                log(f"{run}: appended synthetic beat schedule ({len(beats)} beats, 120 BPM)")
+                log(tr("sendspin_stream_beats", run=label, count=len(beats)))
         await stream.sleep_to_limit_buffer(MAX_AHEAD_US)
 
     # Let the client play out what it buffered before ending the stream.
@@ -425,13 +409,13 @@ async def stream_tone(
         await asyncio.sleep(remaining_s)
     if commands_task is not None:
         await commands_task
-    log(f"{run}: stop, group state -> stopped")
+    log(tr("sendspin_stream_stop", run=label))
     await group.stop()
     if isinstance(visualizer_group, VisualizerGroupRole):
         visualizer_group.clear_beat_schedule()
     tap.record.run = f"after {run}"
     counts = {kind: n for (r, kind), n in tap.record.binary.items() if r == run}
-    log(f"{run}: frames sent {dict(sorted(counts.items()))}")
+    log(tr("sendspin_stream_frames", run=label, counts=dict(sorted(counts.items()))))
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -444,9 +428,9 @@ async def run(args: argparse.Namespace) -> int:
         "pulsar sendspin test server",
         pairing_store=AutoTrustPairingStore(),
     )
-    log(f"server id={server.id} (no listener, no mDNS advertising/discovery)")
+    log(tr("sendspin_server_id", id=server.id))
     url = f"ws://{args.host}:{args.port}/sendspin"
-    runs = [f"stream {i + 1} ({name})" for i, name in enumerate(args.codecs)]
+    runs = [f"{i + 1} ({name})" for i, name in enumerate(args.codecs)]
     connected = False
     try:
         connected = await exercise(server, url, args, tap, runs)
@@ -466,19 +450,19 @@ async def exercise(
             added.set_result(event.client_id)
         elif isinstance(event, ClientDisconnectedEvent):
             reason = event.goodbye_reason.value if event.goodbye_reason else None
-            log(f"client {event.client_id} disconnected (goodbye reason={reason})")
+            log(tr("sendspin_client_disconnected", id=event.client_id, reason=reason))
 
     server.add_event_listener(on_server_event)
-    log(f"connecting to {url}")
+    log(tr("sendspin_connecting", url=url))
     try:
         await asyncio.wait_for(
             server.connect_to_client_and_wait(url, connection_reason=ConnectionReason.PLAYBACK),
             timeout=15,
         )
-        log("websocket open, waiting for handshake, client/hello and initial client/state")
+        log(tr("sendspin_websocket_open"))
         client_id = await asyncio.wait_for(added, timeout=15)
     except Exception as err:  # noqa: BLE001
-        log(f"connection failed: {type(err).__name__}: {err}")
+        log(tr("sendspin_connection_failed", kind=type(err).__name__, error=err))
         return False
     client = server.get_client(client_id)
     assert client is not None
@@ -486,39 +470,39 @@ async def exercise(
 
     player = client.role("player@v1")
     if not isinstance(player, PlayerV1Role):
-        log(f"client has no active player@v1 role (active: {client.active_role_ids})")
+        log(tr("sendspin_no_player", roles=client.active_role_ids))
         return True
     visualizer = client.role("visualizer@v1")
     if isinstance(visualizer, VisualizerV1Role):
         visualizer.set_tracks_downbeats(tracks=True)
     else:
-        log("visualizer: client has no active visualizer@v1 role")
+        log(tr("sendspin_no_visualizer"))
 
     group = client.group
-    log(f"client is in group {group.group_id} ({len(group.clients)} member(s))")
+    log(tr("sendspin_client_group", id=group.group_id, count=len(group.clients)))
     group.set_group_name("pulsar test")
 
     def on_group_event(_group: SendspinGroup, event: GroupEvent) -> None:
         if isinstance(event, GroupStateChangedEvent):
-            log(f"group state changed: {event.state.value}")
+            log(tr("sendspin_group_state_change", state=event.state.value))
         elif isinstance(event, ControllerEvent):
-            log(f"controller event accepted by aiosendspin: {type(event).__name__}")
+            log(tr("sendspin_controller_event", event=type(event).__name__))
 
     group.add_event_listener(on_group_event)
 
     controller = group.group_role("controller")
     if isinstance(controller, ControllerGroupRole):
         controller.set_supported_commands(CONTROLLER_COMMANDS)
-        log(f"controller supported commands set: {[c.value for c in CONTROLLER_COMMANDS]}")
+        log(tr("sendspin_controller_supported", commands=[c.value for c in CONTROLLER_COMMANDS]))
     else:
-        log(f"controller: not supported by aiosendspin {AIOSENDSPIN_VERSION}")
+        log(tr("sendspin_no_controller", version=AIOSENDSPIN_VERSION))
 
     for index, (name, label) in enumerate(zip(args.codecs, runs, strict=True)):
         if index > 0:
-            log(f"gap {GAP_S:.0f} s with group stopped")
+            log(tr("sendspin_stream_gap", seconds=GAP_S))
             await asyncio.sleep(GAP_S)
         if not client.is_connected:
-            log(f"{label}: client not connected, skipped")
+            log(tr("sendspin_stream_skipped", run=tr("sendspin_stream_label", run=label)))
             continue
         await stream_tone(
             run=label,
@@ -572,33 +556,42 @@ async def disconnect(server: SendspinServer) -> None:
         if client.connection is not None:
             await client.connection.disconnect(retry_connection=False)
     await server.close()
-    log("disconnected, server closed")
+    log(tr("sendspin_server_closed"))
+
+
+CHECK_LABELS = {
+    "connection": "sendspin_check_connection",
+    "volume commands": "sendspin_check_volume",
+    "mute commands": "sendspin_check_mute",
+    "group states": "sendspin_check_group",
+}
 
 
 def finish(checks: dict[str, bool], rec: WireRecord) -> int:
-    log("summary:")
+    log(tr("sendspin_summary"))
     for name, ok in checks.items():
-        log(f"  {name}: {'ok' if ok else 'missing'}")
+        label = tr(CHECK_LABELS[name]) if name in CHECK_LABELS else tr("sendspin_stream_label", run=name)
+        log(tr("sendspin_summary_check", label=label, result=tr("sendspin_check_ok" if ok else "sendspin_check_missing")))
     for (run, kind), n in sorted(rec.binary.items()):
         if kind == "audio":
-            log(f"  {run}: {n} audio frames sent")
-    log(f"  group states sent: {rec.group_states}")
-    log(f"  volumes sent: {rec.volumes_sent} mutes sent: {rec.mutes_sent}")
+            log(tr("sendspin_summary_audio", run=tr("sendspin_stream_label", run=run), count=n))
+    log(tr("sendspin_summary_states", states=rec.group_states))
+    log(tr("sendspin_summary_player", volumes=rec.volumes_sent, mutes=rec.mutes_sent))
     if rec.blocked_volumes:
-        log(f"  volumes blocked (> {MAX_VOLUME}): {rec.blocked_volumes}")
-    log(f"  controller supported_commands advertised: {rec.controller_supported}")
+        log(tr("sendspin_summary_blocked", max=MAX_VOLUME, volumes=rec.blocked_volumes))
+    log(tr("sendspin_summary_controller_supported", commands=rec.controller_supported))
     if rec.controller_commands:
-        log(f"  controller: commands received {rec.controller_commands}")
+        log(tr("sendspin_summary_controller_received", commands=rec.controller_commands))
     else:
-        log("  controller: no command received")
+        log(tr("sendspin_summary_controller_none"))
     visual: Counter[str] = Counter()
     for (_run, kind), n in rec.binary.items():
         if kind != "audio":
             visual[kind] += n
     if visual:
-        log(f"  visualizer: {sum(visual.values())} frames sent {dict(sorted(visual.items()))}")
+        log(tr("sendspin_summary_visualizer", count=sum(visual.values()), frames=dict(sorted(visual.items()))))
     else:
-        log("  visualizer: no frames sent")
+        log(tr("sendspin_summary_visualizer_none"))
     ok = all(checks.values())
     log(f"result: {'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1
@@ -606,39 +599,34 @@ def finish(checks: dict[str, bool], rec: WireRecord) -> int:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description=(
-            "Sendspin test server (aiosendspin): dials a Sendspin client at "
-            "ws://<host>:<port>/sendspin, streams a 440 Hz test tone per codec and "
-            "exercises volume/mute, group state, controller and visualizer."
-        ),
+        description=tr("sendspin_help"),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("host", help="client host or IP, e.g. 192.168.1.50")
-    parser.add_argument("--port", type=int, default=18928, help="client port (default 18928)")
+    parser.add_argument("host", help=tr("sendspin_help_host"))
+    parser.add_argument("--port", type=int, default=18928, help=tr("sendspin_help_port"))
     parser.add_argument(
-        "--seconds", type=float, default=10.0, help="tone length per stream (default 10)"
+        "--seconds", type=float, default=10.0, help=tr("sendspin_help_seconds")
     )
     parser.add_argument(
         "--volume",
         type=int,
         default=15,
-        help=f"player volume in percent sent during the first stream, 0-{MAX_VOLUME} "
-        "(default 15); the second command uses volume - 5",
+        help=tr("sendspin_help_volume", max=MAX_VOLUME),
     )
     parser.add_argument(
         "--codecs",
         default="flac,pcm",
-        help="comma-separated codecs, one stream each, in order (flac, pcm, opus; "
-        "default flac,pcm)",
+        help=tr("sendspin_help_codecs"),
     )
     args = parser.parse_args(argv)
     if not 0 <= args.volume <= MAX_VOLUME:
-        parser.error(f"--volume must be between 0 and {MAX_VOLUME} (got {args.volume})")
+        parser.error(tr("sendspin_invalid_volume", max=MAX_VOLUME, value=args.volume))
     if args.seconds <= 0:
-        parser.error("--seconds must be positive")
+        parser.error(tr("sendspin_invalid_seconds"))
     codecs = [c.strip().lower() for c in args.codecs.split(",") if c.strip()]
     unknown = [c for c in codecs if c not in CODECS]
     if not codecs or unknown:
-        parser.error(f"--codecs must list codecs from {sorted(CODECS)} (got {args.codecs!r})")
+        parser.error(tr("sendspin_invalid_codecs", allowed=sorted(CODECS), value=args.codecs))
     args.codecs = codecs
     return args
 
@@ -649,7 +637,7 @@ def main() -> int:
     try:
         return asyncio.run(run(args))
     except KeyboardInterrupt:
-        log("interrupted")
+        log(tr("sendspin_interrupted"))
         return 130
 
 

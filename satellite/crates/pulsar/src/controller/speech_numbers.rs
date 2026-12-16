@@ -1,5 +1,10 @@
 //! Последовательный показ чисел ответа без синхронизации с отдельными словами.
 
+mod en;
+mod ru;
+
+use std::borrow::Cow;
+
 const HOLD_MS: i64 = 3_000;
 
 #[derive(Default)]
@@ -100,66 +105,135 @@ fn positioned(numbers: &[String], index: usize) -> String {
     }
 }
 
-fn word(token: &str) -> String {
-    token
-        .trim_matches(|c: char| !c.is_alphabetic())
-        .to_lowercase()
-        .replace('ё', "е")
+struct Token<'a> {
+    raw: &'a str,
+    word: Cow<'a, str>,
+    literal: Option<Literal<'a>>,
 }
 
-fn unit(token: &str) -> Option<i32> {
-    Some(match word(token).as_str() {
-        "ноль" | "нуля" => 0,
-        "один" | "одна" | "одно" | "одного" | "одной" | "одну" => 1,
-        "два" | "две" | "двух" => 2,
-        "три" | "трех" => 3,
-        "четыре" | "четырех" => 4,
-        "пять" | "пяти" => 5,
-        "шесть" | "шести" => 6,
-        "семь" | "семи" => 7,
-        "восемь" | "восьми" => 8,
-        "девять" | "девяти" => 9,
-        "десять" | "десяти" => 10,
-        "одиннадцать" | "одиннадцати" => 11,
-        "двенадцать" | "двенадцати" => 12,
-        "тринадцать" | "тринадцати" => 13,
-        "четырнадцать" | "четырнадцати" => 14,
-        "пятнадцать" | "пятнадцати" => 15,
-        "шестнадцать" | "шестнадцати" => 16,
-        "семнадцать" | "семнадцати" => 17,
-        "восемнадцать" | "восемнадцати" => 18,
-        "девятнадцать" | "девятнадцати" => 19,
-        _ => return None,
-    })
+impl<'a> Token<'a> {
+    fn new(raw: &'a str) -> Self {
+        let word = raw.trim_matches(|c: char| !c.is_alphanumeric());
+        let word = if word.chars().any(|c| c.is_uppercase() || c == 'ё') {
+            let lower = word.to_lowercase();
+            Cow::Owned(if lower.contains('ё') {
+                lower.replace('ё', "е")
+            } else {
+                lower
+            })
+        } else {
+            Cow::Borrowed(word)
+        };
+        Self {
+            raw,
+            word,
+            literal: literal(raw),
+        }
+    }
+
+    fn boundary(&self) -> bool {
+        self.raw
+            .chars()
+            .rev()
+            .take_while(|c| !c.is_alphanumeric())
+            .any(|c| ".,;:!?…".contains(c))
+    }
+
+    fn literal(&self) -> Option<Literal<'a>> {
+        self.literal
+    }
 }
 
-fn tens(token: &str) -> Option<i32> {
-    Some(match word(token).as_str() {
-        "двадцать" | "двадцати" => 20,
-        "тридцать" | "тридцати" => 30,
-        "сорок" | "сорока" => 40,
-        "пятьдесят" | "пятидесяти" => 50,
-        "шестьдесят" | "шестидесяти" => 60,
-        "семьдесят" | "семидесяти" => 70,
-        "восемьдесят" | "восьмидесяти" => 80,
-        "девяносто" | "девяноста" => 90,
-        _ => return None,
-    })
+fn word_at<'a>(tokens: &'a [Token<'_>], i: usize) -> &'a str {
+    tokens.get(i).map_or("", |t| t.word.as_ref())
 }
 
-fn literal(token: &str) -> Option<String> {
-    let normalized = token.replace('−', "-");
-    let token = normalized.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+fn combine_tens(
+    tokens: &[Token<'_>],
+    i: usize,
+    tens: i32,
+    unit: fn(&str) -> Option<i32>,
+) -> (i32, usize) {
+    if !tokens[i].boundary()
+        && let Some(digit @ 1..=9) = unit(word_at(tokens, i + 1))
+    {
+        (tens + digit, 2)
+    } else {
+        (tens, 1)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Clock(u8, u8);
+
+impl std::fmt::Display for Clock {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{:02}:{:02}", self.0, self.1)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Literal<'a> {
+    Scalar { digits: &'a str, negative: bool },
+    Clock(Clock),
+}
+
+impl Literal<'_> {
+    fn as_integer(self) -> Option<u8> {
+        match self {
+            Self::Scalar {
+                digits,
+                negative: false,
+            } => digits.parse().ok(),
+            _ => None,
+        }
+    }
+
+    fn is_zero(self) -> bool {
+        matches!(
+            self,
+            Self::Scalar {
+                digits: "0",
+                negative: false
+            }
+        )
+    }
+
+    fn display(self, force_negative: bool) -> String {
+        match self {
+            Self::Scalar { digits, negative } => {
+                let negative = negative || force_negative;
+                let mut text = String::with_capacity(digits.len() + usize::from(negative));
+                if negative {
+                    text.push('-');
+                }
+                if let Some((whole, fraction)) = digits.split_once(',') {
+                    text.push_str(whole);
+                    text.push('.');
+                    text.push_str(fraction);
+                } else {
+                    text.push_str(digits);
+                }
+                text
+            }
+            Self::Clock(clock) if force_negative => format!("-{clock}"),
+            Self::Clock(clock) => clock.to_string(),
+        }
+    }
+}
+
+fn literal(token: &str) -> Option<Literal<'_>> {
+    let token = token.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '−'));
     let token = token
         .strip_suffix("°C")
         .or_else(|| token.strip_suffix("°С"))
         .or_else(|| token.strip_suffix("°F"))
         .unwrap_or(token);
     // Буквенный префикс — часть имени (COVID-19), а не отрицательное число.
-    if !token.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
+    if !token.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '−')) {
         return None;
     }
-    let value = if let Some((digits, suffix)) = token.split_once('-') {
+    let value = if let Some((digits, suffix)) = token.split_once(['-', '−']) {
         if !digits.is_empty()
             && digits.bytes().all(|b| b.is_ascii_digit())
             && matches!(
@@ -184,16 +258,19 @@ fn literal(token: &str) -> Option<String> {
     } else {
         token
     };
-    if value.is_empty() || value.len() > 32 {
-        return None;
-    }
     if let Some((h, m)) = value.split_once(':') {
+        if !(1..=2).contains(&h.len()) || m.len() != 2 {
+            return None;
+        }
         let hour = h.parse::<u8>().ok()?;
         let minute = m.parse::<u8>().ok()?;
-        return ((1..=2).contains(&h.len()) && m.len() == 2 && hour < 24 && minute < 60)
-            .then(|| format!("{hour:02}:{minute:02}"));
+        return (hour < 24 && minute < 60).then_some(Literal::Clock(Clock(hour, minute)));
     }
-    let unsigned = value.strip_prefix('-').unwrap_or(value);
+    let unsigned = value.strip_prefix(['-', '−']).unwrap_or(value);
+    let negative = unsigned.len() != value.len();
+    if unsigned.len() + usize::from(negative) > 32 {
+        return None;
+    }
     let mut parts = unsigned.split(['.', ',']);
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     if !digits(parts.next()?)
@@ -202,219 +279,173 @@ fn literal(token: &str) -> Option<String> {
     {
         return None;
     }
-    Some(value.replace(',', "."))
+    Some(Literal::Scalar {
+        digits: unsigned,
+        negative,
+    })
 }
 
-fn boundary(token: &str) -> bool {
-    token
-        .chars()
-        .rev()
-        .take_while(|c| !c.is_alphanumeric())
-        .any(|c| ".,;:!?…".contains(c))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Other,
+    Number,
+    Sign { negative: bool },
+    Decimal,
+    Scale,
+    Bridge,
+    Unsupported,
 }
 
-fn number(tokens: &[&str], i: usize) -> Option<(String, usize)> {
-    let token = *tokens.get(i)?;
-    if let Some(t) = tens(token) {
-        if !boundary(token)
-            && let Some(u @ 1..=9) = tokens.get(i + 1).and_then(|s| unit(s))
-        {
-            return Some(((t + u).to_string(), 2));
-        }
-        Some((t.to_string(), 1))
-    } else if let Some(u) = unit(token) {
-        Some((u.to_string(), 1))
-    } else {
-        literal(token).map(|s| (s, 1))
+type Cardinal = fn(&[Token<'_>], usize) -> Option<(i32, usize)>;
+type ClockRecognizer = fn(&[Token<'_>], usize) -> Option<(Clock, usize)>;
+
+struct Grammar {
+    kind: fn(&str) -> Kind,
+    cardinal: Cardinal,
+    clock: ClockRecognizer,
+    ignored_one: fn(&[Token<'_>], usize) -> bool,
+}
+
+enum Value<'a> {
+    Number(i32, bool),
+    Literal(Literal<'a>, bool),
+    Time(Clock),
+    Ignore,
+}
+
+impl Value<'_> {
+    fn display(self) -> Option<String> {
+        Some(match self {
+            Self::Number(value, true) => format!("-{value}"),
+            Self::Number(value, false) => value.to_string(),
+            Self::Literal(value, negative) => value.display(negative),
+            Self::Time(clock) => clock.to_string(),
+            Self::Ignore => return None,
+        })
     }
 }
 
-fn unsupported_number(token: &str) -> bool {
-    let w = word(token);
-    let hundred = [
-        "двухс",
-        "двумс",
-        "двумяс",
-        "трехс",
-        "тремс",
-        "тремяс",
-        "четырехс",
-        "четыремс",
-        "четырьмяс",
-        "пятис",
-        "пятьюс",
-        "шестис",
-        "шестьюс",
-        "семис",
-        "семьюс",
-        "восьмис",
-        "восемьюс",
-        "восьмьюс",
-        "девятис",
-        "девятьюс",
-    ]
-    .iter()
-    .any(|prefix| w.starts_with(prefix));
-    hundred
-        || matches!(
-            w.as_str(),
-            "сто"
-                | "ста"
-                | "двести"
-                | "двухсот"
-                | "триста"
-                | "трехсот"
-                | "четыреста"
-                | "четырехсот"
-                | "пятьсот"
-                | "шестьсот"
-                | "семьсот"
-                | "восемьсот"
-                | "девятьсот"
-                | "целая"
-                | "целую"
-                | "целой"
-                | "целых"
-                | "целые"
-        )
-        || [
-            "тысяч",
-            "миллион",
-            "миллиард",
-            "десят",
-            "сотых",
-            "сотая",
-            "тысячных",
-        ]
-        .iter()
-        .any(|prefix| w.starts_with(prefix))
-            && unit(token).is_none()
-            && tens(token).is_none()
+impl Grammar {
+    fn recognize<'a>(&self, tokens: &[Token<'a>], i: usize) -> Option<(Value<'a>, usize)> {
+        let (negative, start) = match (self.kind)(word_at(tokens, i)) {
+            Kind::Sign { negative } if !tokens[i].boundary() => (negative, i + 1),
+            _ => (false, i),
+        };
+        let prefix = start - i;
+        if !negative && let Some((clock, len)) = (self.clock)(tokens, start) {
+            return Some((Value::Time(clock), prefix + len));
+        }
+        if let Some((value, len)) = (self.cardinal)(tokens, start) {
+            let value = if value == 1 && len == 1 && (self.ignored_one)(tokens, start) {
+                Value::Ignore
+            } else {
+                Value::Number(value, negative)
+            };
+            Some((value, prefix + len))
+        } else if prefix > 0 {
+            Some((
+                Value::Literal(tokens.get(start)?.literal()?, negative),
+                prefix + 1,
+            ))
+        } else {
+            None
+        }
+    }
 }
 
-fn numeric_component(token: &str) -> bool {
-    unsupported_number(token)
-        || unit(token).is_some()
-        || tens(token).is_some()
-        || literal(token).is_some()
-        || matches!(word(token).as_str(), "минус" | "плюс")
+const GRAMMARS: &[Grammar] = &[ru::GRAMMAR, en::GRAMMAR];
+
+fn kind(token: &Token<'_>) -> Kind {
+    if token.literal().is_some() {
+        return Kind::Number;
+    }
+    GRAMMARS
+        .iter()
+        .map(|grammar| (grammar.kind)(&token.word))
+        .find(|&kind| kind != Kind::Other)
+        .unwrap_or(Kind::Other)
+}
+
+fn component(tokens: &[Token<'_>], i: usize) -> Kind {
+    let Some(token) = tokens.get(i) else {
+        return Kind::Other;
+    };
+    let component = kind(token);
+    // «One point» может быть счётом, а не началом дробного числа.
+    if component == Kind::Decimal
+        && (token.boundary() || !tokens.get(i + 1).is_some_and(|t| kind(t) == Kind::Number))
+    {
+        Kind::Other
+    } else {
+        component
+    }
+}
+
+fn grouped(left: &Token<'_>, right: &Token<'_>) -> bool {
+    left.literal().is_some()
+        && matches!(
+            right.literal(),
+            Some(Literal::Scalar { digits, negative: false })
+                if digits.len() == 3 && digits.bytes().all(|b| b.is_ascii_digit())
+        )
+}
+
+fn numeric_run(tokens: &[Token<'_>], start: usize) -> (usize, bool) {
+    let mut previous = component(tokens, start);
+    let standalone = |kind| !matches!(kind, Kind::Other | Kind::Bridge);
+    if !standalone(previous) {
+        return (start + 1, false);
+    }
+    let unsupported = |kind| matches!(kind, Kind::Decimal | Kind::Scale | Kind::Unsupported);
+    let mut reject = unsupported(previous);
+    let mut end = start + 1;
+    while end < tokens.len() && !tokens[end - 1].boundary() {
+        let mut next = component(tokens, end);
+        // «One hundred and twenty-five» — одно число, «one and two» — два.
+        if next == Kind::Bridge && previous == Kind::Scale && !tokens[end].boundary() {
+            next = component(tokens, end + 1);
+            if standalone(next) {
+                end += 1;
+            }
+        }
+        if !standalone(next) {
+            break;
+        }
+        reject |= unsupported(next) || grouped(&tokens[end - 1], &tokens[end]);
+        previous = next;
+        end += 1;
+    }
+    (end, reject)
 }
 
 /// Числа текста ответа по порядку; см. docs/voice.md, «Голосовой ассистент HA (ESPHome)».
 pub(super) fn from_text(input: &str) -> Vec<String> {
+    let tokens: Vec<_> = input.split_whitespace().map(Token::new).collect();
     let mut numbers = Vec::new();
-    let tokens: Vec<_> = input.split_whitespace().collect();
     let mut i = 0;
-    let mut rejected = vec![false; tokens.len()];
-    let mut begin = 0;
-    while begin < tokens.len() {
-        if !numeric_component(tokens[begin]) {
-            begin += 1;
-            continue;
-        }
-        let mut end = begin + 1;
-        while end < tokens.len() && !boundary(tokens[end - 1]) && numeric_component(tokens[end]) {
-            end += 1;
-        }
-        let unsupported = tokens[begin..end].iter().any(|t| unsupported_number(t));
-        let grouped = tokens[begin..end].windows(2).any(|pair| {
-            literal(pair[0]).is_some()
-                && literal(pair[1])
-                    .is_some_and(|n| n.len() == 3 && n.bytes().all(|b| b.is_ascii_digit()))
-        });
-        if unsupported || grouped {
-            rejected[begin..end].fill(true);
-        }
-        begin = end;
-    }
-    let mut negative = false;
+    let mut checked = 0;
     while i < tokens.len() && numbers.len() < 100 {
-        if rejected[i] {
-            negative = false;
-            i += 1;
-            continue;
-        }
-        match word(tokens[i]).as_str() {
-            "минус" => {
-                negative = true;
-                i += 1;
+        if i >= checked {
+            // Отбрасываем неподдерживаемое число целиком, не выводя удобный для разбора фрагмент.
+            let (end, reject) = numeric_run(&tokens, i);
+            checked = end;
+            if reject {
+                i = end;
                 continue;
             }
-            "плюс" => {
-                negative = false;
-                i += 1;
-                continue;
-            }
-            _ => {}
         }
-        let Some((mut value, mut consumed)) = number(&tokens, i) else {
-            negative = false;
-            i += 1;
-            continue;
-        };
-        // «Один момент», «одну секунду» и «ни одного» не сообщают измеренного значения.
-        if consumed == 1
-            && unit(tokens[i]) == Some(1)
-            && (tokens.get(i + 1).is_some_and(|s| {
-                matches!(
-                    word(s).as_str(),
-                    "момент" | "мгновение" | "секунду" | "секундочку" | "минутку"
-                )
-            }) || (i > 0 && word(tokens[i - 1]) == "ни" && !boundary(tokens[i - 1])))
-        {
-            negative = false;
-            i += consumed;
-            continue;
-        }
-        // Часы и минуты показываются вместе, включая произнесённый ведущий ноль.
-        let time_context = tokens[..i]
+        if let Some((value, len)) = GRAMMARS
             .iter()
-            .rev()
-            .take(2)
-            .any(|t| matches!(word(t).as_str(), "сейчас" | "время"));
-        if time_context
-            && !negative
-            && let Ok(hour @ 0..=23) = value.parse::<u8>()
+            .find_map(|grammar| grammar.recognize(&tokens, i))
         {
-            let unit_index = i + consumed;
-            if !boundary(tokens[unit_index - 1])
-                && tokens
-                    .get(unit_index)
-                    .is_some_and(|s| matches!(word(s).as_str(), "час" | "часа" | "часов"))
-                && !boundary(tokens[unit_index])
-                && let Some((minutes, count)) = minutes(&tokens, unit_index + 1)
-                && !boundary(tokens[unit_index + count])
-                && let Ok(minute @ 0..=59) = minutes.parse::<u8>()
-                && tokens.get(unit_index + 1 + count).is_some_and(|s| {
-                    matches!(word(s).as_str(), "минута" | "минуты" | "минут" | "минуту")
-                })
-            {
-                value = format!("{hour:02}:{minute:02}");
-                consumed += count + 2;
-            }
-        }
-        let display = if negative && !value.starts_with('-') {
-            format!("-{value}")
+            numbers.extend(value.display());
+            i += len;
         } else {
-            value
-        };
-        numbers.push(display);
-        negative = false;
-        i += consumed;
+            numbers.extend(tokens[i].literal().map(|lit| lit.display(false)));
+            i += 1;
+        }
     }
     numbers
-}
-
-fn minutes(tokens: &[&str], i: usize) -> Option<(String, usize)> {
-    let (value, count) = number(tokens, i)?;
-    if value == "0"
-        && !boundary(tokens[i + count - 1])
-        && let Some((digit, extra)) = number(tokens, i + count)
-        && digit.parse::<u8>().is_ok_and(|n| n < 10)
-    {
-        return Some((digit, count + extra));
-    }
-    Some((value, count))
 }
 
 /// Время ответа в формате часов: в 12h — без ведущего нуля, как `font::time_glyphs`.
@@ -455,14 +486,57 @@ mod tests {
             ("двадцать одну минуту", vec!["21"]),
             ("Сейчас двадцать один час ноль пять минут", vec!["21:05"]),
             ("Сейчас 21 час 5 минут.", vec!["21:05"]),
+            ("Сейчас плюс девять часов пять минут", vec!["09:05"]),
+            ("Сейчас минус девять часов пять минут", vec!["-9", "5"]),
+            ("плюс", vec![]),
             ("Время 9:05.", vec!["09:05"]),
             ("Температура -12,5, потом 7.5.", vec!["-12.5", "7.5"]),
             ("плюс два градуса, минус двадцать три", vec!["2", "-23"]),
+            ("минус ноль", vec!["-0"]),
             ("5, завтра 6.", vec!["5", "6"]),
             ("123 12-34 1.2.3 -", vec!["123"]),
             ("Одну секунду", vec![]),
             ("одну минутку, сейчас посмотрю", vec![]),
             ("Таймер на 1 секунду", vec!["1"]),
+            ("minus twenty-one and forty two", vec!["-21", "42"]),
+            ("plus sixteen, ninety-nine", vec!["16", "99"]),
+            ("one hundred and twenty-five", vec![]),
+            ("minus, one hundred and twenty-five; six", vec!["6"]),
+            ("one hundred and five and two", vec!["2"]),
+            ("two thousand", vec![]),
+            ("one point five", vec![]),
+            ("one point lead", vec!["1"]),
+            ("one moment, one second please, then two", vec!["2"]),
+            ("one second remains", vec!["1"]),
+            ("1,234", vec!["1.234"]),
+            ("двадцать one and twenty два", vec!["20", "1", "20", "2"]),
+            ("twenty. Five one-off one-10", vec!["20", "5"]),
+            ("It is nine oh five PM", vec!["21:05"]),
+            ("The time is 9:05 PM", vec!["21:05"]),
+            ("9:05", vec!["09:05"]),
+            ("12:05 a.m., 12:05 p.m.", vec!["00:05", "12:05"]),
+            ("9:05. PM", vec!["09:05"]),
+            ("13 five PM", vec!["13", "5"]),
+            ("13, five PM", vec!["13", "17:00"]),
+            ("The wait time is two and a half hours", vec!["2"]),
+            ("The time is two.", vec!["02:00"]),
+            ("The time is two and it's sunny", vec!["02:00"]),
+            ("It’s twenty-one zero five", vec!["21:05"]),
+            ("The time is nine fifty-nine", vec!["09:59"]),
+            ("It's zero o'clock", vec!["00:00"]),
+            ("twelve a.m., twelve p.m.", vec!["00:00", "12:00"]),
+            ("seven thirty P.M.", vec!["19:30"]),
+            ("It's thirteen oh five AM", vec!["13", "5"]),
+            ("thirteen zero five a.m.", vec!["13", "0", "5"]),
+            ("five hours, nine a.m.", vec!["5", "09:00"]),
+            ("It's nine sixty PM", vec!["9", "60"]),
+            ("It is nine. Five minutes remain", vec!["9", "5"]),
+            ("A timer for nine hours five minutes", vec!["9", "5"]),
+            ("It is nine hours five minutes long", vec!["9", "5"]),
+            ("The delivery time is two days", vec!["2"]),
+            ("The wait time is one moment", vec![]),
+            ("one point oh five", vec![]),
+            ("one point oh oh five, then two", vec!["2"]),
         ] {
             assert_eq!(from_text(text), expected, "{text}");
         }
@@ -475,8 +549,19 @@ mod tests {
     }
 
     #[test]
+    fn extraction_stops_at_one_hundred_values() {
+        let reply = format!("{} minus two, then three", "one, ".repeat(99));
+        let numbers = from_text(&reply);
+        assert_eq!(
+            numbers,
+            ["1"; 99].into_iter().chain(["-2"]).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn clock_text_follows_format() {
-        assert_eq!(clock_text("21:05".into(), true), " 9:05");
+        let [english_time] = from_text("It is nine oh five PM").try_into().unwrap();
+        assert_eq!(clock_text(english_time, true), " 9:05");
         assert_eq!(clock_text("00:30".into(), true), "12:30");
         assert_eq!(clock_text("12:00".into(), true), "12:00");
         assert_eq!(clock_text("21:05".into(), false), "21:05");

@@ -1,6 +1,7 @@
 //! Volume, mute, ducking, the HA media player and the Sendspin hooks (controller.cpp "media").
 
 use log::debug;
+use pulsar_core::i18n::language;
 use pulsar_core::{ClockShot, now_ms};
 use pulsar_esphome::{MediaCommand, MediaCommandRequest};
 use pulsar_media::{Channel, PlayState};
@@ -8,6 +9,7 @@ use pulsar_sendspin::SendspinEvent;
 
 use super::logic::{self, cxx_max, cxx_min};
 use super::{Controller, DUCK_GAIN, Pending, SOUNDS};
+use crate::messages;
 
 impl Controller {
     pub(super) fn update_duck(&mut self) {
@@ -246,7 +248,7 @@ impl Controller {
                         false,
                     );
                 }
-                _ => debug!("media command {} ignored", c as u32),
+                _ => debug!("{}", messages::ignored_media_command(language(), c as u32)),
             }
         }
         self.publish_media();

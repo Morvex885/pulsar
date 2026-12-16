@@ -17,8 +17,11 @@ use std::path::{Path, PathBuf};
 use log::warn;
 use pulsar_core::Timers;
 use pulsar_core::fmt::{g6, parse_f32_prefix};
+use pulsar_core::i18n::{Language, language};
 use pulsar_esphome::LightState;
 use pulsar_zigbee::Mode;
+
+use crate::messages;
 
 /// A change is written this long after the last one.
 pub const SAVE_DELAY_MS: u64 = 1000;
@@ -91,6 +94,7 @@ pub struct Settings {
     /// Radio image version given up on (the radio did not take it); not written again until the
     /// role changes or another image version is installed.
     pub zigbee_flash_failed: u32,
+    pub language: Language,
 }
 
 impl Default for Settings {
@@ -134,6 +138,7 @@ impl Default for Settings {
             update_attempt: String::new(),
             zigbee_role: Mode::Off,
             zigbee_flash_failed: 0,
+            language: Language::default(),
         }
     }
 }
@@ -167,6 +172,7 @@ impl Settings {
     /// invalid byte becomes U+FFFD. Such values never come from HA (its strings are UTF-8) nor
     /// from either daemon's own writes.
     pub fn parse(&mut self, text: &[u8]) {
+        self.language = Language::default();
         for line in text.split(|&b| b == b'\n') {
             let Some(eq) = line.iter().position(|&b| b == b'=') else {
                 continue;
@@ -177,6 +183,7 @@ impl Settings {
             let on = v == "1";
             match k {
                 b"bluetooth_enabled" => self.bluetooth_enabled = on,
+                b"language" => self.language = Language::from_code(&v).unwrap_or_default(),
                 b"volume2" => {
                     self.volume = fv;
                     self.has_volume = true;
@@ -270,7 +277,7 @@ impl Settings {
              led_speed={}\nvoice_indication={}\nthinking_sound={}\nled_case_color={}\nclock_music={}\n\
              clock_auto_brightness={}\nfollowup_duration_s={}\nclock_format={}\n\
              command_start_offset_ms={}\nclock_spoken_numbers={}\nmic_gain_db={}\n\
-             wake_sound={}\nclock_colon_blink={}\nbluetooth_enabled={}\n",
+             wake_sound={}\nclock_colon_blink={}\nbluetooth_enabled={}\nlanguage={}\n",
             f(self.volume),
             f(self.volume_legacy),
             b(self.muted),
@@ -305,6 +312,7 @@ impl Settings {
             b(self.wake_sound),
             b(self.clock_colon_blink),
             b(self.bluetooth_enabled),
+            self.language.code(),
         )
     }
 
@@ -318,7 +326,7 @@ impl Settings {
         let mut f = match File::create(&tmp) {
             Ok(f) => f,
             Err(e) => {
-                warn!("cannot write {}: {e}", tmp.display());
+                warn!("{}", messages::cannot_write(language(), tmp.display(), e));
                 return false;
             }
         };
@@ -328,7 +336,7 @@ impl Settings {
         // close(2) is not checked: fsync has already reported any write-back error.
         drop(f);
         if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
-            warn!("cannot write {}: {e}", path.display());
+            warn!("{}", messages::cannot_write(language(), path.display(), e));
             let _ = std::fs::remove_file(&tmp);
             return false;
         }
@@ -339,7 +347,7 @@ impl Settings {
             _ => Path::new("."),
         };
         if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
-            warn!("cannot sync {}: {e}", dir.display());
+            warn!("{}", messages::cannot_sync(language(), dir.display(), e));
         }
         true
     }

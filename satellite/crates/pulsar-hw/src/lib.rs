@@ -8,6 +8,7 @@ mod input;
 mod led_fx;
 mod led_panel;
 mod leds;
+mod messages;
 #[allow(unsafe_code)]
 mod sys;
 
@@ -16,9 +17,9 @@ pub use leds::{LedsHandle, Rgb, case_colors, effect_names, music_styles, spawn_l
 
 /// strerror(3) text of an OS error, as the C++ daemon logged it (without " (os error N)").
 fn errstr(e: &std::io::Error) -> String {
-    let s = e.to_string();
-    match s.find(" (os error") {
-        Some(i) => s[..i].to_owned(),
-        None => s,
+    let mut s = e.to_string();
+    if let Some(i) = s.find(" (os error") {
+        s.truncate(i);
     }
+    s
 }

@@ -130,7 +130,7 @@ func probe(s string, ours bool) {
 	}
 	compat, err := sh(s, `tr '\0' '\n' </proc/device-tree/compatible`)
 	if err != nil {
-		skip("adb not usable (unauthorized or offline)")
+		skip(tr("adb_unusable"))
 		return
 	}
 	code, supported := stationCode(compat)
@@ -146,46 +146,46 @@ func probe(s string, ours bool) {
 		}
 	}
 	if code == "" {
-		skip("not a Yandex Station")
+		skip(tr("not_yandex_station"))
 		return
 	}
 	name := modelName(code)
 	if name == "" {
-		name = "unknown Yandex device"
+		name = tr("unknown_yandex_device")
 	}
 	name += " (" + code + ")"
 	if !supported {
-		skip(name + " — not supported yet, skipped")
+		skip(tr("station_unsupported", name))
 		return
 	}
 	if uid, _ := sh(s, "id -u"); uid != "0" {
-		skip(name + " — adb is not root, skipped")
+		skip(tr("station_not_root", name))
 		return
 	}
 	// `; true`: a missing loader is not an error. Without it the last [ -x ] exits 1 on a
 	// normal Midi (no armhf loader) and sh() reports a failure that is not an adb failure.
 	loaders, err := sh(s, `[ -x /lib/ld-linux-aarch64.so.1 ] && echo aarch64; [ -x /lib/ld-linux-armhf.so.3 ] && echo armhf; true`)
 	if err != nil {
-		skip("adb not usable (unauthorized or offline)")
+		skip(tr("adb_unusable"))
 		return
 	}
 	arch := archOf(code, strings.Fields(loaders))
 	if arch == "" {
-		skip(name + " — unsupported userland ABI, skipped")
+		skip(tr("station_unsupported_abi", name))
 		return
 	}
 	var state string
 	if _, err := sh(s, "pidof pulsar >/dev/null"); err == nil {
-		state = "satellite running"
+		state = tr("satellite_running")
 	} else if _, err := sh(s, "[ -x "+dataDir+"/pulsar ]"); err == nil {
-		state = "satellite installed, not running"
+		state = tr("satellite_not_running")
 	} else {
-		state = "stock Yandex"
+		state = tr("stock_yandex")
 	}
 	found = append(found, station{serial: s, arch: arch, code: code, zigbee: hasZigbee(code)})
 	note := ""
 	if arch != abis(code)[0] {
-		note = ", " + arch + " build"
+		note = tr("station_build_note", arch)
 	}
-	fmt.Printf("  [%d] %s: %s — %s%s\n", len(found), s, name, state, note)
+	fmt.Println(tr("station_choice_row", len(found), s, name, state, note))
 }

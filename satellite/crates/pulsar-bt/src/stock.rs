@@ -6,6 +6,9 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use pulsar_core::i18n::language;
+
+use crate::messages as msg;
 use tokio::process::Command;
 use tokio::time::{Instant, sleep, timeout_at};
 
@@ -69,9 +72,7 @@ impl Stock {
             .stderr(Stdio::null())
             .output()?;
         if !out.status.success() || out.stdout != LOCK_PROTOCOL {
-            return Err(io::Error::other(
-                "ctl.sh does not support Bluetooth owner locking",
-            ));
+            return Err(io::Error::other(msg::no_owner_lock(language())));
         }
         Ok(())
     }
@@ -97,7 +98,7 @@ impl Stock {
             || meta.uid() != fs::metadata("/proc/self")?.uid()
             || meta.mode() & 0o7777 != 0o600
         {
-            return Err(io::Error::other("invalid Bluetooth ownership lock"));
+            return Err(io::Error::other(msg::invalid_lock(language())));
         }
         file.try_lock()?;
         Ok(file)
@@ -166,7 +167,7 @@ impl Stock {
             let lock = stock.lock()?;
             stock.require_ctl(&stock.ctl_path())?;
             if stock.ownership()? != Ownership::Owned {
-                return Err(io::Error::other("Bluetooth ownership no longer confirmed"));
+                return Err(io::Error::other(msg::ownership_lost(language())));
             }
             let (exe, running) = Self::player_status()?;
             Ok::<_, io::Error>((lock, exe, running))
@@ -178,9 +179,7 @@ impl Stock {
     fn player_status() -> io::Result<(PathBuf, bool)> {
         let init = fs::metadata(INIT)?;
         if !init.is_file() || init.permissions().mode() & 0o111 == 0 {
-            return Err(io::Error::other(
-                "stock player init script is not executable",
-            ));
+            return Err(io::Error::other(msg::stock_not_executable(language())));
         }
         let exe = fs::canonicalize(PLAYER)?;
         let running = Self::running(&exe)?;
@@ -211,15 +210,15 @@ impl Stock {
             .kill_on_drop(true);
         let status = tokio::time::timeout(Duration::from_secs(10), cmd.status())
             .await
-            .map_err(|_| io::Error::other("stock restore timed out"))??;
+            .map_err(|_| io::Error::other(msg::restore_timeout(language())))??;
         if !status.success() {
-            return Err(io::Error::other("stock restore failed"));
+            return Err(io::Error::other(msg::restore_failed(language())));
         }
         let stock = self.clone();
         tokio::task::spawn_blocking(move || {
             let _lock = stock.lock()?;
             if stock.ownership()? != Ownership::Vacant {
-                return Err(io::Error::other("stock restore left ownership markers"));
+                return Err(io::Error::other(msg::restore_markers(language())));
             }
             Ok(())
         })
@@ -262,19 +261,19 @@ impl Stock {
             [b'0' | b'1', b' ', b'0' | b'1', b' ', b'0' | b'1', b'\n']
         ) || file.read(&mut [0])? != 0
         {
-            return Err(io::Error::other("invalid Bluetooth owner snapshot"));
+            return Err(io::Error::other(msg::invalid_owner_snapshot(language())));
         }
         Ok(Some(format))
     }
 
     fn record(&self, [pairable, discoverable]: [bool; 2], running: bool) -> io::Result<()> {
         if self.marker.as_ref() == Path::new(LEGACY_MARKER) {
-            return Err(io::Error::other("legacy Bluetooth owner is restore-only"));
+            return Err(io::Error::other(msg::legacy_owner(language())));
         }
         if self.ownership()? != Ownership::Vacant {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "Bluetooth owner marker exists",
+                msg::owner_exists(language()),
             ));
         }
         // Сначала .pending, затем снимок, затем первая мутация. После сбоя между
@@ -346,7 +345,7 @@ fn private_marker(path: &Path, sizes: &[u64]) -> io::Result<Option<fs::File>> {
         || meta.mode() & 0o7777 != 0o600
         || !sizes.contains(&meta.len())
     {
-        return Err(io::Error::other("invalid Bluetooth owner marker"));
+        return Err(io::Error::other(msg::invalid_owner_marker(language())));
     }
     Ok(Some(file))
 }
@@ -433,9 +432,9 @@ async fn stop_player(
     let mut cmd = Command::from(stop_command(lock, path)?);
     let status = tokio::time::timeout(Duration::from_secs(2), cmd.status())
         .await
-        .map_err(|_| io::Error::other("stock player stop timed out"))??;
+        .map_err(|_| io::Error::other(msg::stop_timeout(language())))??;
     if !status.success() || running.await? {
-        return Err(io::Error::other("stock player did not stop"));
+        return Err(io::Error::other(msg::stop_failed(language())));
     }
     Ok(())
 }

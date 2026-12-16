@@ -21,6 +21,9 @@ use std::sync::LazyLock;
 
 use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_NOW};
 use log::{error, info, warn};
+use pulsar_core::i18n::language;
+
+use crate::messages;
 
 use crate::player::{ErrorInfo, Msg};
 
@@ -209,7 +212,10 @@ unsafe fn req<T: Copy>(lib: &Library, name: &CStr, ok: &mut bool) -> Option<T> {
     // SAFETY: forwarded caller guarantee.
     let s = unsafe { opt::<T>(lib, name) };
     if s.is_none() {
-        error!("player: missing symbol {}", name.to_string_lossy());
+        error!(
+            "{}",
+            messages::gst_symbol(language(), name.to_string_lossy())
+        );
         *ok = false;
     }
     s
@@ -227,12 +233,12 @@ fn load_api() -> Option<Api> {
     // A failed load keeps the libraries already opened (never dlclose: their initialisers may
     // have registered state, e.g. GLib types, that outlives a close).
     let iconv = open("libiconv.so")
-        .inspect_err(|e| warn!("player: dlopen libiconv: {e}"))
+        .inspect_err(|e| warn!("{}", messages::gst_dlopen(language(), "libiconv", e)))
         .ok();
     let glib = match open("libglib.so") {
         Ok(l) => l,
         Err(e) => {
-            error!("player: dlopen libglib.so: {e}");
+            error!("{}", messages::gst_dlopen(language(), "libglib.so", e));
             std::mem::forget(iconv);
             return None;
         }
@@ -240,7 +246,10 @@ fn load_api() -> Option<Api> {
     let gst = match open("libquasar_gstreamer.so") {
         Ok(l) => l,
         Err(e) => {
-            error!("player: dlopen libquasar_gstreamer.so: {e}");
+            error!(
+                "{}",
+                messages::gst_dlopen(language(), "libquasar_gstreamer.so", e)
+            );
             std::mem::forget((iconv, glib));
             return None;
         }
@@ -364,10 +373,13 @@ pub(crate) fn init(api: &Api) -> bool {
     let mut err: Gp = ptr::null_mut();
     // SAFETY: no argv; out-pointer to a local.
     if unsafe { (api.init_check)(ptr::null_mut(), ptr::null_mut(), &mut err) } == 0 {
-        // SAFETY: null or the GError gst_init_check set.
-        error!("player: gst_init_check failed: {}", unsafe {
-            gerror_message(err)
-        });
+        error!(
+            "{}",
+            messages::gst_init_failed(language(), {
+                // SAFETY: null or the GError gst_init_check set.
+                unsafe { gerror_message(err) }
+            })
+        );
         free_error(api, err);
         return false;
     }
@@ -383,7 +395,7 @@ pub(crate) fn init(api: &Api) -> bool {
                 unsafe { register() };
                 regs += 1;
             }
-            None => warn!("player: plugin {p} not present"),
+            None => warn!("{}", messages::gst_missing_plugin(language(), p)),
         }
     }
     // TLS backend for souphttpsrc (https://): glib-networking's OpenSSL module is linked
@@ -396,7 +408,7 @@ pub(crate) fn init(api: &Api) -> bool {
         // SAFETY: see above.
         unsafe { tls(ptr::null_mut()) };
     }
-    info!("player: gstreamer initialised, {regs} plugins registered");
+    info!("{}", messages::gst_initialized(language(), regs));
     true
 }
 
@@ -495,16 +507,24 @@ impl Pipeline {
         // SAFETY: NUL-terminated description, out-pointer to a local.
         let el = unsafe { (api.parse_launch)(desc.as_ptr(), &mut err) };
         let Some(el) = NonNull::new(el) else {
-            // SAFETY: null or the GError gst_parse_launch set.
-            error!("player: cannot create playbin: {}", unsafe {
-                gerror_message(err)
-            });
+            error!(
+                "{}",
+                messages::gst_create_playbin(language(), {
+                    // SAFETY: null or the GError gst_parse_launch set.
+                    unsafe { gerror_message(err) }
+                })
+            );
             free_error(api, err);
             return None;
         };
         if !err.is_null() {
-            // SAFETY: the GError gst_parse_launch set for a recoverable problem.
-            warn!("player: playbin: {}", unsafe { gerror_message(err) });
+            warn!(
+                "{}",
+                messages::gst_playbin_warning(language(), {
+                    // SAFETY: the GError gst_parse_launch set for a recoverable problem.
+                    unsafe { gerror_message(err) }
+                })
+            );
             free_error(api, err);
         }
         Some(Pipeline {

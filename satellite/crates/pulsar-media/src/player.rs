@@ -21,7 +21,10 @@ use std::thread::JoinHandle;
 use log::{debug, error, info, warn};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use pulsar_core::i18n::language;
 use pulsar_core::model::Model;
+
+use crate::messages;
 
 use crate::gst::{self, Api, Call, MainLoop, Pipeline};
 use crate::pcm_out::{self, OutEvent, Output};
@@ -457,7 +460,10 @@ impl Machine {
         if prev == s {
             return;
         }
-        debug!("player: ch{} {} -> {}", ch.index(), prev.name(), s.name());
+        debug!(
+            "{}",
+            messages::player_state(language(), ch.index(), prev.name(), s.name())
+        );
         let c = &mut self.chans[ch.index()];
         if ch == Channel::Music && s == PlayState::Playing && !c.music_start_reported {
             c.music_start_reported = true;
@@ -513,10 +519,8 @@ impl Machine {
         let c = &self.chans[ch.index()];
         let uri = to_uri(&c.urls[c.index]).into_owned();
         info!(
-            "player: ch{} play [{}/{}] {uri}",
-            ch.index(),
-            c.index + 1,
-            c.urls.len()
+            "{}",
+            messages::play(language(), ch.index(), c.index + 1, c.urls.len(), &uri)
         );
         self.backend.set_state(ch, GstState::Null);
         // After NULL: the fdsink no longer writes the fd the output closes.
@@ -529,7 +533,7 @@ impl Machine {
             let item = self.out_gen;
             self.chans[ch.index()].out_gen = item;
             if !self.backend.out_begin(item) {
-                error!("player: ch{} no output for {uri}", ch.index());
+                error!("{}", messages::no_output(language(), ch.index(), &uri));
                 self.advance(ch, false);
                 return;
             }
@@ -547,7 +551,10 @@ impl Machine {
             GstState::Paused
         };
         if !self.backend.set_state(ch, target) {
-            error!("player: ch{} set_state failed for {uri}", ch.index());
+            error!(
+                "{}",
+                messages::set_state_failed(language(), ch.index(), &uri)
+            );
             self.advance(ch, false);
         }
     }
@@ -577,8 +584,8 @@ impl Machine {
         };
         c.retries = retries;
         warn!(
-            "player: ch{} network failure, retry {retries}/{MAX_RETRIES} in {delay} ms",
-            ch.index()
+            "{}",
+            messages::network_retry(language(), ch.index(), retries, MAX_RETRIES, delay)
         );
         if let Some(pos) = self.backend.query_position(ch)
             && pos > 0
@@ -633,7 +640,7 @@ impl Machine {
         let i = ch.index();
         match msg {
             Msg::Eos => {
-                info!("player: ch{i} EOS");
+                info!("{}", messages::eos(language(), i));
                 if ch == Channel::Announce {
                     // Done once the output has played the rest (OutEvent::PlayedOut).
                     self.backend.set_state(ch, GstState::Null);
@@ -644,9 +651,13 @@ impl Machine {
             }
             Msg::Error(err) => {
                 error!(
-                    "player: ch{i} error: {} ({})",
-                    err.message,
-                    err.debug.as_deref().unwrap_or("")
+                    "{}",
+                    messages::player_error(
+                        language(),
+                        i,
+                        &err.message,
+                        err.debug.as_deref().unwrap_or("")
+                    )
                 );
                 let c = &self.chans[i];
                 let backend = &self.backend;
@@ -657,7 +668,7 @@ impl Machine {
                     self.advance(ch, false);
                 }
             }
-            Msg::Warning(message) => warn!("player: ch{i} warning: {message}"),
+            Msg::Warning(message) => warn!("{}", messages::player_warning(language(), i, message)),
             // ANNOUNCE's output primes itself: queue2 drains into playsink's queue, so after the
             // start its level does not show what is left to play, and pausing would cost what
             // the output holds.
@@ -665,7 +676,7 @@ impl Machine {
             Msg::Buffering(pct) => {
                 let buf = pct < 100;
                 if buf != self.chans[i].buffering {
-                    debug!("player: ch{i} buffering {pct}%");
+                    debug!("{}", messages::buffering(language(), i, pct));
                     self.chans[i].buffering = buf;
                     self.apply_target_state(ch);
                 }
@@ -677,14 +688,19 @@ impl Machine {
                 {
                     let pos = std::mem::take(&mut self.chans[i].resume_ns);
                     let sought = self.backend.seek(ch, pos);
+                    let lang = language();
                     info!(
-                        "player: ch{i} {} at {} ms",
-                        if sought {
-                            "resumed"
-                        } else {
-                            "cannot seek, restarted"
-                        },
-                        pos / 1_000_000
+                        "{}",
+                        messages::seek(
+                            lang,
+                            i,
+                            if sought {
+                                messages::resumed(lang)
+                            } else {
+                                messages::restarted(lang)
+                            },
+                            pos / 1_000_000
+                        )
                     );
                 }
                 // ANNOUNCE is PLAYING once its output started (OutEvent::Started).
@@ -727,7 +743,7 @@ impl Machine {
             }
             OutEvent::PlayedOut(_) => {
                 c.out_gen = 0;
-                info!("player: ch{} played out", ch.index());
+                info!("{}", messages::played_out(language(), ch.index()));
                 self.advance(ch, true);
             }
             OutEvent::Failed(_) => {
@@ -809,7 +825,7 @@ impl Machine {
         if !self.chans[ch.index()].active {
             return;
         }
-        info!("player: ch{} stop", ch.index());
+        info!("{}", messages::stop(language(), ch.index()));
         self.halt(ch, false);
     }
 
@@ -994,7 +1010,7 @@ impl Drop for GlibThread {
         if let Some(t) = self.thread.take()
             && t.join().is_err()
         {
-            error!("player: GLib thread panicked");
+            error!("{}", messages::glib_panicked(language()));
         }
     }
 }
@@ -1014,7 +1030,7 @@ fn new_pipeline(api: &'static Api, ch: Channel, model: &'static Model) -> Option
     let desc = format!("playbin name=ch{} audio-sink=\"{sink}\"", ch.index());
     let mut p = Pipeline::launch(api, &CString::new(desc).ok()?)?;
     if ch == Channel::Announce && !p.find_out_sink(OUT_SINK) {
-        error!("player: ch{} has no output sink", ch.index());
+        error!("{}", messages::no_sink(language(), ch.index()));
         return None;
     }
     p.set_flags(PLAY_FLAGS);
@@ -1028,7 +1044,7 @@ fn start(shared: &Arc<Shared>, model: &'static Model) -> Option<GlibThread> {
     // One player per process: its GLib thread owns the default main context.
     static STARTED: AtomicBool = AtomicBool::new(false);
     if STARTED.swap(true, Ordering::Relaxed) {
-        error!("player: already started, one player per process");
+        error!("{}", messages::player_already_started(language()));
         return None;
     }
     let api = gst::load()?;
@@ -1072,7 +1088,7 @@ fn start(shared: &Arc<Shared>, model: &'static Model) -> Option<GlibThread> {
             thread: Some(t),
         }),
         Err(e) => {
-            error!("player: thread: {e}");
+            error!("{}", messages::player_thread(language(), e));
             None
         }
     }
@@ -1092,14 +1108,14 @@ pub struct PlayerHandle {
 }
 
 /// Starts the player on the model's ALSA PCM (`Model::playback_pcm`) with its output gates. A
-/// failed dlopen / gst_init is logged ("player init failed") and gives a degraded handle: every
+/// failed dlopen / gst_init is logged and gives a degraded handle: every
 /// play() ends with Done(false) at once and state() stays Idle.
 pub fn spawn(model: &'static Model) -> (PlayerHandle, UnboundedReceiver<PlayerEvent>) {
     let (tx, rx) = unbounded_channel();
     let shared = Arc::new(Shared::new(tx));
     let exec = start(&shared, model).map(|t| Box::new(t) as Box<dyn Exec>);
     if exec.is_none() {
-        error!("player init failed");
+        error!("{}", messages::player_init_failed(language()));
     }
     (PlayerHandle::new(shared, exec), rx)
 }

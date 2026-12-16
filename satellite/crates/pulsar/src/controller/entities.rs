@@ -4,6 +4,7 @@
 use log::{error, info, warn};
 use pulsar_audio::ModelId;
 use pulsar_bt::{BtAction, BtEvent};
+use pulsar_core::i18n::{Language, language, set_language};
 use pulsar_core::now_ms;
 use pulsar_esphome::{
     ActionId, ApiEvent, BinarySensorId, ButtonId, EventId, LightState, NumberId, SelectId,
@@ -18,6 +19,7 @@ use super::logic::{self, AutoUpdate, cxx_clamp, cxx_max, cxx_min};
 use super::{
     Controller, ExitReason, Tk, UPDATE_IDLE_RETRY_MS, clock_face_index, light_rgb, model_dir,
 };
+use crate::messages;
 use crate::version::VERSION;
 
 impl Controller {
@@ -25,7 +27,7 @@ impl Controller {
         match ev {
             ApiEvent::ClientConnected { client_info } => self.on_client_connected(&client_info),
             ApiEvent::ClientDisconnected => {
-                warn!("Home Assistant disconnected");
+                warn!("{}", messages::ha_disconnected(language()));
                 self.voice_link_lost();
             }
             ApiEvent::VoiceSubscribed(s) => self.on_voice_subscribed(s),
@@ -64,7 +66,7 @@ impl Controller {
     }
 
     fn on_client_connected(&mut self, client_info: &str) {
-        info!("Home Assistant connected: {client_info}");
+        info!("{}", messages::ha_connected(language(), client_info));
         self.error_shown = false;
         self.publish_media();
         self.publish_microphones();
@@ -98,6 +100,7 @@ impl Controller {
         api.publish_select(SelectId::MusicViz, &self.st.music_viz);
         api.publish_select(SelectId::ClockMusic, &self.st.clock_music);
         api.publish_select(SelectId::ClockFormat, &self.st.clock_format);
+        api.publish_select(SelectId::Language, self.st.language.label());
         api.publish_select(SelectId::CaseColor, self.case_color_option());
         if let Some(z) = &self.zigbee {
             api.publish_select(
@@ -138,19 +141,17 @@ impl Controller {
                 self.persist();
             }
         }
-        info!("time from HA: epoch={epoch} tz='{tz}' (local clock now follows TZ)");
+        info!("{}", messages::ha_time(language(), epoch, tz));
     }
 
     fn on_restart(&mut self) {
         // A restart cuts the upload short (the shutdown watchdog does not wait ~25 s); the radio
         // would be written again on the next start, but stays without Zigbee meanwhile.
         if self.zigbee_flashing() {
-            warn!(
-                "restart requested from Home Assistant: refused while the Zigbee radio is being written"
-            );
+            warn!("{}", messages::ha_restart_refused(language()));
             return;
         }
-        warn!("restart requested from Home Assistant");
+        warn!("{}", messages::ha_restart(language()));
         self.exit = Some(ExitReason::Restart);
     }
 
@@ -249,7 +250,7 @@ impl Controller {
                     && self.phase == logic::Phase::Listening
                     && self.followup.awaiting_speech()
                 {
-                    info!("follow-up: turned off, conversation ends");
+                    info!("{}", messages::followup_disabled(language()));
                     self.end_silent_followup();
                 }
             }
@@ -293,6 +294,25 @@ impl Controller {
 
     fn on_select(&mut self, id: SelectId, option: String) {
         match id {
+            SelectId::Language => {
+                if let Some(lang) = Language::from_label(&option)
+                    && lang != self.st.language
+                {
+                    self.st.language = lang;
+                    set_language(lang);
+                    let _ = self.persist_now();
+                    // Повторный on_bt может включить звук и изменить источник аудио.
+                    if let Some(status) = self.bt.as_ref().and_then(|bt| bt.error_status()) {
+                        self.api
+                            .publish_text_sensor(TextSensorId::Bluetooth, &status);
+                    }
+                    if let Some(status) = self.zigbee.as_ref().and_then(|z| z.error_status()) {
+                        self.api.publish_text_sensor(TextSensorId::Zigbee, &status);
+                        self.zigbee_status = status;
+                    }
+                }
+                self.api.publish_select(id, self.st.language.label());
+            }
             SelectId::ZigbeeMode => {
                 if self.zigbee.is_none() {
                     return;
@@ -307,8 +327,8 @@ impl Controller {
                 // The role starts with the daemon, which writes the radio firmware it needs; the
                 // coordinator's mDNS advertisement is only made in that role.
                 warn!(
-                    "zigbee: role {} chosen, restarting",
-                    pulsar_zigbee::role(role).name
+                    "{}",
+                    messages::zigbee_role(language(), pulsar_zigbee::role(role).name)
                 );
                 self.st.zigbee_role = role;
                 self.st.zigbee_flash_failed = 0;
@@ -366,7 +386,7 @@ impl Controller {
             return;
         };
         if z.mode() != Mode::Router {
-            warn!("zigbee: join/leave only apply to the router role");
+            warn!("{}", messages::zigbee_router_only(language()));
             return;
         }
         match id {
@@ -377,13 +397,11 @@ impl Controller {
 
     fn on_action(&mut self, id: ActionId, value: String, seconds: i32) {
         let text = id == ActionId::ClockShowText;
-        info!(
-            "clock: temporary {} '{value}' for {seconds} s",
-            if text { "text" } else { "face" }
-        );
         if text {
+            info!("{}", messages::clock_text(language(), &value, seconds));
             self.clock.show_temporary_text(value, seconds);
         } else {
+            info!("{}", messages::clock_face(language(), &value, seconds));
             self.clock
                 .show_temporary_face(clock_face_index(&value), seconds);
         }
@@ -394,12 +412,12 @@ impl Controller {
             return self.leds.clear_temporary();
         }
         let Some(rgb) = logic::parse_led_color(color) else {
-            warn!("led_show: bad colour '{color}'");
+            warn!("{}", messages::led_bad_colour(language(), color));
             return;
         };
         info!(
-            "leds: show '{effect}' #{:02x}{:02x}{:02x}, {seconds} s requested",
-            rgb.r, rgb.g, rgb.b
+            "{}",
+            messages::led_show(language(), &effect, rgb.r, rgb.g, rgb.b, seconds)
         );
         self.leds.show_temporary(effect, rgb, seconds);
     }
@@ -427,7 +445,7 @@ impl Controller {
                 .set_active_wake_words(Some(request), Vec::new(), None);
             return;
         }
-        info!("wake word requested: {id}");
+        info!("{}", messages::wake_requested(language(), &id));
         let req = self.mic.set_model(model_dir(&id));
         self.wake_switch.requested(req, request);
     }
@@ -435,7 +453,7 @@ impl Controller {
     /// Запоминаем первую загруженную модель или применённый выбор HA, независимо от ACK.
     pub(super) fn on_wake_model(&mut self, req: Option<ModelId>, id: String, ok: bool) {
         if !ok && (req.is_some() || id.is_empty()) {
-            warn!("wake word model did not load; active: {id:?}");
+            warn!("{}", messages::wake_model_failed(language(), &id));
         }
         let (request, changed) = self.wake_switch.report(&mut self.st, req, &id, ok);
         if changed {
@@ -459,7 +477,7 @@ impl Controller {
     }
 
     fn wake_word_changed(&mut self, id: &str) {
-        info!("wake word -> {id}");
+        info!("{}", messages::wake_changed(language(), id));
         self.persist();
     }
 
@@ -474,11 +492,11 @@ impl Controller {
                     self.cancel_arbitration();
                 }
                 self.hw_mic_muted = m;
-                info!("hardware mic mute: {}", u8::from(m));
+                info!("{}", messages::hardware_mic_mute(language(), u8::from(m)));
                 self.api.publish_binary_sensor(BinarySensorId::HwMicMute, m);
                 let sw_muted = logic::sw_mute_after_hw_event(self.st.mic_muted, ev);
                 if sw_muted != self.st.mic_muted {
-                    info!("mute button lifted the mute from Home Assistant");
+                    info!("{}", messages::ha_mic_unmute(language()));
                     self.st.mic_muted = sw_muted;
                     // A lost write leaves the speaker muted after a restart (the safe side).
                     self.persist();
@@ -493,8 +511,12 @@ impl Controller {
             InputEvent::MuteToggle => {
                 let muted = !self.mic_muted();
                 info!(
-                    "mic mute button: {}",
-                    if muted { "muted" } else { "unmuted" }
+                    "{}",
+                    if muted {
+                        messages::mic_button_muted(language())
+                    } else {
+                        messages::mic_button_unmuted(language())
+                    }
                 );
                 self.st.mic_muted = muted;
                 if muted {
@@ -553,8 +575,7 @@ impl Controller {
         }
     }
 
-    /// The status is read only here and when a client connects (as the C++ hook and
-    /// on_client_connected); right after join()/leave() it may still be the previous one.
+    /// Сразу после join()/leave() статус ещё может быть прежним.
     pub(super) fn on_zigbee(&mut self, ev: ZigbeeEvent) {
         match ev {
             ZigbeeEvent::Changed => {
@@ -629,7 +650,7 @@ impl Controller {
             "off" => self.set_bluetooth(false),
             _ => match (self.bt.as_ref(), BtAction::parse(action)) {
                 (Some(bt), Some(a)) => bt.avr(a),
-                (_, None) => warn!("bluetooth: unknown action"),
+                (_, None) => warn!("{}", messages::bluetooth_unknown_action(language())),
                 (None, _) => {}
             },
         }
@@ -698,18 +719,18 @@ impl Controller {
         ) {
             AutoUpdate::No => {}
             AutoUpdate::WaitIdle => self.timers.set(Tk::UpdateRetry, UPDATE_IDLE_RETRY_MS),
-            AutoUpdate::Install => self.install_update("automatic"),
+            AutoUpdate::Install => self.install_update(true),
         }
     }
 
-    fn install_update(&mut self, why: &str) {
+    fn install_update(&mut self, automatic: bool) {
         // A check not handled yet would still replace the release (C++ busy() until then).
         if self.updater.busy() || self.update_installing || self.pending_check.is_some() {
             return;
         }
         if self.zigbee_flashing() {
             // The install ends with a restart.
-            warn!("update: not while the Zigbee radio is being written");
+            warn!("{}", messages::update_zigbee_busy(language()));
             return;
         }
         let binary = if let Some(path) =
@@ -724,13 +745,13 @@ impl Controller {
                 Ok((installed.dev(), installed.ino()) == (running.dev(), running.ino()))
             });
             if !matches!(same_inode, Ok(true)) {
-                warn!("update: installed binary no longer matches the running binary");
+                warn!("{}", messages::update_binary_mismatch(language()));
                 return;
             }
             std::path::PathBuf::from(path)
         } else {
             let Ok(exe) = std::fs::read_link("/proc/self/exe") else {
-                error!("update: cannot find the running binary");
+                error!("{}", messages::update_missing_binary(language()));
                 return;
             };
             std::path::PathBuf::from(logic::strip_deleted(exe.as_os_str()))
@@ -738,15 +759,19 @@ impl Controller {
         let Some(r) = self.release.clone() else {
             return;
         };
-        warn!("installing release {} ({why})", r.version);
+        if automatic {
+            warn!("{}", messages::install_automatic(language(), &r.version));
+        } else {
+            warn!("{}", messages::install_requested(language(), &r.version));
+        }
         let previous = std::mem::replace(&mut self.st.update_attempt, r.version.clone());
         // On disk before the updater can replace the binary: still set under another version
         // after a restart, it tells that the release was rolled back. Without it a bad release
         // would carry no marker and automatic updates would install it again.
         if !self.persist_now() {
             warn!(
-                "update to {}: update_attempt not written to state.conf, install refused",
-                r.version
+                "{}",
+                messages::update_attempt_not_saved(language(), &r.version)
             );
             self.st.update_attempt = previous;
             self.install_failed();
@@ -768,7 +793,7 @@ impl Controller {
             UpdateCommand::Install(requested) => {
                 let release = self.release.as_ref().map_or("", |r| r.version.as_str());
                 if logic::manual_update(&mut self.pending_check, requested, release, VERSION) {
-                    self.install_update("requested from Home Assistant");
+                    self.install_update(false);
                 }
             }
             UpdateCommand::None => {}
@@ -783,12 +808,16 @@ impl Controller {
                 };
                 let checked = match result {
                     Err(e) => {
-                        info!("update check: {e}");
+                        let lang = language();
+                        info!("{}", messages::update_check_failed(lang, e.render(lang)));
                         false
                     }
                     Ok(r) => {
                         if r.version != self.release_version() {
-                            info!("latest release {} (running {VERSION})", r.version);
+                            info!(
+                                "{}",
+                                messages::latest_release(language(), &r.version, VERSION)
+                            );
                         }
                         self.release = Some(r);
                         self.publish_update();
@@ -813,14 +842,18 @@ impl Controller {
                 let version = std::mem::take(&mut self.install_version);
                 match result {
                     Ok(()) => {
-                        warn!("installed {version}, restarting");
+                        warn!("{}", messages::release_installed(language(), &version));
                         self.update_progress = 100.0;
                         self.publish_update();
                         self.timers.set(Tk::UpdateExit, 500);
                     }
-                    Err((err, fatal)) => {
-                        error!("update to {version} failed: {err}");
-                        if !fatal {
+                    Err(err) => {
+                        let lang = language();
+                        error!(
+                            "{}",
+                            messages::update_failed(lang, &version, err.render(lang))
+                        );
+                        if !err.is_fatal() {
                             // A network failure: the next check tries again.
                             self.st.update_attempt.clear();
                             // Left set by a crash, it would make automatic updates skip it. A

@@ -13,6 +13,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use log::{error, info, warn};
+use pulsar_core::i18n::{Language, language};
+
+use crate::messages as msg;
 
 use ffi::ConfReadError;
 pub use ffi::{Lib, LoadError, Spotter, SpotterConf, Vqe, VqeStep, preload_deps};
@@ -179,9 +182,9 @@ fn anchor_samples(unhandled: Option<i32>, nch: usize) -> Option<usize> {
 /// фразы, по одной на высказывание (`DEBOUNCE_MS` после предыдущего хита). При `nch` Some у
 /// каждого хита читается якорь: сразу после phrase и до следующего события, как в `FeedData`
 /// библиотеки, — в другой момент библиотека делает abort.
-pub(crate) fn drain_events(
+fn drain_events(
     src: &mut impl EventSource,
-    what: &str,
+    kind: SpotterKind,
     nch: Option<usize>,
     last_hit_ms: &mut i64,
     mut now_ms: impl FnMut() -> i64,
@@ -204,9 +207,15 @@ pub(crate) fn drain_events(
         let unhandled = nch.and_then(|_| src.unhandled());
         let after = nch.and_then(|n| anchor_samples(unhandled, n));
         if let (Some(n), Some(v @ 0..), None) = (nch, unhandled, after) {
-            warn!("{what}: unhandled bytes {v} are not whole {n}-channel frames");
+            warn!("{}", {
+                let lang = language();
+                msg::unhandled_bytes(lang, kind.label(lang), v, n)
+            });
         }
-        info!("{what} detected: '{phrase}' (event {ev})");
+        info!("{}", {
+            let lang = language();
+            msg::spotter_detected(lang, kind.label(lang), &phrase, ev)
+        });
         out.push(Hit {
             phrase,
             unhandled,
@@ -299,9 +308,24 @@ fn model_version(dir: &Path) -> Result<ModelVersion, (&'static str, std::io::Err
     Ok(version)
 }
 
+#[derive(Clone, Copy)]
+enum SpotterKind {
+    Wake,
+    Command,
+}
+
+impl SpotterKind {
+    fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Wake => msg::wake_word(lang),
+            Self::Command => msg::command(lang),
+        }
+    }
+}
+
 /// One spotter of the daemon with its channel layout.
 pub(crate) struct Slot {
-    what: &'static str,
+    kind: SpotterKind,
     /// Читать якорь хита (только у спотера wake word).
     anchor: bool,
     sp: Option<Spotter>,
@@ -315,9 +339,9 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
-    fn new(what: &'static str, anchor: bool) -> Self {
+    fn new(kind: SpotterKind, anchor: bool) -> Self {
         Slot {
-            what,
+            kind,
             anchor,
             sp: None,
             dir: PathBuf::new(),
@@ -338,7 +362,11 @@ impl Slot {
         let version = match model_version(dir) {
             Ok(version) => version,
             Err((file, e)) => {
-                error!("{} spotter: {}: {e}", self.what, dir.join(file).display());
+                let lang = language();
+                error!(
+                    "{}",
+                    msg::spotter_file(lang, self.kind.label(lang), dir.join(file).display(), e)
+                );
                 return None;
             }
         };
@@ -399,11 +427,16 @@ impl Slot {
         self.sp = sp;
         drop(conf);
         if ok {
+            let lang = language();
             info!(
-                "{} spotter {}: native rate {rate}, channels [{}]",
-                self.what,
-                dir.display(),
-                self.layout
+                "{}",
+                msg::spotter_loaded(
+                    lang,
+                    self.kind.label(lang),
+                    dir.display(),
+                    rate,
+                    &self.layout
+                )
             );
             self.dir = dir.to_path_buf();
         }
@@ -426,10 +459,10 @@ impl Slot {
             return true;
         }
         if !self.restore(prev, load) && !self.dir.as_os_str().is_empty() {
+            let lang = language();
             error!(
-                "{} spotter: previous model {} did not reload",
-                self.what,
-                self.dir.display()
+                "{}",
+                msg::spotter_reload_failed(lang, self.kind.label(lang), self.dir.display())
             );
         }
         false
@@ -462,29 +495,32 @@ impl Slot {
     /// Выбирает раскладку до создания спотера: без нужных выходов он не получит данные.
     fn resolve(&mut self, present: impl Fn(i32) -> bool) -> bool {
         if self.layout.vqe.is_empty() {
-            error!(
-                "{} spotter: model requires no supported input channels",
-                self.what
-            );
+            let lang = language();
+            error!("{}", msg::spotter_no_channels(lang, self.kind.label(lang)));
             return false;
         }
         let Some(&ty) = self.layout.vqe.iter().find(|&&ty| !present(ty)) else {
             return true;
         };
         if self.legacy.vqe.iter().all(|&ty| present(ty)) {
+            let lang = language();
             warn!(
-                "{} spotter: VQE has no output {}({ty}); legacy channels [{}]",
-                self.what,
-                vqe_name(ty),
-                self.legacy
+                "{}",
+                msg::vqe_fallback_layout(
+                    lang,
+                    self.kind.label(lang),
+                    vqe_name(ty),
+                    ty,
+                    &self.legacy
+                )
             );
             self.layout = std::mem::take(&mut self.legacy);
             true
         } else {
+            let lang = language();
             error!(
-                "{} spotter: VQE has no output {}({ty}), nor the legacy channels; spotter off",
-                self.what,
-                vqe_name(ty)
+                "{}",
+                msg::vqe_no_layout(lang, self.kind.label(lang), vqe_name(ty), ty)
             );
             false
         }
@@ -525,7 +561,7 @@ impl Engine {
                 return None;
             }
             Err(LoadError::Missing(name)) => {
-                error!("libyandex_evil: missing {name}");
+                error!("{}", msg::missing_evil_symbol(language(), name));
                 return None;
             }
         };
@@ -534,11 +570,10 @@ impl Engine {
         let mut vqe = match Vqe::new(&lib, preset, Path::new(VQE_MODELS), nmic, nspk) {
             Ok(vqe) => vqe,
             Err((step, e)) => {
-                let what = match step {
-                    VqeStep::Config => "VQE config",
-                    VqeStep::Create => "VQE create",
-                };
-                error!("{what}: {e}");
+                match step {
+                    VqeStep::Config => error!("{}", msg::vqe_config(language(), e)),
+                    VqeStep::Create => error!("{}", msg::vqe_create(language(), e)),
+                }
                 return None;
             }
         };
@@ -547,13 +582,13 @@ impl Engine {
         let (Ok(chunk_n @ 1..), Ok(frame_n @ 1..)) =
             (usize::try_from(chunk), usize::try_from(frame))
         else {
-            error!("VQE config: {chunk} input frames, {frame} output samples per chunk");
+            error!("{}", msg::vqe_config_sizes(language(), chunk, frame));
             return None;
         };
-        info!("VQE '{preset}': {chunk} input frames -> {frame} output samples per chunk");
+        info!("{}", msg::vqe_sizes(language(), preset, chunk, frame));
         let outputs = vqe
             .output_mask()
-            .inspect_err(|e| error!("VQE output channels: {e}"))
+            .inspect_err(|e| error!("{}", msg::vqe_outputs(language(), e)))
             .ok()?;
         // Якорь читается после событий 2/5, и без результата хита библиотека делает abort: при
         // другой нумерации событий в сборке лучше остаться без пре-ролла, чем падать.
@@ -570,18 +605,16 @@ impl Engine {
                 .is_some_and(|n| n.ends_with("CONFIRMATION_2ND_STAGE"));
         let anchor = lib.has_unhandled_bytes() && events_ok;
         if !lib.has_unhandled_bytes() {
-            warn!(
-                "libyandex_evil: no spotter_get_unhandled_nbytes; no pre-roll after the wake word"
-            );
+            warn!("{}", msg::no_unhandled_bytes(language()));
         } else if !events_ok {
             warn!(
-                "spotter event table differs: {EV_CONFIRM_1ST}={c1:?} {EV_CONFIRM_2ND}={c2:?}; \
-                 no pre-roll after the wake word"
+                "{}",
+                msg::unexpected_spotter_events(language(), EV_CONFIRM_1ST, c1, EV_CONFIRM_2ND, c2)
             );
         }
         let mut eng = Engine {
-            wake: Slot::new("wake word", anchor),
-            cmd: Slot::new("command", false),
+            wake: Slot::new(SpotterKind::Wake, anchor),
+            cmd: Slot::new(SpotterKind::Command, false),
             vqe,
             lib,
             outputs,
@@ -595,10 +628,7 @@ impl Engine {
                 break;
             }
             if i + 1 < wake_dirs.len() {
-                warn!(
-                    "wake word model {} did not load; trying the next",
-                    dir.display()
-                );
+                warn!("{}", msg::wake_model_fallback(language(), dir.display()));
             }
         }
         if !wake_ok {
@@ -606,12 +636,12 @@ impl Engine {
             if let Some(dir) = wake_dirs.first() {
                 eng.wake.dir.clone_from(dir);
             }
-            warn!("wake word spotter unavailable");
+            warn!("{}", msg::wake_spotter_missing(language()));
         }
         if let Some(dir) = command_dir
             && !eng.cmd.init(&lib, dir, VQE_OMNI, outputs)
         {
-            warn!("command spotter unavailable; voice commands without the wake word are disabled");
+            warn!("{}", msg::command_spotter_missing(language()));
         }
         Some(eng)
     }
@@ -656,7 +686,7 @@ impl Engine {
     pub fn process(&mut self, mics: &[f32], spk: &[f32]) -> bool {
         self.vqe
             .process(mics, spk)
-            .inspect_err(|e| error!("VQE process: {e}"))
+            .inspect_err(|e| error!("{}", msg::vqe_process(language(), e)))
             .is_ok()
     }
 
@@ -664,7 +694,7 @@ impl Engine {
     pub fn output(&self, ty: i32) -> Option<&[f32]> {
         self.vqe
             .output(ty)
-            .inspect_err(|e| error!("VQE output: {e}"))
+            .inspect_err(|e| error!("{}", msg::vqe_output(language(), e)))
             .ok()
     }
 
@@ -696,7 +726,7 @@ fn feed(vqe: &Vqe, frame: usize, s: &mut Slot) -> Vec<Hit> {
                 src[k] = d;
             }
             Err(e) => {
-                error!("VQE output: {e}");
+                error!("{}", msg::vqe_output(language(), e));
                 return Vec::new();
             }
         }
@@ -713,7 +743,7 @@ fn feed(vqe: &Vqe, frame: usize, s: &mut Slot) -> Vec<Hit> {
     }
     drain_events(
         &mut Logged(sp),
-        s.what,
+        s.kind,
         s.anchor.then_some(nch),
         &mut s.last_hit_ms,
         pulsar_core::now_ms,
@@ -755,7 +785,7 @@ mod tests {
         let fixture = ModelFixture::new("rejected");
         let previous = fixture.model("alisa");
         let requested = fixture.model("yandex");
-        let mut slot = Slot::new("wake word", true);
+        let mut slot = Slot::new(SpotterKind::Wake, true);
         slot.dir = previous.clone();
         let mut reads = Vec::new();
         let mut load = |slot: &mut Slot, path: &Path| {
@@ -802,7 +832,7 @@ mod tests {
         let dir = fixture.model("alisa");
         let aux = dir.join("lda.mat");
         std::os::unix::fs::symlink("lda.mat", &aux).unwrap();
-        let mut slot = Slot::new("wake word", true);
+        let mut slot = Slot::new(SpotterKind::Wake, true);
         assert_eq!(
             slot.read_model_conf::<()>(&dir, || panic!("версия модели неизвестна")),
             None
@@ -853,7 +883,7 @@ mod tests {
     #[test]
     fn missing_vqe_output_switches_to_legacy_channels() {
         let slot = |counts: &[i64; SPOTTER_TYPES], legacy_main| {
-            let mut s = Slot::new("test", false);
+            let mut s = Slot::new(SpotterKind::Command, false);
             s.set_layouts(counts, legacy_main);
             s
         };
@@ -945,7 +975,10 @@ mod tests {
         for stop in [Ok(0), Ok(4), Ok(7), Ok(9), Ok(-1), Ok(10), Err(())] {
             let mut s = Script::new(&[Ok(1), Ok(3), stop, Ok(2)]);
             let mut last = 0;
-            assert_eq!(drain_events(&mut s, "t", Some(3), &mut last, || 10_000), []);
+            assert_eq!(
+                drain_events(&mut s, SpotterKind::Wake, Some(3), &mut last, || 10_000),
+                []
+            );
             assert_eq!(s.polled, 3, "{stop:?}");
             assert_eq!((s.phrases, s.unhandled_at.len()), (0, 0));
         }
@@ -957,7 +990,7 @@ mod tests {
         let mut s = Script::new(&[Ok(1), Ok(2), Ok(3), Ok(6), Ok(8), Ok(0), Ok(5)]);
         let mut last = 0;
         assert_eq!(
-            drain_events(&mut s, "t", Some(3), &mut last, || 5000),
+            drain_events(&mut s, SpotterKind::Wake, Some(3), &mut last, || 5000),
             [Hit {
                 phrase: "p1".into(),
                 unhandled: Some(3072),
@@ -971,7 +1004,10 @@ mod tests {
     fn events_at_most_16_per_chunk() {
         let mut s = Script::new(&[Ok(1); 40]);
         let mut last = 0;
-        assert_eq!(drain_events(&mut s, "t", Some(3), &mut last, || 5000), []);
+        assert_eq!(
+            drain_events(&mut s, SpotterKind::Wake, Some(3), &mut last, || 5000),
+            []
+        );
         assert_eq!(s.polled, 16);
     }
 
@@ -982,18 +1018,21 @@ mod tests {
         // Два подтверждения одного высказывания (1-я и 2-я стадия): один хит, якорь читается один
         // раз.
         let mut s = Script::new(&[Ok(2), Ok(5)]);
-        let hits = drain_events(&mut s, "t", Some(3), &mut last, || now);
+        let hits = drain_events(&mut s, SpotterKind::Wake, Some(3), &mut last, || now);
         assert_eq!(phrases(&hits), ["p0"]);
         assert_eq!((s.phrases, s.unhandled_at.len(), last), (2, 1, 10_000));
         // Через 1199 мс — то же высказывание, якорь не читается.
         now += 1199;
         let mut s = Script::new(&[Ok(2)]);
-        assert_eq!(drain_events(&mut s, "t", Some(3), &mut last, || now), []);
+        assert_eq!(
+            drain_events(&mut s, SpotterKind::Wake, Some(3), &mut last, || now),
+            []
+        );
         assert_eq!((s.unhandled_at.len(), last), (0, 10_000));
         // 1200 ms after the hit: a new one.
         now += 1;
         let mut s = Script::new(&[Ok(5)]);
-        let hits = drain_events(&mut s, "t", Some(3), &mut last, || now);
+        let hits = drain_events(&mut s, SpotterKind::Wake, Some(3), &mut last, || now);
         assert_eq!(phrases(&hits), ["p0"]);
         assert_eq!(last, 11_200);
     }
@@ -1004,7 +1043,7 @@ mod tests {
         let mut s = Script::new(&[Ok(2)]);
         let mut last = 0;
         assert_eq!(
-            drain_events(&mut s, "t", None, &mut last, || 5000),
+            drain_events(&mut s, SpotterKind::Wake, None, &mut last, || 5000),
             [Hit {
                 phrase: "p0".into(),
                 unhandled: None,
@@ -1020,7 +1059,7 @@ mod tests {
         // next_event.
         let mut s = Script::new(&[Ok(1), Ok(2), Ok(3), Ok(0)]);
         let mut last = 0;
-        drain_events(&mut s, "t", Some(3), &mut last, || 5000);
+        drain_events(&mut s, SpotterKind::Wake, Some(3), &mut last, || 5000);
         assert_eq!(s.unhandled_at, [(2, 1)]);
     }
 
@@ -1032,7 +1071,7 @@ mod tests {
             s.unhandled = unhandled;
             let mut last = 0;
             assert_eq!(
-                drain_events(&mut s, "t", Some(3), &mut last, || 5000),
+                drain_events(&mut s, SpotterKind::Wake, Some(3), &mut last, || 5000),
                 [Hit {
                     phrase: "p0".into(),
                     unhandled,

@@ -4,7 +4,7 @@
 use super::*;
 use crate::server::entities::key;
 use crate::types::*;
-use pulsar_core::model::LedLayout;
+use pulsar_core::{i18n::Language, model::LedLayout};
 
 const RAW: &str = include_str!("../../../tests/golden/selftest_raw.txt");
 
@@ -35,6 +35,10 @@ fn selftest(compilation_time: &str) -> (DeviceIdentity, ApiConfig) {
         case_colors: s(&["None", "blue"]),
         clock_music_styles: s(&["Off", "Levels"]),
         clock_formats: s(&["24h", "12h"]),
+        station_languages: Language::ALL
+            .iter()
+            .map(|lang| lang.label().into())
+            .collect(),
         zigbee_modes: s(&["Coordinator", "Router"]),
         bluetooth: false, // golden-дампе соответствия C++ selftest: BT-сущностей в нём нет
         led_layout: Default::default(),
@@ -58,6 +62,7 @@ fn publish_selftest_states(h: &ApiHandle) {
     h.publish_select(SelectId::CaseColor, "None");
     h.publish_select(SelectId::ClockMusic, "Off");
     h.publish_select(SelectId::ClockFormat, "24h");
+    h.publish_select(SelectId::Language, "Русский");
     h.publish_binary_sensor(BinarySensorId::HwMicMute, false);
     h.publish_number(NumberId::ClockBrightness, 50.0);
     h.publish_light(&LightState {
@@ -1077,6 +1082,7 @@ async fn states_go_to_subscribers_and_zigbee_entities_need_modes() {
         .run_until(async {
             let (id, mut cfg) = selftest("now");
             cfg.zigbee_modes.clear();
+            cfg.station_languages.clear();
             let (h, mut rx, port) = start_with(id, cfg);
             let mut p = Peer::connect(port).await;
             p.hello("HA").await;
@@ -1084,6 +1090,7 @@ async fn states_go_to_subscribers_and_zigbee_entities_need_modes() {
             // Without a state subscription nothing is pushed, events are dropped.
             h.publish_switch(SwitchId::Microphones, true);
             h.fire_event(EventId::Button, "action");
+            h.fire_event(EventId::VoiceCommand, "like");
             assert!(p.sync().await.is_empty());
             // No Zigbee entities, states or buttons.
             p.send(msg::LIST_ENTITIES_REQ, &Writer::new()).await;
@@ -1098,8 +1105,11 @@ async fn states_go_to_subscribers_and_zigbee_entities_need_modes() {
             assert!(!keys.contains(&key::SELECT_ZIGBEE_MODE));
             assert!(!keys.contains(&key::TEXT_ZIGBEE));
             assert!(!keys.contains(&key::BUTTON_ZIGBEE_JOIN));
+            assert!(!keys.contains(&45));
+            h.publish_select(SelectId::Language, "Русский");
             p.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
             let states = p.sync().await;
+            assert!(states.iter().all(|(t, _)| *t != msg::EVENT_RESP));
             // Cached value replayed; no Zigbee states.
             let mic = states
                 .iter()
@@ -1111,6 +1121,16 @@ async fn states_go_to_subscribers_and_zigbee_entities_need_modes() {
                     .iter()
                     .any(|(_, m)| state_key(m) == Some(key::TEXT_ZIGBEE))
             );
+            assert!(
+                !states
+                    .iter()
+                    .any(|(t, m)| { *t == msg::SELECT_STATE && state_key(m) == Some(45) })
+            );
+            p.send(msg::SELECT_CMD, &kv(45, |w| w.str(2, "English", true)))
+                .await;
+            assert!(drain(&mut p, &mut rx).await.is_empty());
+            h.publish_select(SelectId::Language, "English");
+            assert!(p.sync().await.is_empty());
             // Subscribed: publishes and events arrive; the Zigbee text sensor still does not.
             h.publish_text_sensor(TextSensorId::Zigbee, "x");
             h.publish_sensor(SensorId::Illuminance, 12.5);
@@ -1296,16 +1316,29 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
                 if t == msg::LIST_DONE {
                     break;
                 }
-                let entity_key = field(&m, 2).unwrap().u32();
-                if entity_key == key::SW_THINKING_SOUND {
-                    thinking_sounds += 1;
-                } else {
-                    keys.push(entity_key);
+                let key = field(&m, 2).unwrap().u32();
+                keys.push(key);
+                if key == 45 {
+                    assert_eq!(t, msg::LIST_SELECT);
+                    assert_eq!(field(&m, 1).unwrap().str(), "language");
+                    assert_eq!(field(&m, 3).unwrap().str(), "Language");
+                    assert_eq!(field(&m, 5).unwrap().str(), "mdi:translate");
+                    let mut r = Reader::new(&m);
+                    let mut options = Vec::new();
+                    while let Some(f) = r.next() {
+                        if f.num == 6 {
+                            options.push(f.str());
+                        }
+                    }
+                    assert_eq!(options, ["Русский", "English"]);
+                    assert_eq!(field(&m, 8).unwrap().u32(), 1);
                 }
             }
-            // 18 сущностей и сервис led_show; нет часов, Lux, аппаратного MUTE, цвета корпуса и
-            // Button.
-            assert_eq!(keys.len(), 19, "keys: {keys:?}");
+            // 20 сущностей и сервис led_show; нет часов, Lux, аппаратного MUTE, цвета корпуса и
+            // Button. Язык станции доступен и без часов.
+            assert_eq!(keys.len(), 21, "keys: {keys:?}");
+            assert!(keys.contains(&45));
+            assert!(keys.contains(&44));
             assert!(keys.contains(&key::NUMBER_FOLLOWUP_DURATION));
             assert!(keys.contains(&key::NUMBER_COMMAND_OFFSET));
             assert!(keys.contains(&key::NUMBER_MIC_GAIN));
@@ -1336,16 +1369,53 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
             // The initial states carry the listed entities only.
             publish_selftest_states(&h);
             p.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
-            let initial: Vec<u32> = p
-                .sync()
-                .await
-                .iter()
-                .filter_map(|(_, m)| state_key(m))
-                .collect();
-            assert!(initial.contains(&key::NUMBER_LED_SPEED), "{initial:?}");
+            let language_state = |frames: Vec<(u32, Vec<u8>)>| {
+                let (_, m) = frames
+                    .iter()
+                    .find(|(t, m)| *t == msg::SELECT_STATE && state_key(m) == Some(45))
+                    .expect("language state");
+                assert!(!field(m, 3).is_some_and(|f| f.boolean()));
+                field(m, 2).unwrap().str()
+            };
+            let initial = p.sync().await;
+            assert!(
+                initial
+                    .iter()
+                    .any(|(_, m)| state_key(m) == Some(key::NUMBER_LED_SPEED))
+            );
             for k in absent {
-                assert!(!initial.contains(&k), "unexpected state for key {k}");
+                assert!(
+                    !initial.iter().any(|(_, m)| state_key(m) == Some(k)),
+                    "unexpected state for key {k}"
+                );
             }
+            assert_eq!(language_state(initial), "Русский");
+
+            let mut second = Peer::connect(port).await;
+            second.hello("second").await;
+            event(&mut rx).await;
+            second.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
+            assert_eq!(language_state(second.sync().await), "Русский");
+            for invalid in ["en", "english", "English "] {
+                p.send(msg::SELECT_CMD, &kv(45, |w| w.str(2, invalid, true)))
+                    .await;
+            }
+            p.send(msg::SELECT_CMD, &kv(45, |w| w.str(2, "English", true)))
+                .await;
+            assert_eq!(
+                drain(&mut p, &mut rx).await,
+                [ApiEvent::Select(SelectId::Language, "English".into())]
+            );
+            h.publish_select(SelectId::Language, "English");
+            assert_eq!(language_state(p.sync().await), "English");
+            assert_eq!(language_state(second.sync().await), "English");
+
+            let mut reconnected = Peer::connect(port).await;
+            reconnected.hello("reconnected").await;
+            reconnected
+                .send(msg::SUBSCRIBE_STATES_REQ, &Writer::new())
+                .await;
+            assert_eq!(language_state(reconnected.sync().await), "English");
             // The controller may still publish these cache values; the server must drop them.
             h.publish_switch(SwitchId::Clock, true);
             h.publish_switch(SwitchId::ClockAutoBrightness, true);
@@ -1361,6 +1431,14 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
             h.publish_sensor(SensorId::Illuminance, 12.5);
             h.fire_event(EventId::Button, "action");
             assert!(p.sync().await.is_empty());
+            for ty in ["like", "dislike", "dislike"] {
+                h.fire_event(EventId::VoiceCommand, ty);
+                let got = p.sync().await;
+                assert_eq!(got.len(), 1, "{got:?}");
+                assert_eq!(got[0].0, msg::EVENT_RESP);
+                assert_eq!(state_key(&got[0].1), Some(key::EVENT_VOICE_COMMAND));
+                assert_eq!(field(&got[0].1, 2).unwrap().str(), ty);
+            }
             // A listed entity still gets its state.
             h.publish_number(NumberId::LedSpeed, 2.0);
             let got = p.sync().await;
@@ -1627,7 +1705,7 @@ async fn eof_batch_drains_voice_in_order_without_broadcasting_to_closed_peer() {
         p.expect(msg::PING_RESP).await;
         live.expect(msg::LIGHT_STATE).await;
         assert!(matches!(event(&mut rx).await, ApiEvent::Light { .. }));
-        s.close_client(other, "connection closed by peer");
+        s.close_client(other, m::closed_by_peer);
         while s.client(owner).is_some_and(|c| c.pending_input) {
             s.process(owner, None);
         }

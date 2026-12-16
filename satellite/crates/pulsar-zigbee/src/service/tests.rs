@@ -41,10 +41,10 @@ fn firmware_decisions() {
     assert_eq!(decide(0x5000_0001, None, r, 0), Run);
     assert_eq!(decide(GATEWAY, None, r, 0), Flash);
     assert_eq!(decide(0x51FF_FFFF, None, Mode::Coordinator, 0), Run);
-    assert_eq!(family_name(GATEWAY), "Yandex's gateway");
-    assert_eq!(family_name(ROUTER_IMAGE), "router");
-    assert_eq!(family_name(COORD_IMAGE), "coordinator");
-    assert_eq!(family_name(0x1234_5678), "unknown");
+    assert_eq!(family_name(GATEWAY, Language::En), "Yandex's gateway");
+    assert_eq!(family_name(ROUTER_IMAGE, Language::En), "router");
+    assert_eq!(family_name(COORD_IMAGE, Language::En), "coordinator");
+    assert_eq!(family_name(0x1234_5678, Language::En), "unknown");
 }
 
 /// What the emulated radio runs, per opening of the link.
@@ -146,7 +146,7 @@ impl Rig {
             failed_version,
         };
         let (handle, mut rx) = spawn_with(cfg, mode, Backend { open, flash });
-        let initial = handle.status();
+        let initial = handle.status_in(Language::En);
         assert_eq!(rx.try_recv(), Ok(ZigbeeEvent::Changed));
         Rig {
             gate,
@@ -190,7 +190,7 @@ impl Rig {
         }
         while let Ok(ev) = self.rx.try_recv() {
             self.seen.push(match ev {
-                ZigbeeEvent::Changed => format!("changed {}", self.handle.status()),
+                ZigbeeEvent::Changed => format!("changed {}", self.handle.status_in(Language::En)),
                 ZigbeeEvent::FlashOutcome { failed_version } => {
                     format!("outcome 0x{failed_version:08x}")
                 }
@@ -397,7 +397,7 @@ async fn silent_radio_is_written_or_asked_again() {
         tokio::time::advance(Duration::from_millis(10_000)).await;
         r.pump().await;
         assert_eq!(
-            r.handle.status(),
+            r.handle.status_in(Language::En),
             "error: the radio did not take firmware 0x50010203; not written again"
         );
         tokio::time::advance(Duration::from_millis(59_999)).await;
@@ -432,7 +432,7 @@ async fn coordinator_runs_with_its_deconz_server() {
 
 #[test]
 fn status_texts() {
-    let (ev, _rx) = unbounded_channel();
+    let (ev, mut rx) = unbounded_channel();
     let (flash_tx, _frx) = unbounded_channel();
     let mut s = Service {
         cfg: ZigbeeConfig {
@@ -448,12 +448,11 @@ fn status_texts() {
             flash: Arc::new(|_, _, _| Ok(())),
         },
         shared: Rc::new(Shared {
-            status: RefCell::new(String::new()),
+            status: RefCell::new(Ok(String::new())),
             flashing: Cell::new(false),
         }),
         events: ev,
         phase: Phase::Off,
-        error: String::new(),
         progress: 0.0,
         flashes: 0,
         timers: Timers::new(),
@@ -470,11 +469,48 @@ fn status_texts() {
     s.phase = Phase::Flashing;
     s.progress = 0.374;
     assert_eq!(s.status(), "writing Coordinator firmware: 37 %");
-    s.phase = Phase::Failed;
-    s.error = "cannot open the deCONZ port".into();
-    assert_eq!(s.status(), "error: cannot open the deCONZ port");
+    s.fail(Failure::Deconz);
+    assert_eq!(rx.try_recv(), Ok(ZigbeeEvent::Changed));
+    let (cmds, _) = unbounded_channel();
+    let handle = ZigbeeHandle {
+        mode: s.mode,
+        shared: s.shared.clone(),
+        cmds,
+    };
+    assert_eq!(
+        handle.status_in(Language::En),
+        "error: cannot open the deCONZ port"
+    );
+    assert_eq!(
+        handle.status_in(Language::Ru),
+        "error: не удалось открыть порт deCONZ"
+    );
+    assert_eq!(
+        handle.status_in(Language::En),
+        "error: cannot open the deCONZ port"
+    );
+    assert!(!handle.flashing());
+    assert_eq!(
+        handle.error_status().as_deref(),
+        Some(handle.status().as_str())
+    );
+    assert!(rx.try_recv().is_err());
+
+    let (link, _radio) = link_pair(&absent_lines());
+    let mut link = Some(link);
+    s.backend.open = Box::new(move |_| link.take());
+    s.phase = Phase::Flashing;
+    s.publish();
+    s.on_flash(FlashMsg::Done(Err(FlashError::Lines)));
+    assert_eq!(rx.try_recv(), Ok(ZigbeeEvent::Changed));
+    assert_eq!(handle.status(), "starting");
+    assert_eq!(handle.error_status(), None);
+    assert!(!handle.flashing());
+
     s.phase = Phase::Running;
-    assert_eq!(s.status(), "coordinator: radio not ready");
+    s.publish();
+    assert_eq!(handle.status(), "coordinator: radio not ready");
+    assert_eq!(handle.error_status(), None);
     s.mode = Mode::Router;
     assert_eq!(s.status(), "router: radio not ready");
 }

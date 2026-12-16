@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"regexp"
 	"strings"
 )
@@ -34,14 +33,13 @@ func initScript(withSSH bool) string {
 
 var verityRe = regexp.MustCompile("(?i)verity|dm=")
 
-// rootfsGuard returns "" if the root filesystem may be written, else the reason it must not be:
-// dm-verity or any device-mapper target (writing under it corrupts the verified image), or /etc not
-// on the filesystem mounted at / together with the firmware. cmdline = /proc/cmdline, mapper =
-// `ls /dev/mapper`, df = `df /etc /system/vendor/quasar`.
-func rootfsGuard(cmdline, mapper, df string) string {
+// rootfsGuard возвращает nil, если в корневую ФС можно писать, иначе — причину запрета:
+// dm-verity или устройство device-mapper (запись повредит проверяемый образ),
+// либо /etc не на той ФС, что / и прошивка.
+func rootfsGuard(cmdline, mapper, df string) *diagnostic {
 	for _, tok := range strings.Fields(cmdline) {
 		if verityRe.MatchString(tok) {
-			return "kernel command line has " + tok
+			return &diagnostic{key: "rootfs_kernel_option", args: []any{tok}}
 		}
 	}
 	var names []string
@@ -51,7 +49,7 @@ func rootfsGuard(cmdline, mapper, df string) string {
 		}
 	}
 	if len(names) > 0 {
-		return "device-mapper devices present: " + strings.Join(names, " ")
+		return &diagnostic{key: "rootfs_device_mapper", args: []any{strings.Join(names, " ")}}
 	}
 	rest := df
 	if strings.HasPrefix(rest, "Filesystem") {
@@ -60,15 +58,15 @@ func rootfsGuard(cmdline, mapper, df string) string {
 	// Fields also joins the lines df wraps after a long device name.
 	f := strings.Fields(rest)
 	if len(f) != 12 {
-		return "cannot parse df output"
+		return &diagnostic{key: "rootfs_invalid_df"}
 	}
 	if f[0] != f[6] || f[5] != f[11] {
-		return fmt.Sprintf("/etc (%s on %s) and /system/vendor/quasar (%s on %s) are on different filesystems", f[0], f[5], f[6], f[11])
+		return &diagnostic{key: "rootfs_different_filesystems", args: []any{f[0], f[5], f[6], f[11]}}
 	}
 	if f[5] != "/" {
-		return "/etc is on " + f[5] + ", not on the root filesystem"
+		return &diagnostic{key: "rootfs_etc_elsewhere", args: []any{f[5]}}
 	}
-	return ""
+	return nil
 }
 
 // rootMountRW reports whether / is mounted read-write according to /proc/mounts. The last entry for

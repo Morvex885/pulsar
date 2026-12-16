@@ -11,11 +11,13 @@ use log::warn;
 use pulsar_audio::ModelId;
 use pulsar_audio::engine::MODEL_FILES;
 
+use pulsar_core::i18n::language;
 use pulsar_core::model::Model;
 use pulsar_esphome::{DeviceIdentity, MediaState, VaEvent};
 use pulsar_hw::{InputEvent, Rgb};
 use pulsar_media::PlayState;
 
+use crate::messages;
 use crate::settings::Settings;
 
 /// After the wake word a stock command ("Алиса, громче") is handled locally if it is heard
@@ -225,6 +227,8 @@ pub enum VoiceCommand {
     Stop,
     Pause,
     Resume,
+    Like,
+    Dislike,
     Louder,
     Quieter,
     Next,
@@ -238,6 +242,8 @@ pub fn command_of(word: &str) -> Option<VoiceCommand> {
         "стоп" | "хватит" => VoiceCommand::Stop,
         "пауза" => VoiceCommand::Pause,
         "продолжи" | "играй" => VoiceCommand::Resume,
+        "лайк" => VoiceCommand::Like,
+        "дизлайк" => VoiceCommand::Dislike,
         "громче" => VoiceCommand::Louder,
         "тише" => VoiceCommand::Quieter,
         "дальше" | "следующий" => VoiceCommand::Next,
@@ -248,9 +254,25 @@ pub fn command_of(word: &str) -> Option<VoiceCommand> {
     })
 }
 
+pub(super) fn command_cancels_wake(command: VoiceCommand) -> bool {
+    !matches!(
+        command,
+        VoiceCommand::Resume | VoiceCommand::Like | VoiceCommand::Dislike
+    )
+}
+
+pub(super) fn hold_command(has_bt: bool, held: &str, command: Option<VoiceCommand>) -> bool {
+    if has_bt {
+        return held.is_empty();
+    }
+    command.is_some_and(|c| {
+        command_cancels_wake(c) || !command_of(held).is_some_and(command_cancels_wake)
+    })
+}
+
 /// Стоп-команда в готовом тексте STT — запасной путь, когда командный спотер пропустил слово.
 /// Фраза сверяется целиком: «хватит ли времени» остаётся запросом к HA. Повтор («стоп, стоп») —
-/// тоже команда; «Алиса» / «Яндекс» впереди допускается на случай, если wake word попал в звук.
+/// тоже команда; одно обращение впереди допускается на случай, если wake word попал в звук.
 pub fn stt_stop(text: &str) -> bool {
     let text = text.to_lowercase();
     let sep = |c: char| {
@@ -259,8 +281,13 @@ pub fn stt_stop(text: &str) -> bool {
             || matches!(c, '«' | '»' | '\u{2010}'..='\u{2027}' | '‹' | '›')
     };
     let mut words = text.split(sep).filter(|w| !w.is_empty()).peekable();
-    words.next_if(|w| matches!(*w, "алиса" | "яндекс"));
-    words.peek().is_some() && words.all(|w| command_of(w) == Some(VoiceCommand::Stop))
+    words.next_if(|w| {
+        matches!(
+            *w,
+            "алиса" | "яндекс" | "alisa" | "alice" | "yandex" | "yasmina" | "ясмина"
+        )
+    });
+    words.peek().is_some() && words.all(|w| matches!(w, "стоп" | "хватит" | "stop"))
 }
 
 /// Окно после wake word, открывшего этот диалог (у диалога от кнопки, продолжения и HA окна нет).
@@ -272,7 +299,8 @@ pub fn after_wake(phase: Phase, wake_dialog: bool, now: i64, listen_started_ms: 
         && now - listen_started_ms < COMMAND_AFTER_WAKE_MS
 }
 
-/// Любая команда расходует окно Bluetooth, но это окно не даёт права на другие команды.
+/// Первое слово расходует окно Bluetooth. Для слов Assist даже окно Bluetooth без Assist
+/// считается wake: иначе «Алиса, продолжи» могло бы стать отдельной локальной командой.
 pub(super) fn command_wake(
     command: Option<VoiceCommand>,
     voice_wake: bool,
@@ -282,7 +310,7 @@ pub(super) fn command_wake(
     let bluetooth_wake = now_ms < std::mem::take(bluetooth_until_ms);
     match command {
         Some(VoiceCommand::Bluetooth(_)) => bluetooth_wake,
-        Some(_) => voice_wake,
+        Some(c) => voice_wake || (bluetooth_wake && !command_cancels_wake(c)),
         None => false,
     }
 }
@@ -308,8 +336,8 @@ pub fn owns_music(
 /// У командных слов нет арбитража между станциями: каждая станция, что их слышит, действует.
 /// Без wake-слова станция принимает «стоп» (останавливает только то, что играет сама), слова
 /// громкости — пока звучит (ответ, объявление, звонок таймера) или владеет музыкой, и транспорт —
-/// только для своей музыки. После wake-слова (окно диалога или слово, удержанное через выигранный
-/// этой станцией арбитраж) проходит любая команда. В диалоге за пределами этого окна (`in_dialog`:
+/// только для своей музыки, оценки — только для активного потока Sendspin без звука Bluetooth.
+/// «Играй», «продолжи» и оценки после wake-слова оставляем Assist. В диалоге за пределами окна (`in_dialog`:
 /// LISTENING / PROCESSING без `after_wake`) проходит только «стоп» и отменяет диалог:
 /// остальные слова — часть запроса. Принятый компромисс: «стоп»-слово внутри запроса
 /// («хватит ли …») тоже отменяет диалог.
@@ -319,10 +347,10 @@ pub fn command_allowed(
     wake: bool,
     in_dialog: bool,
     sounding: bool,
-    owns_music: bool,
+    music_source_matches: bool,
 ) -> bool {
     if wake {
-        return true;
+        return command_cancels_wake(c);
     }
     if in_dialog {
         return c == VoiceCommand::Stop;
@@ -330,10 +358,13 @@ pub fn command_allowed(
     match c {
         VoiceCommand::Bluetooth(_) => false,
         VoiceCommand::Stop => true,
-        VoiceCommand::Louder | VoiceCommand::Quieter => sounding || owns_music,
-        VoiceCommand::Pause | VoiceCommand::Resume | VoiceCommand::Next | VoiceCommand::Prev => {
-            owns_music
-        }
+        VoiceCommand::Louder | VoiceCommand::Quieter => sounding || music_source_matches,
+        VoiceCommand::Pause
+        | VoiceCommand::Resume
+        | VoiceCommand::Next
+        | VoiceCommand::Prev
+        | VoiceCommand::Like
+        | VoiceCommand::Dislike => music_source_matches,
     }
 }
 
@@ -691,7 +722,10 @@ fn wake_word_names_from(
     let rd = match entries {
         Ok(rd) => rd,
         Err(e) => {
-            warn!("cannot list activation models in {}: {e}", models.display());
+            warn!(
+                "{}",
+                messages::activation_list_failed(language(), models.display(), e)
+            );
             if wake_word_id_ok(saved) && present(saved) {
                 out.push(saved.to_owned());
             }
@@ -702,22 +736,28 @@ fn wake_word_names_from(
         let e = match entry {
             Ok(e) => e,
             Err(e) => {
-                warn!("activation model unreadable in {}: {e}", models.display());
+                warn!(
+                    "{}",
+                    messages::activation_read_failed(language(), models.display(), e)
+                );
                 continue;
             }
         };
         let dir = e.path();
         if let Some(f) = MODEL_FILES.iter().find(|f| !dir.join(f).is_file()) {
             if dir.is_dir() {
-                warn!("activation model {} skipped: missing {f}", dir.display());
+                warn!(
+                    "{}",
+                    messages::activation_model_incomplete(language(), dir.display(), f)
+                );
             }
             continue;
         }
         match e.file_name().to_str() {
             Some(name) if wake_word_id_ok(name) => out.push(name.to_owned()),
             _ => warn!(
-                "activation model {:?} skipped: id must be 1-{WAKE_ID_MAX} chars of [a-z0-9_-]",
-                e.file_name()
+                "{}",
+                messages::activation_model_bad_id(language(), &e.file_name(), WAKE_ID_MAX)
             ),
         }
     }

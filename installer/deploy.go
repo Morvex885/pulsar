@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -27,9 +28,9 @@ func build() bool {
 	if _, err := os.Stat(filepath.Join(sat, "Makefile")); err != nil {
 		return true
 	}
-	fmt.Println("== build")
+	fmt.Println(tr("build_start"))
 	fail := func(err error) bool {
-		fmt.Fprintf(os.Stderr, "build: %v (building from source needs Linux or WSL, see README)\n", err)
+		fmt.Fprintln(os.Stderr, tr("build_failed", err))
 		return false
 	}
 	mk := exec.Command("make", "-C", sat, fmt.Sprintf("-j%d", runtime.NumCPU()))
@@ -72,11 +73,11 @@ func deployMeta(s, arch string) error {
 	local := filepath.Join(root, "satellite", "build", arch, "pulsar-meta")
 	fi, err := os.Stat(local)
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
-		return fmt.Errorf("%s missing or not a non-empty file", local)
+		return &diagnostic{key: "meta_file_missing", args: []any{local}}
 	}
 	want := sha256File(local)
 	if want == "" {
-		return fmt.Errorf("cannot hash %s", local)
+		return &diagnostic{key: "cannot_hash", args: []any{local}}
 	}
 
 	dst := dataDir + "/pulsar-meta"
@@ -94,7 +95,7 @@ func deployMeta(s, arch string) error {
 	// Старый ADB SEND может расширить права файла; каталог остаётся закрытым до mv.
 	stage, err := sh(s, "umask 077; mktemp -d "+dataDir+"/.pulsar-meta.XXXXXX")
 	if err != nil || !metaUpload.MatchString(stage) {
-		return fmt.Errorf("cannot create temporary helper directory on station")
+		return &diagnostic{key: "meta_stage_failed"}
 	}
 	tmp := stage + "/pulsar-meta"
 	defer sh(s, "rm -f "+tmp+" && rmdir "+stage)
@@ -103,13 +104,13 @@ func deployMeta(s, arch string) error {
 	}
 	got, err := sh(s, "sha256sum "+tmp)
 	if err != nil || firstField(got) != want {
-		return fmt.Errorf("push corrupted (sha256 mismatch)")
+		return &diagnostic{key: "meta_push_corrupted"}
 	}
 	if _, err := sh(s, "chmod 755 "+tmp); err != nil {
 		return err
 	}
 	if !probe(tmp) {
-		return fmt.Errorf("uploaded helper failed to run for %s", arch)
+		return &diagnostic{key: "meta_probe_failed", args: []any{arch}}
 	}
 	_, err = sh(s, "[ ! -d "+dst+" ] && mv -f "+tmp+" "+dst)
 	return err
@@ -121,7 +122,7 @@ func installOne(st station) (ok bool, note string, lost bool) {
 	s := st.serial
 	bin := filepath.Join(root, "satellite", "build", st.arch, "pulsar")
 	if fi, err := os.Stat(bin); err != nil || fi.Size() == 0 {
-		fmt.Fprintf(os.Stderr, "%s: %s missing\n", s, bin)
+		fmt.Fprintln(os.Stderr, tr("daemon_missing", s, bin))
 		return false, "", false
 	}
 	ts := time.Now().Format("20060102150405")
@@ -129,7 +130,7 @@ func installOne(st station) (ok bool, note string, lost bool) {
 	if !ok {
 		return false, "", false
 	}
-	fmt.Printf("== %s: autostart\n", s)
+	fmt.Println(tr("autostart_start", s))
 	note, lost, ok = bootAutostart(s, ts)
 	if !ok {
 		return false, "", false
@@ -137,7 +138,7 @@ func installOne(st station) (ok bool, note string, lost bool) {
 	if opts.noEnable {
 		return true, note, lost
 	}
-	fmt.Printf("== %s: start\n", s)
+	fmt.Println(tr("daemon_start", s))
 	// Marker in the log: the health check looks only at what happens after it.
 	mark := fmt.Sprintf("=== install-marker %d %d", os.Getpid(), time.Now().Unix())
 	_ = shTo(os.Stdout, s, "echo '"+mark+"' >> /tmp/pulsar.log")
@@ -148,7 +149,7 @@ func installOne(st station) (ok bool, note string, lost bool) {
 	}
 	if startErr == nil && reload != "" {
 		if err := acknowledgeSupervisor(s, reload); err != nil {
-			fmt.Fprintf(os.Stderr, "%s: не удалось подтвердить перезапуск супервизора: %v\n", s, err)
+			fmt.Fprintln(os.Stderr, tr("supervisor_ack_failed", s, err))
 		}
 	}
 	_ = shTo(os.Stdout, s, dataDir+"/ctl.sh status; "+dataDir+"/ctl.sh log 5")
@@ -186,15 +187,15 @@ func deployFiles(s, bin, arch, code string, zigbee bool) (changed bool, reload s
 	sshOut := filepath.Join(root, "ssh", "out", arch)
 	deploy := filepath.Join(root, "satellite", "deploy")
 	scripts := filepath.Join(deploy, "station")
-	fmt.Printf("== %s: daemon (%s)\n", s, arch)
+	fmt.Println(tr("deploy_daemon", s, arch))
 	if err := deployMeta(s, arch); err != nil {
-		fmt.Fprintf(os.Stderr, "%s: cannot install pulsar-meta: %v\n", s, err)
+		fmt.Fprintln(os.Stderr, tr("meta_install_failed", s, err))
 		return
 	}
 	want := sha256File(bin)
 	have, _ := sh(s, "[ -f "+dataDir+"/pulsar ] && sha256sum "+dataDir+"/pulsar")
 	if want == firstField(have) {
-		fmt.Println("binary identical to the installed one, not copied (.prev kept)")
+		fmt.Println(tr("daemon_identical"))
 		changed = false
 	} else {
 		if push(s, bin, dataDir+"/pulsar.new") != nil {
@@ -203,7 +204,7 @@ func deployFiles(s, bin, arch, code string, zigbee bool) (changed bool, reload s
 		got, _ := sh(s, "sha256sum "+dataDir+"/pulsar.new")
 		if want != firstField(got) {
 			_ = shTo(os.Stdout, s, "rm -f "+dataDir+"/pulsar.new")
-			fmt.Fprintf(os.Stderr, "%s: push corrupted (sha256 mismatch), nothing changed\n", s)
+			fmt.Fprintln(os.Stderr, tr("daemon_push_corrupted", s))
 			return
 		}
 	}
@@ -241,7 +242,7 @@ func deployFiles(s, bin, arch, code string, zigbee bool) (changed bool, reload s
 			got, _ := sh(s, "sha256sum "+dataDir+"/asound.conf.new")
 			if want == "" || want != firstField(got) {
 				_ = shTo(os.Stdout, s, "rm -f "+dataDir+"/asound.conf.new")
-				fmt.Fprintf(os.Stderr, "%s: push corrupted (sha256 mismatch), asound.conf not replaced\n", s)
+				fmt.Fprintln(os.Stderr, tr("file_push_corrupted", s, "asound.conf"))
 				return
 			}
 			if reload == "" {
@@ -268,7 +269,7 @@ func deployFiles(s, bin, arch, code string, zigbee bool) (changed bool, reload s
 	}
 
 	if opts.ssh {
-		fmt.Printf("== %s: dropbear\n", s)
+		fmt.Println(tr("deploy_dropbear", s))
 		if shTo(os.Stdout, s, "mkdir -p /data/dropbear") != nil ||
 			push(s, filepath.Join(sshOut, "dropbearmulti"), "/data/dropbear/dropbearmulti.new") != nil ||
 			push(s, filepath.Join(sshOut, "sftp-server"), "/data/dropbear/sftp-server.new") != nil ||
@@ -294,7 +295,7 @@ func deployFiles(s, bin, arch, code string, zigbee bool) (changed bool, reload s
 func deployRadioImage(s, name string) bool {
 	img := filepath.Join(root, "radio", "out", name)
 	if fi, err := os.Stat(img); err != nil || fi.Size() == 0 {
-		fmt.Println("radio/out/" + name + " missing (radio/build.sh), not copied")
+		fmt.Println(tr("radio_image_missing", "radio/out/"+name))
 		return true
 	}
 	want := sha256File(img)
@@ -308,7 +309,7 @@ func deployRadioImage(s, name string) bool {
 	got, _ := sh(s, "sha256sum "+dataDir+"/"+name+".new")
 	if firstField(got) != want {
 		_ = shTo(os.Stdout, s, "rm -f "+dataDir+"/"+name+".new")
-		fmt.Fprintf(os.Stderr, "%s: push corrupted (sha256 mismatch), %s not replaced\n", s, name)
+		fmt.Fprintln(os.Stderr, tr("file_push_corrupted", s, name))
 		return false
 	}
 	return shTo(os.Stdout, s, "cd "+dataDir+" && mv "+name+".new "+name+" && sync") == nil
@@ -324,67 +325,68 @@ func bootAutostart(s, ts string) (note string, lost, ok bool) {
 	sum := sha256.Sum256([]byte(want))
 	wantSum := hex.EncodeToString(sum[:])
 	if have, _ := sh(s, "[ -f "+initPath+" ] && sha256sum "+initPath); firstField(have) == wantSum {
-		fmt.Println(initPath + " up to date")
+		fmt.Println(tr("init_up_to_date", initPath))
 	} else {
 		reason, ok := writeInitScript(s, want, wantSum)
 		if !ok {
 			return "", false, false
 		}
-		if reason != "" {
-			fmt.Printf("%s not written: %s\n", initPath, reason)
-			note, lost := autostartFallback(s, reason)
+		if reason != nil {
+			explanation := reason.Error()
+			fmt.Println(tr("init_not_written", initPath, explanation))
+			note, lost := autostartFallback(s, explanation)
 			return note, lost, true
 		}
 	}
 	return "", false, migrateRootkeeper(s, ts)
 }
 
-// writeInitScript writes want to initPath. reason != "": refused, nothing written (protected or
-// unreadable rootfs, remount failed); !ok: station error, reported on stderr.
-func writeInitScript(s, want, wantSum string) (reason string, ok bool) {
+// writeInitScript записывает want в initPath. reason != nil — отказ без записи
+// (корневая ФС защищена, не читается или не перемонтируется); !ok — ошибка станции уже выведена.
+func writeInitScript(s, want, wantSum string) (reason *diagnostic, ok bool) {
 	mounts, err := sh(s, "cat /proc/mounts")
 	if err != nil {
-		return "cannot read /proc/mounts", true
+		return &diagnostic{key: "rootfs_unreadable", args: []any{"/proc/mounts"}}, true
 	}
 	rw, found := rootMountRW(mounts)
 	if !found {
-		return "/ not found in /proc/mounts", true
+		return &diagnostic{key: "rootfs_missing_mount"}, true
 	}
 	cmdline, err := sh(s, "cat /proc/cmdline")
 	if err != nil {
-		return "cannot read /proc/cmdline", true
+		return &diagnostic{key: "rootfs_unreadable", args: []any{"/proc/cmdline"}}, true
 	}
 	// The pipe keeps ls from formatting for the pty (columns, colour).
 	mapper, _ := sh(s, "ls /dev/mapper 2>/dev/null | cat")
 	df, err := sh(s, "df /etc /system/vendor/quasar")
 	if err != nil {
-		return "df /etc /system/vendor/quasar failed", true
+		return &diagnostic{key: "command_failed", args: []any{"df /etc /system/vendor/quasar"}}, true
 	}
-	if r := rootfsGuard(cmdline, mapper, df); r != "" {
+	if r := rootfsGuard(cmdline, mapper, df); r != nil {
 		return r, true
 	}
-	fmt.Println("rootfs: no dm-verity or device-mapper, /etc and /system/vendor/quasar on the root filesystem")
+	fmt.Println(tr("rootfs_writable"))
 
 	tmp, err := os.MkdirTemp("", "pulsar-install")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		return "", false
+		return nil, false
 	}
 	defer os.RemoveAll(tmp)
 	file := filepath.Join(tmp, "S99zpulsar")
 	if err := os.WriteFile(file, []byte(want), 0o644); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		return "", false
+		return nil, false
 	}
 	src := dataDir + "/S99zpulsar.new"
 	if push(s, file, src) != nil {
-		return "", false
+		return nil, false
 	}
 	defer sh(s, "rm -f "+src)
 	// Checked by the shell that runs it at boot (busybox sh).
 	if _, err := sh(s, "sh -n "+src); err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %s fails sh -n on the device, not installed\n", s, src)
-		return "", false
+		fmt.Fprintln(os.Stderr, tr("init_syntax_failed", s, src))
+		return nil, false
 	}
 	if !rw {
 		// Whatever happened in between, / must not stay read-write.
@@ -398,27 +400,27 @@ func writeInitScript(s, want, wantSum string) (reason string, ok bool) {
 			if now, _ := rootMountRW(m); err == nil && !now {
 				return
 			}
-			fmt.Fprintf(os.Stderr, "%s: the root filesystem is still mounted read-write: run \"mount -o remount,ro /\" on the station or reboot it\n", s)
+			fmt.Fprintln(os.Stderr, tr("rootfs_still_writable", s, "mount -o remount,ro /"))
 			ok = false
 		}()
 	}
 	out, err := shRaw(s, writeInitCmd(src, wantSum, !rw))
 	if strings.Contains(out, "remount-rw-failed") {
-		return "mount -o remount,rw / failed", true
+		return &diagnostic{key: "command_failed", args: []any{"mount -o remount,rw /"}}, true
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: writing %s failed:\n%s\n", s, initPath, out)
-		return "", false
+		fmt.Fprintln(os.Stderr, tr("init_write_failed", s, initPath, out))
+		return nil, false
 	}
 	if got, _ := sh(s, "sha256sum "+initPath); firstField(got) != wantSum {
-		fmt.Fprintf(os.Stderr, "%s: %s on the device differs from the checked file\n", s, initPath)
-		return "", false
+		fmt.Fprintln(os.Stderr, tr("file_differs", s, initPath))
+		return nil, false
 	}
-	fmt.Printf("wrote %s:\n", initPath)
+	fmt.Println(tr("init_written", initPath))
 	for _, l := range splitLines(want) {
 		fmt.Println("  " + l)
 	}
-	return "", true
+	return nil, true
 }
 
 // writeInitCmd is one device command, so the read-write window never spans two adb calls. The
@@ -444,14 +446,14 @@ func writeInitCmd(src, sum string, remount bool) string {
 // autostartFallback tells, after initPath could not be written, what still starts pulsar at boot.
 func autostartFallback(s, reason string) (note string, lost bool) {
 	if _, err := sh(s, "grep -qxF '"+hookSat+"' "+initPath); err == nil {
-		return fmt.Sprintf("%s not updated (%s); the installed one still starts pulsar at boot", initPath, reason), false
+		return tr("autostart_keep_init", initPath, reason), false
 	}
 	if rk, exists, ok := readRootkeeper(s); ok && exists && hookActive(rk) {
 		if _, err := sh(s, "grep -q rootkeeper.sh /system/vendor/quasar/onboot.sh"); err == nil {
-			return fmt.Sprintf("%s not written (%s); pulsar still starts at boot through the old hook in %s", initPath, reason, rkPath), false
+			return tr("autostart_keep_hook", initPath, reason, rkPath), false
 		}
 	}
-	return fmt.Sprintf("autostart NOT installed (%s): after a reboot pulsar does not start by itself and the Yandex stack runs; %s/ctl.sh enable starts it again", reason, dataDir), true
+	return tr("autostart_missing", reason, dataDir+"/ctl.sh enable"), true
 }
 
 // readRootkeeper returns rkPath's content; exists is false when there is no such file.
@@ -490,7 +492,7 @@ func migrateRootkeeper(s, ts string) bool {
 	}
 	// Nothing but our hook lines and the blank separators we added may go.
 	if bad := checkRootkeeper(out, rk); bad != "" {
-		fmt.Fprintf(os.Stderr, "%s: removing the pulsar lines would change more of %s, not written:\n%s\n", s, rkPath, bad)
+		fmt.Fprintln(os.Stderr, tr("rootkeeper_unhook_unsafe", s, rkPath, bad))
 		return false
 	}
 	tmp, err := os.MkdirTemp("", "pulsar-install")
@@ -509,7 +511,7 @@ func migrateRootkeeper(s, ts string) bool {
 	}
 	if _, err := sh(s, "sh -n "+rkPath+".new"); err != nil {
 		_, _ = sh(s, "rm -f "+rkPath+".new")
-		fmt.Fprintf(os.Stderr, "%s: %s.new fails sh -n on the device, not written\n", s, rkPath)
+		fmt.Fprintln(os.Stderr, tr("rootkeeper_syntax_failed", s, rkPath+".new"))
 		return false
 	}
 	bak := rkPath + ".bak-" + ts
@@ -517,10 +519,10 @@ func migrateRootkeeper(s, ts string) bool {
 		return false
 	}
 	if got, _ := sh(s, "sha256sum "+rkPath); firstField(got) != sha256File(newFile) {
-		fmt.Fprintf(os.Stderr, "%s: %s on the device differs from the checked file\n", s, rkPath)
+		fmt.Fprintln(os.Stderr, tr("file_differs", s, rkPath))
 		return false
 	}
-	fmt.Printf("removed the old pulsar lines from %s, diff against %s on the device:\n", rkPath, bak)
+	fmt.Println(tr("rootkeeper_unhooked", rkPath, bak))
 	d, _ := shRaw(s, "diff "+bak+" "+rkPath)
 	for _, l := range splitLines(d) {
 		fmt.Println("  " + l)
@@ -532,7 +534,8 @@ func migrateRootkeeper(s, ts string) bool {
 // Отсутствие запуска — не доказательство сбоя нового бинаря.
 func healthCheck(s string, changed bool, mark string, wait func(time.Duration)) bool {
 	var log string
-	bad, unknown, seenHealthy := false, false, false
+	var unknown *diagnostic
+	bad, seenHealthy := false, false
 	for round, delay := range [...]time.Duration{10 * time.Second, 20 * time.Second, 20 * time.Second} {
 		wait(delay)
 		// The log may have been copy-truncated by supervise.sh meanwhile: the older half is in .1.
@@ -546,8 +549,7 @@ func healthCheck(s string, changed bool, mark string, wait func(time.Duration)) 
 			}
 		}
 		if log == "" {
-			log = "(install marker not found in the log, even in .1)"
-			unknown = true
+			unknown = &diagnostic{key: "health_marker_missing"}
 			break
 		}
 		// The old daemon's exit (and the restart) land after the marker: judge only what follows
@@ -558,8 +560,7 @@ func healthCheck(s string, changed bool, mark string, wait func(time.Duration)) 
 			if round == 0 {
 				continue
 			}
-			unknown = true
-			log = "(no start after the install marker; launch may still be pending)\n" + log
+			unknown = &diagnostic{key: "health_start_pending", args: []any{log}}
 			break
 		}
 		log = log[i:]
@@ -580,32 +581,45 @@ func healthCheck(s string, changed bool, mark string, wait func(time.Duration)) 
 		}
 		seenHealthy = true
 	}
-	if unknown {
-		fmt.Fprintf(os.Stderr, "%s: health check UNKNOWN: %s; not rolling back automatically\n", s, log)
+	if unknown != nil {
+		fmt.Fprintln(os.Stderr, tr("health_unknown", s, unknown))
 		return false
 	}
 	if !bad {
-		fmt.Printf("%s: health check ok\n", s)
+		fmt.Println(tr("health_ok", s))
 		return true
 	}
-	fmt.Fprintf(os.Stderr, "%s: health check FAILED, log:\n", s)
+	fmt.Fprintln(os.Stderr, tr("health_failed", s))
 	lines := strings.Split(log, "\n")
 	if len(lines) > 15 {
 		lines = lines[len(lines)-15:]
 	}
 	fmt.Fprintln(os.Stderr, strings.Join(lines, "\n"))
-	if changed && shTo(os.Stdout, s, "[ -f "+dataDir+"/pulsar.prev ]") == nil {
-		ans := "y"
-		if !opts.yes {
-			ans = readLine("roll back to the previous binary? [Y/n] ")
-		}
-		if !strings.HasPrefix(ans, "n") && !strings.HasPrefix(ans, "N") {
-			if err := shTo(os.Stdout, s, dataDir+"/ctl.sh rollback"); err != nil {
-				fmt.Fprintf(os.Stderr, "%s: rollback failed: %v\n", s, err)
-			} else {
-				fmt.Fprintf(os.Stderr, "%s: rolled back (bad binary kept as %s/pulsar.bad)\n", s, dataDir)
-			}
+	if changed && shTo(os.Stdout, s, "[ -f "+dataDir+"/pulsar.prev ]") == nil && (opts.yes || confirmRollback()) {
+		if err := shTo(os.Stdout, s, dataDir+"/ctl.sh rollback"); err != nil {
+			fmt.Fprintln(os.Stderr, tr("rollback_failed", s, err))
+		} else {
+			fmt.Fprintln(os.Stderr, tr("rollback_done", s, dataDir+"/pulsar.bad"))
 		}
 	}
 	return false
+}
+
+func confirmRollback() bool {
+	for {
+		answer, err := readLine(tr("rollback_prompt"))
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				fmt.Fprintln(os.Stderr, tr("input_error", err))
+			}
+			return false
+		}
+		switch strings.ToLower(answer) {
+		case "", "y", "yes", "д", "да":
+			return true
+		case "n", "no", "н", "нет":
+			return false
+		}
+		fmt.Fprintln(os.Stderr, tr("rollback_retry"))
+	}
 }

@@ -5,8 +5,9 @@ use std::collections::HashMap;
 
 use log::{debug, info, warn};
 use pulsar_bt::{BtAction, BtHandle, Playback};
+use pulsar_core::i18n::language;
 use pulsar_core::{ClockShot, UiState, now_ms};
-use pulsar_esphome::{AnnounceRequest, TimerEvent, TimerInfo, VaEvent};
+use pulsar_esphome::{AnnounceRequest, EventId, TimerEvent, TimerInfo, VaEvent};
 use pulsar_lan::arbiter::Claim;
 use pulsar_media::{Channel, PlayState};
 use pulsar_sendspin::Transport;
@@ -16,6 +17,14 @@ use super::speech_numbers;
 use super::{
     Controller, LISTEN_TIMEOUT_MS, PROCESS_TIMEOUT_MS, Pending, SOUNDS, TIMER_RING_MAX_MS, Tk,
 };
+
+use crate::messages;
+
+pub(super) enum DialogFailure {
+    NoProgress,
+    StartRefused,
+    SlowNetwork,
+}
 
 enum PipelineStart {
     Button,
@@ -87,11 +96,11 @@ impl Controller {
 
     pub(super) fn on_voice_subscribed(&mut self, subscribed: bool) {
         info!(
-            "voice assistant {}",
+            "{}",
             if subscribed {
-                "subscribed"
+                messages::voice_subscribed(language())
             } else {
-                "unsubscribed"
+                messages::voice_unsubscribed(language())
             }
         );
         if !subscribed {
@@ -120,7 +129,8 @@ impl Controller {
         if self.mic_muted() || self.active_wake_word.is_empty() {
             return;
         }
-        info!("wake word '{phrase}', level {level_db:.1} dB");
+        info!("{}", messages::wake_detected(language(), phrase, level_db));
+        self.assist_words_until_ms = now_ms() + COMMAND_AFTER_WAKE_MS;
         if self.timer_ringing {
             // The wake word works as a stop word while ringing. A ringing station takes the
             // turn so that its neighbours do not start a dialog.
@@ -197,20 +207,34 @@ impl Controller {
         if !won {
             self.bt_voice_until_ms = 0;
             self.mic.set_streaming(false);
-            info!(
-                "wake word: {} answers ({}{:.1} dB, ours {:.1} dB)",
-                best.station,
-                if best.busy { "busy, " } else { "" },
-                best.level_db,
-                self.arb_level
-            );
+            if best.busy {
+                info!(
+                    "{}",
+                    messages::wake_peer_busy(
+                        language(),
+                        &best.station,
+                        best.level_db,
+                        self.arb_level
+                    )
+                );
+            } else {
+                info!(
+                    "{}",
+                    messages::wake_peer_answers(
+                        language(),
+                        &best.station,
+                        best.level_db,
+                        self.arb_level
+                    )
+                );
+            }
             // Its command spotter would still act on "Алиса, громче" if it sounds or owns music.
             self.commands_blocked_until_ms = now_ms() + COMMAND_AFTER_WAKE_MS;
             self.update_ui();
             return;
         }
-        info!("wake word: this station answers ({peers} other station(s) heard it)");
-        if logic::command_of(&command).is_some() {
+        info!("{}", messages::wake_local_answers(language(), peers));
+        if logic::command_of(&command).is_some_and(logic::command_cancels_wake) {
             // Подтверждённый wake допускает локальный Bluetooth даже без голосового клиента.
             self.open_bluetooth_voice_window();
             self.mic.set_streaming(false);
@@ -260,7 +284,7 @@ impl Controller {
         self.cancel_arbitration();
         self.timers.cancel(Tk::FollowupWait);
         if !self.api.voice_subscribed() {
-            warn!("wake ignored: Home Assistant voice assistant not subscribed");
+            warn!("{}", messages::wake_without_subscription(language()));
             self.show_ui(UiState::Error);
             self.timers.set(Tk::UiAfterNotSubscribed, 1500);
             return;
@@ -272,7 +296,7 @@ impl Controller {
             PipelineStart::Arbitrated(phrase) => phrase,
             PipelineStart::Button | PipelineStart::Automatic => String::new(),
         };
-        info!("starting voice pipeline (wake='{phrase}')");
+        info!("{}", messages::voice_start(language(), &phrase));
         self.commands_blocked_until_ms = 0;
         self.phase = Phase::Listening;
         self.dialog += 1;
@@ -325,10 +349,10 @@ impl Controller {
         let get = |k: &str| data.get(k).map_or("", String::as_str);
         let code = ev.code();
         if ev != VaEvent::IntentProgress {
-            info!("voice event {code}");
+            info!("{}", messages::voice_event(language(), code));
         }
         if !self.run.accept(ev) {
-            debug!("voice event {code}: from the replaced run, ignored");
+            debug!("{}", messages::voice_replaced_event(language(), code));
             return;
         }
         if self.phase == Phase::Idle {
@@ -338,7 +362,7 @@ impl Controller {
                 self.tts_report_owed = true;
                 self.send_tts_report(false);
             }
-            debug!("voice event {code}: dialog already ended, ignored");
+            debug!("{}", messages::voice_late_event(language(), code));
             return;
         }
         self.followup
@@ -361,7 +385,7 @@ impl Controller {
                     && matches!(self.phase, Phase::Listening | Phase::Processing)
                     && logic::stt_stop(get("text"))
                 {
-                    info!("voice command: stop word in STT text");
+                    info!("{}", messages::voice_stt_stop(language()));
                     // Во фразе только стоп-слова: отдавать HA нечего, диалог кончается и при
                     // звонке таймера. Прозвучало ли слово сразу после wake word, по событиям HA не
                     // узнать, поэтому слово всегда действует как «стоп» посреди диалога: музыку на
@@ -412,15 +436,16 @@ impl Controller {
                 self.followup.record_error(error);
                 // HA accepts one wake word phrase per 2 s across satellites: another one answers.
                 if error == "duplicate_wake_up_detected" {
-                    info!(
-                        "pipeline: another satellite answers this wake word (HA duplicate wake-up)"
-                    );
+                    info!("{}", messages::pipeline_duplicate_wake(language()));
                     self.stop_streaming();
                 } else if self.followup.silent(error) {
-                    info!("follow-up: nothing said, conversation ends");
+                    info!("{}", messages::followup_silent(language()));
                     self.stop_streaming();
                 } else {
-                    warn!("pipeline error: {error} {}", get("message"));
+                    warn!(
+                        "{}",
+                        messages::pipeline_failed(language(), error, get("message"))
+                    );
                     self.stop_streaming();
                     self.error_shown = true;
                     self.show_ui(UiState::Error);
@@ -527,7 +552,7 @@ impl Controller {
         {
             return;
         }
-        info!("pipeline: answer finished reported to HA (ok={ok})");
+        info!("{}", messages::answer_finished(language(), ok));
         self.api.voice_answer_finished(ok);
     }
 
@@ -576,8 +601,15 @@ impl Controller {
     }
 
     /// The dialog failed without a pipeline run to end it: error ring, then idle.
-    pub(super) fn abort_dialog(&mut self, why: &str) {
-        warn!("voice pipeline: {why}");
+    pub(super) fn abort_dialog(&mut self, failure: DialogFailure) {
+        warn!(
+            "{}",
+            match failure {
+                DialogFailure::NoProgress => messages::pipeline_no_progress(language()),
+                DialogFailure::StartRefused => messages::pipeline_start_refused(language()),
+                DialogFailure::SlowNetwork => messages::pipeline_slow_network(language()),
+            }
+        );
         self.error_shown = true;
         self.show_ui(UiState::Error);
         self.finish_interaction();
@@ -588,7 +620,7 @@ impl Controller {
             return;
         }
         self.run.awaiting_run_start = false; // no run follows
-        self.abort_dialog("Home Assistant refused to start it");
+        self.abort_dialog(DialogFailure::StartRefused);
     }
 
     pub(super) fn on_voice_audio_overflow(&mut self, run: u64) {
@@ -596,7 +628,7 @@ impl Controller {
             return;
         }
         self.stop_sent = true; // by the server itself
-        self.abort_dialog("network too slow for the microphone audio");
+        self.abort_dialog(DialogFailure::SlowNetwork);
     }
 
     /// Without it a run HA never ends (lost connection state, a hung agent) would leave the ring
@@ -674,15 +706,14 @@ impl Controller {
     /// async_internal_announce), so a dialog still active here is either ending (its RUN_END or
     /// the watchdog follows) or was started by HA after the announcement.
     pub(super) fn on_announce(&mut self, req: AnnounceRequest) {
-        info!(
-            "announce: '{}'{}",
-            req.text,
-            if self.phase == Phase::Idle {
-                ""
-            } else {
-                " (during a dialog)"
-            }
-        );
+        if self.phase == Phase::Idle {
+            info!("{}", messages::announce(language(), &req.text));
+        } else {
+            info!(
+                "{}",
+                messages::announce_during_dialog(language(), &req.text)
+            );
+        }
         let mut urls = Vec::with_capacity(2);
         if !req.preannounce_media_id.is_empty() {
             urls.push(req.preannounce_media_id);
@@ -713,12 +744,15 @@ impl Controller {
 
     pub(super) fn on_timer_event(&mut self, t: TimerInfo) {
         info!(
-            "timer {} '{}' ({}) left={} active={}",
-            t.event as u32,
-            t.name,
-            t.id,
-            t.seconds_left,
-            u8::from(t.is_active)
+            "{}",
+            messages::timer_event(
+                language(),
+                t.event as u32,
+                &t.name,
+                &t.id,
+                t.seconds_left,
+                u8::from(t.is_active)
+            )
         );
         let data = HaTimer {
             active: t.is_active,
@@ -909,22 +943,23 @@ impl Controller {
             return;
         }
         if now < self.commands_blocked_until_ms {
-            info!("voice command '{word}' ignored: another station answers this wake word");
+            info!("{}", messages::command_other_station(language(), word));
             return;
         }
         if self.arbitrating {
             // Первое слово расходует одноразовое окно Bluetooth, даже если это другая команда.
-            if (self.bt.is_some() && self.arb_command.is_empty())
-                || (self.bt.is_none() && command.is_some())
-            {
+            if logic::hold_command(self.bt.is_some(), &self.arb_command, command) {
                 self.arb_command = word.to_owned();
-                info!("voice command '{word}' held until the wake arbitration ends");
+                info!("{}", messages::command_held(language(), word));
             }
             return;
         }
         let after_wake =
             logic::after_wake(self.phase, self.wake_dialog, now, self.listen_started_ms);
-        let voice_wake = held || after_wake;
+        let voice_wake = held
+            || after_wake
+            || (now < self.assist_words_until_ms
+                && command.is_some_and(|c| !logic::command_cancels_wake(c)));
         let wake = logic::command_wake(command, voice_wake, &mut self.bt_voice_until_ms, now);
         let Some(c) = command else {
             return;
@@ -943,30 +978,34 @@ impl Controller {
             _ => None,
         }
         .filter(|_| self.bluetooth_transport_source().is_some());
-        let owns_music = self.owns_music()
-            || bluetooth_action.is_some()
-            || (matches!(c, VoiceCommand::Louder | VoiceCommand::Quieter)
-                && self.bluetooth_playback().is_some());
-        if !logic::command_allowed(c, wake, in_dialog, sounding, owns_music) {
+        let music_source_matches = if matches!(c, VoiceCommand::Like | VoiceCommand::Dislike) {
+            self.sendspin
+                .as_ref()
+                .is_some_and(|ss| ss.stream_is_current(self.audio_start))
+                && !self.bt.as_ref().is_some_and(BtHandle::playing)
+        } else {
+            bluetooth_action.is_some()
+                || self.owns_music()
+                || (matches!(c, VoiceCommand::Louder | VoiceCommand::Quieter)
+                    && self.bluetooth_playback().is_some())
+        };
+        if !logic::command_allowed(c, wake, in_dialog, sounding, music_source_matches) {
             if in_dialog {
-                info!("voice command '{word}' ignored: part of the request");
+                info!("{}", messages::command_in_request(language(), word));
             } else {
-                info!("voice command '{word}' ignored: not for this station");
+                info!("{}", messages::command_wrong_station(language(), word));
             }
             return;
         }
-        info!(
-            "voice command '{word}'{}",
-            if after_wake {
-                " (after wake word, HA pipeline cancelled)"
-            } else if wake {
-                " (after wake word)"
-            } else if in_dialog {
-                " (in a dialog)"
-            } else {
-                ""
-            }
-        );
+        if after_wake {
+            info!("{}", messages::command_cancelled_pipeline(language(), word));
+        } else if wake {
+            info!("{}", messages::command_after_wake(language(), word));
+        } else if in_dialog {
+            info!("{}", messages::command_during_dialog(language(), word));
+        } else {
+            info!("{}", messages::command(language(), word));
+        }
         // Слово в окне самого диалога сначала завершает диалог; удержанное через арбитраж в
         // SPEAKING / IDLE оставляет ответ играть. Слово, распознанное уже после barge-in, отменяет
         // новый диалог; см. docs/voice.md, «Командный спотер».
@@ -988,6 +1027,8 @@ impl Controller {
                 }
             }
             VoiceCommand::Resume => self.music_resume(),
+            VoiceCommand::Like => self.api.fire_event(EventId::VoiceCommand, "like"),
+            VoiceCommand::Dislike => self.api.fire_event(EventId::VoiceCommand, "dislike"),
             VoiceCommand::Louder | VoiceCommand::Quieter => {
                 let up = c == VoiceCommand::Louder;
                 self.set_volume(pulsar_core::volume::step_alice(self.st.volume, up), true);
@@ -1001,7 +1042,7 @@ impl Controller {
                 if self.sendspin.as_ref().is_some_and(|ss| ss.transport(t)) {
                     self.clock.play(shot);
                 } else {
-                    info!("'{word}' ignored: no Sendspin queue to skip in");
+                    info!("{}", messages::command_no_queue(language(), word));
                 }
             }
         }

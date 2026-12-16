@@ -8,6 +8,7 @@
 
 mod frame;
 mod key;
+mod messages;
 mod proto;
 mod server;
 #[allow(unsafe_code)]
@@ -165,8 +166,7 @@ impl ApiHandle {
         self.publish(Publish::Light(st.clone()));
     }
 
-    /// An event of the Button entity ("action", "action_long", "volume_up", "volume_down");
-    /// dropped without a state subscriber, like the C++ server.
+    /// Событие не кешируется для клиентов без подписки на состояния.
     pub fn fire_event(&self, id: EventId, event_type: &str) {
         self.publish(Publish::Event(id, event_type.to_owned()));
     }

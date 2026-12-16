@@ -24,11 +24,14 @@ use log::{debug, error, info, warn};
 use socket2::{Domain, SockRef, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
 
+use pulsar_core::i18n::language;
+
 use crate::bytes::{get_le16, get_le32, get_le64, put_le16, put_le32, put_le64};
 use crate::coordinator::{
     ApsFrame, Coordinator, Hooks, NetworkConfig, NetworkKey, SimpleDescriptor, get_descriptor,
     put_descriptor,
 };
+use crate::messages as msg;
 use crate::os_error_text;
 
 const END: u8 = 0xC0;
@@ -270,17 +273,23 @@ impl DeconzServer {
         let _ = sock.set_reuse_address(true);
         let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, self.port));
         if let Err(e) = sock.bind(&addr.into()).and_then(|()| sock.listen(2)) {
-            error!("zigbee: bind/listen :{}: {}", self.port, os_error_text(&e));
+            error!(
+                "{}",
+                msg::deconz_bind(language(), self.port, os_error_text(&e))
+            );
             return false;
         }
         match TcpListener::from_std(sock.into()) {
             Ok(l) => self.listener = Some(l),
             Err(e) => {
-                error!("zigbee: bind/listen :{}: {}", self.port, os_error_text(&e));
+                error!(
+                    "{}",
+                    msg::deconz_bind(language(), self.port, os_error_text(&e))
+                );
                 return false;
             }
         }
-        info!("zigbee: deCONZ coordinator on :{}", self.port);
+        info!("{}", msg::deconz_listener(language(), self.port));
         true
     }
 
@@ -322,7 +331,7 @@ impl DeconzServer {
                     return; // that connection only
                 }
                 if !self.accept_failing {
-                    warn!("zigbee: accept: {}", os_error_text(&e));
+                    warn!("{}", msg::deconz_accept(language(), os_error_text(&e)));
                 }
                 self.accept_failing = true;
                 self.accept_paused_until = Some(
@@ -347,12 +356,12 @@ impl DeconzServer {
             return;
         }
         if self.connected {
-            info!("zigbee: new client replaces the previous one");
+            info!("{}", msg::deconz_replaced(language()));
             self.close_client();
         }
         let _ = s.set_nodelay(true);
         let _ = SockRef::from(&s).set_keepalive(true);
-        info!("zigbee: client {} connected", addr.ip());
+        info!("{}", msg::deconz_connected(language(), addr.ip()));
         self.begin_client(Some(s));
     }
 
@@ -417,14 +426,14 @@ impl DeconzServer {
             };
             match s.try_read(&mut buf) {
                 Ok(0) => {
-                    info!("zigbee: client disconnected");
+                    info!("{}", msg::deconz_disconnected(language()));
                     return self.close_client();
                 }
                 Ok(n) => self.on_bytes(coord, &buf[..n]),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
                 Err(_) => {
-                    info!("zigbee: client disconnected");
+                    info!("{}", msg::deconz_disconnected(language()));
                     return self.close_client();
                 }
             }
@@ -521,7 +530,7 @@ impl DeconzServer {
             self.flush();
         }
         if self.out.len() > OUT_MAX {
-            warn!("zigbee: client not reading, dropping it");
+            warn!("{}", msg::deconz_not_reading(language()));
             self.close_client();
         }
     }
@@ -625,7 +634,7 @@ impl DeconzServer {
                 self.reply(cmd, seq, SUCCESS, &b, true);
             }
             READ_PARAMETER | WRITE_PARAMETER | APS_DATA_REQUEST => {}
-            _ => debug!("zigbee: deCONZ command 0x{cmd:02x} not supported"),
+            _ => debug!("{}", msg::deconz_unknown_command(language(), cmd)),
         }
     }
 
@@ -980,7 +989,7 @@ impl DeconzServer {
         // The radio restarted outside a formation: drop the host, it reconnects once the state
         // is known.
         if !coord.ready() && self.formation == Formation::None && self.connected {
-            info!("zigbee: radio restarting, dropping the client");
+            info!("{}", msg::deconz_radio_restarting(language()));
             self.close_client();
         }
         self.notify_state(coord);
@@ -1019,7 +1028,7 @@ impl Hooks for DeconzServer {
 
     fn formed(&mut self, coord: &mut Coordinator, ok: bool) {
         if !ok {
-            warn!("zigbee: the radio failed to form the network");
+            warn!("{}", msg::deconz_form_failed(language()));
         }
         self.formation = Formation::None;
         self.notify_state(coord);

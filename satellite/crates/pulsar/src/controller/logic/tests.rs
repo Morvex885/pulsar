@@ -172,6 +172,8 @@ fn command_words() {
         ("пауза", Pause),
         ("продолжи", Resume),
         ("играй", Resume),
+        ("лайк", Like),
+        ("дизлайк", Dislike),
         ("громче", Louder),
         ("тише", Quieter),
         ("дальше", Next),
@@ -180,7 +182,16 @@ fn command_words() {
     ] {
         assert_eq!(command_of(w), Some(c), "{w}");
     }
-    for w in ["", "включи свет", "вверх", "Стоп", "стоп "] {
+    for w in [
+        "",
+        "включи свет",
+        "вверх",
+        "Стоп",
+        "стоп ",
+        "stop",
+        "нравится",
+        "поставь лайк",
+    ] {
         assert_eq!(command_of(w), None, "{w:?}");
     }
 }
@@ -214,11 +225,22 @@ fn bluetooth_voice_window_is_single_use_and_separate_from_ha_dialog() {
     until = COMMAND_AFTER_WAKE_MS;
     assert!(!command_wake(bt, false, &mut until, COMMAND_AFTER_WAKE_MS));
 
-    for other in [Some(VoiceCommand::Resume), None] {
+    for other in [
+        VoiceCommand::Resume,
+        VoiceCommand::Like,
+        VoiceCommand::Dislike,
+    ] {
         until = COMMAND_AFTER_WAKE_MS;
-        assert!(!command_wake(other, false, &mut until, now));
+        let wake = command_wake(Some(other), false, &mut until, now);
+        assert!(!command_allowed(other, wake, false, false, true));
         assert!(!command_wake(bt, false, &mut until, now));
+        until = COMMAND_AFTER_WAKE_MS;
+        let wake = command_wake(Some(other), false, &mut until, COMMAND_AFTER_WAKE_MS);
+        assert!(command_allowed(other, wake, false, false, true));
     }
+    until = COMMAND_AFTER_WAKE_MS;
+    assert!(!command_wake(None, false, &mut until, now));
+    assert!(!command_wake(bt, false, &mut until, now));
 
     let pause = VoiceCommand::Pause;
     until = COMMAND_AFTER_WAKE_MS;
@@ -247,6 +269,12 @@ fn stt_stop_words() {
         "Алиса—стоп",
         "Яндекс – «стоп».",
         "Алиса, стоп, стоп",
+        "Alice, STOP, stop!",
+        "Alisa, stop!",
+        "Yandex, stop!",
+        "Yasmina, стоп!",
+        "Ясмина, stop!",
+        "stop, хватит",
     ] {
         assert!(stt_stop(text), "{text:?}");
     }
@@ -270,6 +298,13 @@ fn stt_stop_words() {
         "пауза",
         "Алиса, громче",
         "стоп, пауза",
+        "stop the music",
+        "don't stop",
+        "stopwatch",
+        "cancel",
+        "enough",
+        "Alice",
+        "Alice, Alisa, stop!",
     ] {
         assert!(!stt_stop(text), "{text:?}");
     }
@@ -337,9 +372,12 @@ fn music_ownership() {
 #[test]
 fn command_permission() {
     use VoiceCommand::*;
-    for c in [Stop, Pause, Resume, Louder, Quieter, Next, Prev] {
-        assert!(
-            command_allowed(c, true, false, false, false),
+    for c in [
+        Stop, Pause, Resume, Like, Dislike, Louder, Quieter, Next, Prev,
+    ] {
+        assert_eq!(
+            command_allowed(c, true, false, false, true),
+            !matches!(c, Resume | Like | Dislike),
             "{c:?} after the wake word"
         );
         assert!(
@@ -369,6 +407,26 @@ fn command_permission() {
             c == Stop,
             "{c:?} in a silent dialog"
         );
+    }
+}
+
+#[test]
+fn music_assist_words_do_not_preempt_commands_held_during_arbitration() {
+    for word in ["играй", "продолжи", "лайк", "дизлайк"] {
+        let command = command_of(word);
+        assert!(hold_command(false, "", command));
+        assert!(hold_command(true, "", command));
+        assert!(!hold_command(false, "стоп", command));
+        assert!(!hold_command(true, "стоп", command));
+        assert!(hold_command(false, word, command_of("стоп")));
+        assert!(!hold_command(true, word, command_of("включи блютуз")));
+
+        for phase in [Phase::Listening, Phase::Processing] {
+            for ms in [COMMAND_AFTER_WAKE_MS - 1, COMMAND_AFTER_WAKE_MS] {
+                let wake = after_wake(phase, true, ms, 0);
+                assert!(!command_allowed(command.unwrap(), wake, !wake, true, true));
+            }
+        }
     }
 }
 

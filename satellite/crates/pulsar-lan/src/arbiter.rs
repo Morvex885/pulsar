@@ -20,6 +20,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::Instant;
 
 use crate::errstr;
+use pulsar_core::i18n::language;
+
+use crate::messages;
 
 /// Spotter confirmations of one utterance on stations a few metres apart land within ~100 ms of
 /// each other; the window adds Wi-Fi latency on top. It delays the earcon by as much.
@@ -200,9 +203,10 @@ fn start(
     let sock = match open(port) {
         Ok(sock) => sock,
         Err((what, e)) => {
+            let lang = language();
             warn!(
-                "arbiter: {what}: {}; this station answers without arbitration",
-                errstr(&e)
+                "{}",
+                messages::arbiter_unavailable(lang, what.message(lang, port), errstr(&e))
             );
             let (events, events_rx) = unbounded_channel();
             let link = Link::Alone {
@@ -213,7 +217,10 @@ fn start(
             return (ArbiterHandle { next_id, link }, events_rx);
         }
     };
-    info!("arbiter: listening on udp :{port} as '{station}'");
+    info!(
+        "{}",
+        messages::arbiter_listening(language(), port, &station)
+    );
     launch(
         station,
         sock,
@@ -238,18 +245,36 @@ fn launch(
     (ArbiterHandle { next_id, link }, events_rx)
 }
 
-fn open(port: u16) -> Result<UdpSocket, (String, io::Error)> {
+enum SocketStep {
+    Socket,
+    ReuseAddr,
+    Broadcast,
+    Bind,
+}
+
+impl SocketStep {
+    fn message(self, lang: pulsar_core::i18n::Language, port: u16) -> impl std::fmt::Display {
+        std::fmt::from_fn(move |f| match self {
+            Self::Socket => f.write_str(messages::socket_create(lang)),
+            Self::ReuseAddr => f.write_str("SO_REUSEADDR"),
+            Self::Broadcast => f.write_str("SO_BROADCAST"),
+            Self::Bind => std::fmt::Display::fmt(&messages::socket_bind_port(lang, port), f),
+        })
+    }
+}
+
+fn open(port: u16) -> Result<UdpSocket, (SocketStep, io::Error)> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM.nonblocking(), None)
-        .map_err(|e| ("socket".to_owned(), e))?;
+        .map_err(|e| (SocketStep::Socket, e))?;
     // SO_REUSEADDR: a second binary on the same station (a probe on another API port) also
     // hears the claims.
     sock.set_reuse_address(true)
-        .map_err(|e| ("SO_REUSEADDR".to_owned(), e))?;
+        .map_err(|e| (SocketStep::ReuseAddr, e))?;
     sock.set_broadcast(true)
-        .map_err(|e| ("SO_BROADCAST".to_owned(), e))?;
+        .map_err(|e| (SocketStep::Broadcast, e))?;
     sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())
-        .map_err(|e| (format!("bind :{port}"), e))?;
-    UdpSocket::from_std(sock.into()).map_err(|e| ("socket".to_owned(), e))
+        .map_err(|e| (SocketStep::Bind, e))?;
+    UdpSocket::from_std(sock.into()).map_err(|e| (SocketStep::Socket, e))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -424,7 +449,7 @@ impl Arbiter {
         // A plain sendto: tokio's try_send_to drops datagrams until the reactor has first seen
         // the socket writable.
         if let Err(e) = SockRef::from(&self.sock).send_to(d.as_bytes(), &self.dest.into()) {
-            debug!("arbiter: sendto: {}", errstr(&e));
+            debug!("{}", messages::arbiter_send(language(), errstr(&e)));
         }
     }
 
@@ -433,7 +458,7 @@ impl Arbiter {
             Ok(n) => n,
             Err(e) => {
                 if e.kind() != io::ErrorKind::Interrupted {
-                    debug!("arbiter: recv: {}", errstr(&e));
+                    debug!("{}", messages::arbiter_receive(language(), errstr(&e)));
                 }
                 return;
             }
@@ -458,12 +483,15 @@ impl Arbiter {
         }
         recent.retain(|r| now - r.at_ms <= KEEP_MS && r.claim.station != c.station);
         info!(
-            "arbiter: {:?} claim from {} wake={} busy={} level={}",
-            c.kind,
-            c.station,
-            c.wake,
-            u8::from(c.busy),
-            wire::level_text(c.level_db)
+            "{}",
+            messages::arbiter_claim(
+                language(),
+                c.kind,
+                &c.station,
+                &c.wake,
+                u8::from(c.busy),
+                wire::level_text(c.level_db)
+            )
         );
         if let Some(trace) = &self.trace {
             let _ = trace.send(c.clone());

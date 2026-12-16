@@ -28,12 +28,14 @@ SelectInfo device_id=0 disabled_by_default=False entity_category=EntityCategory.
 SelectInfo device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:palette' key=29 name='Case color' object_id='case_color' options=['None', 'blue']
 SelectInfo device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:equalizer-outline' key=31 name='Clock music' object_id='clock_music' options=['Off', 'Levels']
 SelectInfo device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:hours-24' key=35 name='Clock format' object_id='clock_format' options=['24h', '12h']
+SelectInfo device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:translate' key=45 name='Language' object_id='language' options=['Русский', 'English']
 UpdateInfo device_class='firmware' device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='' key=19 name='Firmware' object_id='firmware'
 BinarySensorInfo device_class='' device_id=0 disabled_by_default=False entity_category=EntityCategory.DIAGNOSTIC icon='mdi:microphone-off' is_status_binary_sensor=False key=4 name='Hardware mic mute' object_id='hardware_mic_mute'
 SensorInfo accuracy_decimals=0 device_class='illuminance' device_id=0 disabled_by_default=False entity_category=EntityCategory.NONE force_update=False icon='' key=5 legacy_last_reset_type=LastResetType.NONE name='Illuminance' object_id='illuminance' state_class=SensorStateClass.MEASUREMENT unit_of_measurement='lx'
 NumberInfo device_class='' device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:brightness-6' key=6 max_value=100 min_value=0 mode=NumberMode.SLIDER name='Clock brightness' object_id='clock_brightness' step=1 unit_of_measurement='%'
 LightInfo device_id=0 disabled_by_default=False effects=['None', 'Rainbow', 'Pulse'] entity_category=EntityCategory.NONE icon='mdi:led-strip-variant' key=7 legacy_supports_brightness=False legacy_supports_color_temperature=False legacy_supports_rgb=False legacy_supports_white_value=False max_mireds=0 min_mireds=0 name='Ring' object_id='ring' supported_color_modes=[ColorMode.RGB]
 EventInfo device_class='button' device_id=0 disabled_by_default=False entity_category=EntityCategory.NONE event_types=['action', 'action_long', 'volume_up', 'volume_down'] icon='mdi:gesture-tap-button' key=8 name='Button' object_id='button'
+EventInfo device_class='' device_id=0 disabled_by_default=False entity_category=EntityCategory.NONE event_types=['like', 'dislike'] icon='mdi:account-voice' key=44 name='Voice command' object_id='voice_command'
 ButtonInfo device_class='restart' device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='' key=9 name='Restart' object_id='restart'
 SensorInfo accuracy_decimals=0 device_class='signal_strength' device_id=0 disabled_by_default=False entity_category=EntityCategory.DIAGNOSTIC force_update=False icon='' key=10 legacy_last_reset_type=LastResetType.NONE name='Wi-Fi signal' object_id='wifi_signal' state_class=SensorStateClass.MEASUREMENT unit_of_measurement='dBm'
 SensorInfo accuracy_decimals=0 device_class='duration' device_id=0 disabled_by_default=False entity_category=EntityCategory.DIAGNOSTIC force_update=False icon='' key=11 legacy_last_reset_type=LastResetType.NONE name='Uptime' object_id='uptime' state_class=SensorStateClass.TOTAL_INCREASING unit_of_measurement='s'
@@ -79,5 +81,6 @@ music_visualization: SelectState device_id=0 key=26 missing_state=False state='A
 case_color: SelectState device_id=0 key=29 missing_state=False state='None'
 clock_music: SelectState device_id=0 key=31 missing_state=False state='Off'
 clock_format: SelectState device_id=0 key=35 missing_state=False state='24h'
+language: SelectState device_id=0 key=45 missing_state=False state='Русский'
 zigbee_role: SelectState device_id=0 key=21 missing_state=False state='Coordinator'
 zigbee: TextSensorState device_id=0 key=24 missing_state=False state='coordinator: PAN 0x1234, channel 15'

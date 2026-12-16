@@ -1,0 +1,13 @@
+name: Pulsar Alisa
+description: Локальный голос Алисы для Assist. Только русский язык. / Local Alisa voice for Assist. Russian only.
+url: https://github.com/Morvex885/pulsar-voices
+slug: pulsar_alisa
+version: "1.0.0"
+image: ghcr.io/morvex885/pulsar-alisa
+arch: [amd64, aarch64]
+startup: services
+boot: auto
+options:
+  threads: 2
+schema:
+  threads: 'int(1,16)'

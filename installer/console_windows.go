@@ -18,6 +18,6 @@ func pauseIfOwnConsole() {
 	if n != 1 {
 		return
 	}
-	fmt.Fprint(os.Stderr, "\nPress Enter to close this window...")
+	fmt.Fprint(os.Stderr, tr("close_console"))
 	_, _ = stdin.ReadString('\n')
 }

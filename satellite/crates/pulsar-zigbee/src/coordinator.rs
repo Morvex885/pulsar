@@ -13,8 +13,11 @@ use log::{info, warn};
 use pulsar_core::Timers;
 use tokio::time::Instant;
 
+use pulsar_core::i18n::language;
+
 use crate::bytes::{get_le16, get_le32, get_le64, put_le16, put_le32, put_le64};
 use crate::link::{AckTag, Link, LinkEvent};
+use crate::messages as msg;
 
 const NET_GET: u16 = 0x0A00;
 const NET_FORM: u16 = 0x0A01;
@@ -430,7 +433,7 @@ impl Coordinator {
 
     /// Erases the network in the radio (devices must join again).
     pub fn factory_reset(&mut self) {
-        warn!("zigbee: erasing the network in the radio");
+        warn!("{}", msg::network_erase(language()));
         self.link.send(NET_ERASE, &[], None);
     }
 
@@ -438,8 +441,8 @@ impl Coordinator {
     /// pending is superseded (`formed(false)` for it first).
     pub fn form(&mut self, c: &NetworkConfig, hooks: &mut dyn Hooks) {
         info!(
-            "zigbee: forming a network on channel {}, PAN 0x{:04x}, update id {}",
-            c.channel, c.pan, c.update_id
+            "{}",
+            msg::network_form(language(), c.channel, c.pan, c.update_id)
         );
         self.finish_form(false, hooks);
         self.form_pending = true;
@@ -458,7 +461,7 @@ impl Coordinator {
 
     /// Moves the formed network to another channel (broadcast Mgmt_NWK_Update_req).
     pub fn change_channel(&mut self, channel: u8, update_id: u8) {
-        info!("zigbee: moving the network to channel {channel}");
+        info!("{}", msg::network_move(language(), channel));
         self.link.send(CHANNEL, &[channel, update_id], None);
     }
 
@@ -493,11 +496,11 @@ impl Coordinator {
     fn on_ack(&mut self, tag: AckTag, status: i32, hooks: &mut dyn Hooks) {
         match tag {
             AckTag::Endpoint(ep) if status != 0 => {
-                warn!("zigbee: the radio refused endpoint {ep} (status {status})");
+                warn!("{}", msg::endpoint_refused(language(), ep, status));
             }
             AckTag::Form if status == 0 => self.form_acked = true,
             AckTag::Form => {
-                warn!("zigbee: the radio refused to form a network (status {status})");
+                warn!("{}", msg::network_refused(language(), status));
                 self.finish_form(false, hooks);
             }
             AckTag::Data(h) if status != 0 => self.on_confirm(h, STATUS_NO_ACK),
@@ -663,7 +666,7 @@ impl Coordinator {
             r.push(p[2 + 2 * i]);
             let _ = write!(measured, " {}:{}", p[1 + 2 * i], p[2 + 2 * i]);
         }
-        info!("zigbee: energy scan (channel:energy){measured}");
+        info!("{}", msg::energy_scan(language(), &measured));
         self.post_sent(s.handle, ZDO_SUCCESS);
         self.deliver_zdo(self.net.nwk, 0x8038, r);
     }
@@ -695,16 +698,17 @@ impl Coordinator {
             || net.channel != self.net.channel
             || !self.ready;
         if news {
+            let lang = language();
             let what = if net.formed {
-                "on its network"
+                msg::network_formed(lang)
             } else if net.forming {
-                "forming a network"
+                msg::network_forming(lang)
             } else {
-                "has no network"
+                msg::network_absent(lang)
             };
             info!(
-                "zigbee: radio {what}, PAN 0x{:04x}, channel {} (status {})",
-                net.pan, net.channel, p[1]
+                "{}",
+                msg::network_state(language(), what, net.pan, net.channel, p[1])
             );
         }
         let (formed, forming, pan, channel) = (net.formed, net.forming, net.pan, net.channel);
@@ -712,8 +716,8 @@ impl Coordinator {
         if self.form_pending && self.form_acked && !forming {
             if formed && self.form_config.pan != 0xFFFF && pan != self.form_config.pan {
                 warn!(
-                    "zigbee: PAN ID 0x{:04x} was taken on channel {channel}, the network got 0x{pan:04x}",
-                    self.form_config.pan
+                    "{}",
+                    msg::pan_taken(language(), self.form_config.pan, channel, pan)
                 );
             }
             self.finish_form(formed, hooks);
@@ -769,21 +773,26 @@ impl Coordinator {
     fn on_event(&self, p: &[u8]) {
         match p.first() {
             Some(1) if p.len() >= 20 => info!(
-                "zigbee: device {:016x} joined as 0x{:04x} (status {})",
-                get_le64(&p[3..]),
-                get_le16(&p[1..]),
-                p[19]
+                "{}",
+                msg::device_joined(language(), get_le64(&p[3..]), get_le16(&p[1..]), p[19])
             ),
             Some(2) if p.len() >= 10 => info!(
-                "zigbee: device {:016x} left{}",
-                get_le64(&p[1..]),
-                if p[9] != 0 { " (rejoining)" } else { "" }
+                "{}",
+                msg::device_left(
+                    language(),
+                    get_le64(&p[1..]),
+                    if p[9] != 0 {
+                        msg::device_rejoining(language())
+                    } else {
+                        ""
+                    }
+                )
             ),
             Some(3) if p.len() >= 2 => {
                 if p[1] != 0 {
-                    info!("zigbee: joining permitted for {} s", p[1]);
+                    info!("{}", msg::join_permitted(language(), p[1]));
                 } else {
-                    info!("zigbee: joining closed");
+                    info!("{}", msg::join_closed(language()));
                 }
             }
             _ => {}

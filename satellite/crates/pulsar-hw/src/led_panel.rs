@@ -82,7 +82,12 @@ static GEOMETRY: LazyLock<[Geo; PANEL_LEDS]> = LazyLock::new(|| {
             VOLUME_COLS
                 .iter()
                 .position(|&x| (dx - x).abs() < 0.5)
-                .expect("светодиод контура вне столбцов громкости") as f32
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{}",
+                        crate::messages::panel_led_outside_volume(pulsar_core::i18n::language())
+                    )
+                }) as f32
         } else {
             0.0
         };
