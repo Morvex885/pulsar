@@ -4,7 +4,7 @@
 //! 40 Hz–7.6 kHz, loudness, beats → `MusicFrame`).
 //!
 //! sendspin-cpp is only linked in the station builds of the Makefile (cfg `sendspin_ffi`, set by
-//! build.rs); elsewhere `spawn` fails with "sendspin: built without sendspin-cpp".
+//! build.rs); in other builds `spawn` reports that sendspin-cpp is unavailable.
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
@@ -18,6 +18,7 @@ mod event;
 mod gain;
 #[cfg_attr(not(sendspin_ffi), allow(dead_code))]
 mod hold;
+mod messages;
 #[cfg_attr(not(sendspin_ffi), allow(dead_code))]
 mod music;
 #[cfg_attr(not(sendspin_ffi), allow(dead_code))]
@@ -121,11 +122,9 @@ mod tests {
         assert_eq!(volume_percent(f32::NAN), 0);
     }
 
+    #[cfg(not(sendspin_ffi))]
     #[test]
     fn spawn_without_sendspin_cpp_fails() {
-        if cfg!(sendspin_ffi) {
-            return;
-        }
         let cfg = SendspinConfig {
             name: "test".into(),
             product_name: String::new(),
@@ -137,7 +136,10 @@ mod tests {
             port: 0,
         };
         match spawn(cfg, 0.2, false, 1.0) {
-            Err(e) => assert_eq!(e, "sendspin: built without sendspin-cpp"),
+            Err(e) => assert_eq!(
+                e,
+                crate::messages::without_cpp(pulsar_core::i18n::language())
+            ),
             Ok(_) => panic!("spawned without sendspin-cpp"),
         }
     }

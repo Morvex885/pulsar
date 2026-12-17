@@ -8,8 +8,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use log::{error, info, warn};
+use pulsar_core::i18n::language;
 
-use crate::sys;
+use crate::{messages as m, sys};
 
 pub type Psk = [u8; 32];
 
@@ -86,29 +87,25 @@ pub fn load_key(path: Option<&Path>) -> Key {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => {
             error!(
-                "api: cannot read {}: {}; no client can connect until it is fixed",
-                path.display(),
-                os_error_text(&e)
+                "{}",
+                m::key_read(language(), path.display(), os_error_text(&e))
             );
             return fail_closed();
         }
     }
     let s = trim(&buf);
     if s.is_empty() {
-        info!("api: no encryption key ({}), plaintext API", path.display());
+        info!("{}", m::key_missing(language(), path.display()));
         return Key::default();
     }
     let Some(psk) = decode_psk(s) else {
-        error!(
-            "api: {} is not base64 of 32 bytes; no client can connect until it is fixed",
-            path.display()
-        );
+        error!("{}", m::key_invalid(language(), path.display()));
         return fail_closed();
     };
     if psk == [0u8; 32] {
         return Key::default();
     }
-    info!("api: Noise encryption enabled");
+    info!("{}", m::key_enabled(language()));
     Key {
         psk,
         has_key: true,
@@ -121,7 +118,7 @@ fn fail_closed() -> Key {
     let reject_all = !sys::getrandom(&mut psk);
     if reject_all {
         // A fixed fallback key would be a known key: refuse everyone instead.
-        error!("api: getrandom failed; rejecting every client");
+        error!("{}", m::random_failed(language()));
     }
     Key {
         psk,
@@ -151,19 +148,18 @@ pub fn set_key(path: Option<&Path>, b64: &[u8], current: &Key) -> SetKey {
             && e.kind() != io::ErrorKind::NotFound
         {
             warn!(
-                "api: cannot remove {}: {}",
-                path.display(),
-                os_error_text(&e)
+                "{}",
+                m::key_remove(language(), path.display(), os_error_text(&e))
             );
             return SetKey::Rejected;
         }
-        info!("api: encryption key cleared by client");
+        info!("{}", m::key_cleared(language()));
         return SetKey::Changed;
     }
     let psk = match decode_psk(b64) {
         Some(k) if k != [0u8; 32] => k,
         _ => {
-            warn!("api: rejected encryption key (must be base64 of 32 non-zero bytes)");
+            warn!("{}", m::key_rejected(language()));
             return SetKey::Rejected;
         }
     };
@@ -174,13 +170,12 @@ pub fn set_key(path: Option<&Path>, b64: &[u8], current: &Key) -> SetKey {
     data.push(b'\n');
     if let Err(e) = write_file_atomic(path, &data) {
         warn!(
-            "api: cannot write {}: {}",
-            path.display(),
-            os_error_text(&e)
+            "{}",
+            m::key_write(language(), path.display(), os_error_text(&e))
         );
         return SetKey::Rejected;
     }
-    info!("api: encryption key set by client");
+    info!("{}", m::key_set(language()));
     SetKey::Changed
 }
 
@@ -222,7 +217,10 @@ fn write_file_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
         _ => Path::new("."),
     };
     if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
-        warn!("api: cannot sync {}: {}", dir.display(), os_error_text(&e));
+        warn!(
+            "{}",
+            m::key_sync(language(), dir.display(), os_error_text(&e))
+        );
     }
     Ok(())
 }

@@ -9,6 +9,7 @@
 # Number key 38 "Microphone gain" added after "Command start offset", not published.
 # Switch key 39 "Wake sound" added after "Voice indication", not published.
 # Switch key 40 "Clock colon blink" added after key 3 (clock present), not published.
+# Select key 46 "Thinking sound" added after "Music visualization", published Off.
 DeviceInfo api_encryption_provisionable=False api_encryption_supported=True api_outgoing_connection_supported=False area={area_id=0, name=''} areas=[] bluetooth_mac_address='' bluetooth_proxy_feature_flags=0 compilation_time=* devices=[] esphome_version='2026.9.0' friendly_name='Яндекс Станция Миди (selftest)' has_deep_sleep=False legacy_bluetooth_proxy_version=0 legacy_voice_assistant_version=0 mac_address=* manufacturer='Yandex' model='Yandex Station Midi' name='pulsar-selftest' project_name='pulsar.satellite' project_version=* serial_proxies=[] suggested_area='' uses_password=False voice_assistant_feature_flags=61 webserver_port=0 zwave_home_id=0 zwave_proxy_feature_flags=0
 MediaPlayerInfo device_id=0 disabled_by_default=False entity_category=EntityCategory.NONE feature_flags=1070605 icon='' key=1 name='Media Player' object_id='media_player' supported_formats=[{bitrate=0, format='flac', num_channels=2, purpose=MediaPlayerFormatPurpose.DEFAULT, sample_bytes=2, sample_rate=48000}, {bitrate=0, format='flac', num_channels=1, purpose=MediaPlayerFormatPurpose.ANNOUNCEMENT, sample_bytes=2, sample_rate=48000}] supports_pause=True
 SwitchInfo assumed_state=False device_class='' device_id=0 disabled_by_default=False entity_category=EntityCategory.NONE icon='mdi:microphone' key=2 name='Microphones' object_id='microphones'
@@ -25,15 +26,18 @@ NumberInfo device_class='' device_id=0 disabled_by_default=False entity_category
 NumberInfo device_class='' device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:arrow-expand-horizontal' key=36 max_value=200 min_value=-100 mode=NumberMode.SLIDER name='Command start offset' object_id='command_start_offset' step=10 unit_of_measurement='ms'
 NumberInfo device_class='' device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:microphone-plus' key=38 max_value=40 min_value=0 mode=NumberMode.SLIDER name='Microphone gain' object_id='microphone_gain' step=1 unit_of_measurement='dB'
 SelectInfo device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:equalizer' key=26 name='Music visualization' object_id='music_visualization' options=['Off', 'All styles', 'Spectrum']
+SelectInfo device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:timer-sand' key=46 name='Thinking sound' object_id='thinking_sound' options=['Off', 'Wood', 'Drop']
 SelectInfo device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:palette' key=29 name='Case color' object_id='case_color' options=['None', 'blue']
 SelectInfo device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:equalizer-outline' key=31 name='Clock music' object_id='clock_music' options=['Off', 'Levels']
 SelectInfo device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:hours-24' key=35 name='Clock format' object_id='clock_format' options=['24h', '12h']
+SelectInfo device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:translate' key=45 name='Language' object_id='language' options=['Русский', 'English']
 UpdateInfo device_class='firmware' device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='' key=19 name='Firmware' object_id='firmware'
 BinarySensorInfo device_class='' device_id=0 disabled_by_default=False entity_category=EntityCategory.DIAGNOSTIC icon='mdi:microphone-off' is_status_binary_sensor=False key=4 name='Hardware mic mute' object_id='hardware_mic_mute'
 SensorInfo accuracy_decimals=0 device_class='illuminance' device_id=0 disabled_by_default=False entity_category=EntityCategory.NONE force_update=False icon='' key=5 legacy_last_reset_type=LastResetType.NONE name='Illuminance' object_id='illuminance' state_class=SensorStateClass.MEASUREMENT unit_of_measurement='lx'
 NumberInfo device_class='' device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:brightness-6' key=6 max_value=100 min_value=0 mode=NumberMode.SLIDER name='Clock brightness' object_id='clock_brightness' step=1 unit_of_measurement='%'
 LightInfo device_id=0 disabled_by_default=False effects=['None', 'Rainbow', 'Pulse'] entity_category=EntityCategory.NONE icon='mdi:led-strip-variant' key=7 legacy_supports_brightness=False legacy_supports_color_temperature=False legacy_supports_rgb=False legacy_supports_white_value=False max_mireds=0 min_mireds=0 name='Ring' object_id='ring' supported_color_modes=[ColorMode.RGB]
 EventInfo device_class='button' device_id=0 disabled_by_default=False entity_category=EntityCategory.NONE event_types=['action', 'action_long', 'volume_up', 'volume_down'] icon='mdi:gesture-tap-button' key=8 name='Button' object_id='button'
+EventInfo device_class='' device_id=0 disabled_by_default=False entity_category=EntityCategory.NONE event_types=['like', 'dislike'] icon='mdi:account-voice' key=44 name='Voice command' object_id='voice_command'
 ButtonInfo device_class='restart' device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='' key=9 name='Restart' object_id='restart'
 SensorInfo accuracy_decimals=0 device_class='signal_strength' device_id=0 disabled_by_default=False entity_category=EntityCategory.DIAGNOSTIC force_update=False icon='' key=10 legacy_last_reset_type=LastResetType.NONE name='Wi-Fi signal' object_id='wifi_signal' state_class=SensorStateClass.MEASUREMENT unit_of_measurement='dBm'
 SensorInfo accuracy_decimals=0 device_class='duration' device_id=0 disabled_by_default=False entity_category=EntityCategory.DIAGNOSTIC force_update=False icon='' key=11 legacy_last_reset_type=LastResetType.NONE name='Uptime' object_id='uptime' state_class=SensorStateClass.TOTAL_INCREASING unit_of_measurement='s'
@@ -76,8 +80,10 @@ followup_duration: NumberState device_id=0 key=34 missing_state=True state=0
 command_start_offset: NumberState device_id=0 key=36 missing_state=True state=0
 microphone_gain: NumberState device_id=0 key=38 missing_state=True state=0
 music_visualization: SelectState device_id=0 key=26 missing_state=False state='All styles'
+thinking_sound: SelectState device_id=0 key=46 missing_state=False state='Off'
 case_color: SelectState device_id=0 key=29 missing_state=False state='None'
 clock_music: SelectState device_id=0 key=31 missing_state=False state='Off'
 clock_format: SelectState device_id=0 key=35 missing_state=False state='24h'
+language: SelectState device_id=0 key=45 missing_state=False state='Русский'
 zigbee_role: SelectState device_id=0 key=21 missing_state=False state='Coordinator'
 zigbee: TextSensorState device_id=0 key=24 missing_state=False state='coordinator: PAN 0x1234, channel 15'

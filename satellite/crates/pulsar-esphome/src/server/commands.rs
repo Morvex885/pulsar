@@ -4,9 +4,11 @@
 use std::collections::HashMap;
 
 use log::{debug, info, warn};
+use pulsar_core::i18n::{Language, language};
 
 use super::entities::{CLOCK_TEXT_MAX, LED_SPEED_MAX, LED_SPEED_MIN, clamp01, key};
 use super::{Server, Timer, msg};
+use crate::messages as m;
 use crate::proto::{Reader, WireType, zigzag32};
 use crate::types::{
     ActionId, AnnounceRequest, ApiEvent, ButtonId, LightState, MediaCommand, MediaCommandRequest,
@@ -34,7 +36,7 @@ fn clock_text(b: &[u8]) -> Option<String> {
     let s = lossy(b);
     let n = s.chars().count();
     if n > CLOCK_TEXT_MAX {
-        warn!("api: clock text too long ({n} chars)");
+        warn!("{}", m::clock_text_too_long(language(), n));
         return None;
     }
     Some(s)
@@ -43,7 +45,7 @@ fn clock_text(b: &[u8]) -> Option<String> {
 fn va_event(v: u32) -> VaEvent {
     let e = VaEvent::from_code(v);
     if let VaEvent::Unknown(_) = e {
-        debug!("api: unknown voice event type {v}");
+        debug!("{}", m::unknown_voice_event(language(), v));
     }
     e
 }
@@ -143,14 +145,14 @@ impl Server {
                         _ => {}
                     }
                 }
-                info!("api: announce '{}' media={}", a.text, a.media_id);
+                info!("{}", m::announce(language(), &a.text, &a.media_id));
                 self.emit(ApiEvent::Announce(a));
             }
             msg::VA_CONFIG_REQ => self.on_va_config(id),
             msg::VA_SET_CONFIG => self.on_va_set_config(r),
             // HA -> device TTS audio over the API; SPEAKER is not advertised.
             msg::VA_AUDIO => {}
-            _ => debug!("api: ignoring message type {msg_type} ({len} bytes)"),
+            _ => debug!("{}", m::message_ignored(language(), msg_type, len)),
         }
         true
     }
@@ -167,7 +169,7 @@ impl Server {
             if self.cfg.zigbee_modes.is_empty() {
                 return true;
             }
-            info!("api: Zigbee button {k} pressed by {peer}");
+            info!("{}", m::zigbee_button(language(), k, &peer));
             let b = if k == key::BUTTON_ZIGBEE_JOIN {
                 ButtonId::ZigbeeJoin
             } else {
@@ -179,7 +181,7 @@ impl Server {
         if k != key::BUTTON_RESTART {
             return true;
         }
-        warn!("api: restart requested by {peer}");
+        warn!("{}", m::restart_requested(language(), &peer));
         self.emit(ApiEvent::Restart);
         false
     }
@@ -210,7 +212,7 @@ impl Server {
         let command = if has_cmd {
             let c = media_command(cmd);
             if c.is_none() {
-                debug!("api: unknown media command {cmd}");
+                debug!("{}", m::unknown_media_command(language(), cmd));
             }
             c
         } else {
@@ -334,31 +336,52 @@ impl Server {
                 _ => {}
             }
         }
-        let (id, options, what) = match k {
-            key::SELECT_ZIGBEE_MODE => {
-                (SelectId::ZigbeeMode, &self.cfg.zigbee_modes, "Zigbee role")
-            }
+        let (id, options, what): (_, _, fn(Language) -> &'static str) = match k {
+            key::SELECT_ZIGBEE_MODE => (
+                SelectId::ZigbeeMode,
+                &self.cfg.zigbee_modes,
+                m::select_zigbee_role,
+            ),
             key::SELECT_CLOCK_MUSIC => (
                 SelectId::ClockMusic,
                 &self.cfg.clock_music_styles,
-                "clock music",
+                m::select_clock_music,
             ),
             key::SELECT_CLOCK_FORMAT => (
                 SelectId::ClockFormat,
                 &self.cfg.clock_formats,
-                "clock format",
+                m::select_clock_format,
+            ),
+            key::SELECT_LANGUAGE => (
+                SelectId::Language,
+                &self.cfg.station_languages,
+                m::select_language,
             ),
             key::SELECT_MUSIC_VIZ => (
                 SelectId::MusicViz,
                 &self.cfg.music_styles,
-                "music visualization",
+                m::select_music_viz,
             ),
-            key::SELECT_CASE_COLOR => (SelectId::CaseColor, &self.cfg.case_colors, "case color"),
-            key::SELECT_CLOCK_FACE => (SelectId::ClockFace, &self.cfg.clock_faces, "clock face"),
+            key::SELECT_THINKING_SOUND => (
+                SelectId::ThinkingSound,
+                &self.cfg.thinking_sounds,
+                m::select_thinking_sound,
+            ),
+            key::SELECT_CASE_COLOR => (
+                SelectId::CaseColor,
+                &self.cfg.case_colors,
+                m::select_case_color,
+            ),
+            key::SELECT_CLOCK_FACE => (
+                SelectId::ClockFace,
+                &self.cfg.clock_faces,
+                m::select_clock_face,
+            ),
             _ => return,
         };
         if !options.contains(&s) {
-            warn!("api: unknown {what} '{s}'");
+            let lang = language();
+            warn!("{}", m::unknown_select_option(lang, what(lang), &s));
             return;
         }
         self.emit(ApiEvent::Select(id, s));
@@ -413,7 +436,7 @@ impl Server {
             key::ACTION_CLOCK_TEXT | key::ACTION_CLOCK_FACE | key::ACTION_LED_SHOW | key::ACTION_BT
         ) || n_args != want
         {
-            warn!("api: bad action call key={k} args={n_args}");
+            warn!("{}", m::bad_action(language(), k, n_args));
             return;
         }
         if k == key::ACTION_BT {
@@ -432,7 +455,7 @@ impl Server {
         if k == key::ACTION_LED_SHOW {
             let effect = lossy(args[0].s);
             if !effect.is_empty() && effect != "None" && !self.cfg.light_effects.contains(&effect) {
-                warn!("api: unknown LED effect '{effect}'");
+                warn!("{}", m::unknown_led_effect(language(), &effect));
                 return;
             }
             let effect = if effect == "None" {
@@ -460,7 +483,7 @@ impl Server {
         } else {
             let face = lossy(value);
             if !face.is_empty() && !self.is_clock_face(&face) {
-                warn!("api: unknown clock face '{face}'");
+                warn!("{}", m::unknown_clock_face(language(), &face));
                 return;
             }
             self.emit(ApiEvent::Action {
@@ -508,7 +531,7 @@ impl Server {
             .iter()
             .any(|v| v.is_nan())
         {
-            warn!("api: light command with NaN ignored");
+            warn!("{}", m::light_nan(language()));
             return;
         }
         let mut st: LightState = self.cache.light.clone();
@@ -576,7 +599,7 @@ impl Server {
                 data.insert(k, v);
             }
         }
-        debug!("api: voice event {type_v}");
+        debug!("{}", m::voice_event(language(), type_v));
         self.emit(ApiEvent::VoiceEvent {
             event: va_event(type_v),
             data,
@@ -602,7 +625,7 @@ impl Server {
                 t.event = e;
                 self.emit(ApiEvent::Timer(t));
             }
-            None => debug!("api: unknown timer event {event} dropped"),
+            None => debug!("{}", m::unknown_timer_event(language(), event)),
         }
     }
 
@@ -613,7 +636,7 @@ impl Server {
             if c.wake_config_reads < MAX_WAKE_CONFIG_READS {
                 c.wake_config_reads += 1;
             } else {
-                self.close_client(id, "too many pending wake config reads");
+                self.close_client(id, m::wake_reads_overflow);
             }
         }
     }
@@ -653,11 +676,14 @@ impl Server {
         }
         // One line however many came (the C++ server logged each).
         if ignored > 0 {
-            warn!("api: ignoring {ignored} wake word(s), first '{first_ignored}'");
+            warn!(
+                "{}",
+                m::unknown_wake_words(language(), ignored, &first_ignored)
+            );
         }
         // Пустой или неизвестный выбор не отменяет уже начатую смену.
         let Some(id) = id else {
-            warn!("api: no known wake word in the new configuration, keeping the current one");
+            warn!("{}", m::no_known_wake_word(language()));
             return;
         };
         self.wake_request_seq = self.wake_request_seq.wrapping_add(1);

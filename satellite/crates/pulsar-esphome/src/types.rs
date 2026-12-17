@@ -48,12 +48,16 @@ pub struct ApiConfig {
     pub clock_faces: Vec<String>,
     /// Select «Music visualization» options.
     pub music_styles: Vec<String>,
+    /// Варианты «Thinking sound», первым идёт «Off».
+    pub thinking_sounds: Vec<String>,
     /// Select «Case color» options, "None" first.
     pub case_colors: Vec<String>,
     /// Select «Clock music» options.
     pub clock_music_styles: Vec<String>,
     /// Варианты Select «Clock format».
     pub clock_formats: Vec<String>,
+    /// Варианты Select «Language»; пустой список отключает сущность.
+    pub station_languages: Vec<String>,
     /// Select «Zigbee role» options; empty: no Zigbee entities (no radio).
     pub zigbee_modes: Vec<String>,
     /// false: нет switch «Bluetooth speaker», text_sensor «Bluetooth» и действия `bt`
@@ -89,9 +93,11 @@ impl Default for ApiConfig {
             light_effects: Vec::new(),
             clock_faces: Vec::new(),
             music_styles: Vec::new(),
+            thinking_sounds: vec!["Off".into()],
             case_colors: Vec::new(),
             clock_music_styles: Vec::new(),
             clock_formats: Vec::new(),
+            station_languages: Vec::new(),
             zigbee_modes: Vec::new(),
             bluetooth: false,
             has_clock: true,
@@ -369,6 +375,8 @@ pub enum SelectId {
     CaseColor = 4,
     ClockMusic = 5,
     ClockFormat = 6,
+    Language = 7,
+    ThinkingSound = 8,
 }
 
 #[repr(u32)]
@@ -393,11 +401,11 @@ pub enum ActionId {
     ClockShowFace = 2,
 }
 
-/// Event types: "action", "action_long", "volume_up", "volume_down".
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EventId {
     Button = 1,
+    VoiceCommand = 2,
 }
 
 /// Команда сущности «Прошивка» (api.proto UpdateCommand).

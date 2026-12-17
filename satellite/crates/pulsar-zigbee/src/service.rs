@@ -18,14 +18,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use log::{error, info, warn};
+use pulsar_core::i18n::{Language, language};
 use pulsar_core::{Timers, actors};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::bytes::get_be32;
 use crate::coordinator::{ApsFrame, Coordinator, Hooks};
 use crate::deconz::DeconzServer;
-use crate::flasher::{radio_flash, ybl_load};
+use crate::flasher::{FlashError, YblLoadError, radio_flash, ybl_load};
 use crate::link::{Link, LinkEvent};
+use crate::messages as msg;
 use crate::router::Router;
 use crate::{Mode, RadioLines, role};
 
@@ -65,8 +67,34 @@ enum Cmd {
     Leave,
 }
 
+enum Failure {
+    Radio,
+    Deconz,
+    Rejected(u32),
+    AlreadyRejected(u32),
+    Image(YblLoadError),
+}
+
+impl Failure {
+    fn status(&self, lang: Language) -> String {
+        format!("error: {}", self.render(lang))
+    }
+
+    fn render(&self, lang: Language) -> impl std::fmt::Display {
+        std::fmt::from_fn(move |f| match self {
+            Self::Radio => f.write_str(msg::failure_radio(lang)),
+            Self::Deconz => f.write_str(msg::failure_deconz(lang)),
+            Self::Rejected(version) => write!(f, "{}", msg::failure_rejected(lang, *version)),
+            Self::AlreadyRejected(version) => {
+                write!(f, "{}", msg::failure_already_rejected(lang, *version))
+            }
+            Self::Image(err) => write!(f, "{}", err.render(lang)),
+        })
+    }
+}
+
 struct Shared {
-    status: RefCell<String>,
+    status: RefCell<Result<String, Failure>>,
     flashing: Cell<bool>,
 }
 
@@ -91,7 +119,23 @@ impl ZigbeeHandle {
     /// Одна строка для Home Assistant, например «router: in network 0x1A2B as 0x0001, channel 15».
     /// Начальный статус задан синхронно в `spawn`, дальше его меняет актор.
     pub fn status(&self) -> String {
-        self.shared.status.borrow().clone()
+        self.status_in(language())
+    }
+
+    fn status_in(&self, lang: Language) -> String {
+        match &*self.shared.status.borrow() {
+            Ok(status) => status.clone(),
+            Err(error) => error.status(lang),
+        }
+    }
+
+    pub fn error_status(&self) -> Option<String> {
+        self.shared
+            .status
+            .borrow()
+            .as_ref()
+            .err()
+            .map(|error| error.status(language()))
     }
 
     /// Router role only: join the network that currently allows joining. The status changes
@@ -114,7 +158,7 @@ pub(crate) struct Backend {
 
 pub(crate) type OpenFn = Box<dyn FnMut(&RadioLines) -> Option<Link>>;
 pub(crate) type FlashFn =
-    Arc<dyn Fn(&RadioLines, &[u8], &mut dyn FnMut(f32)) -> Result<(), String> + Send + Sync>;
+    Arc<dyn Fn(&RadioLines, &[u8], &mut dyn FnMut(f32)) -> Result<(), FlashError> + Send + Sync>;
 
 /// Starts the role. The initial status ("off", "starting" or "error: cannot open the radio") is
 /// there when this returns, with its `Changed` already queued.
@@ -138,7 +182,7 @@ pub(crate) fn spawn_with(
     let (cmd_tx, cmd_rx) = unbounded_channel();
     let (flash_tx, flash_rx) = unbounded_channel();
     let shared = Rc::new(Shared {
-        status: RefCell::new(String::new()),
+        status: RefCell::new(Ok(String::new())),
         flashing: Cell::new(false),
     });
     let mut svc = Service {
@@ -148,7 +192,6 @@ pub(crate) fn spawn_with(
         shared: shared.clone(),
         events: ev_tx,
         phase: Phase::Off,
-        error: String::new(),
         progress: 0.0,
         flashes: 0,
         timers: Timers::new(),
@@ -190,7 +233,8 @@ enum Timer {
 
 enum FlashMsg {
     Progress(f32),
-    Done(Result<(), String>),
+    Done(Result<(), FlashError>),
+    ThreadError(std::io::Error),
 }
 
 enum Wake {
@@ -210,7 +254,6 @@ struct Service {
     shared: Rc<Shared>,
     events: UnboundedSender<ZigbeeEvent>,
     phase: Phase,
-    error: String,
     progress: f32,
     /// Images written since start.
     flashes: u32,
@@ -278,12 +321,12 @@ pub(crate) fn decide(version: u32, want: Option<u32>, mode: Mode, failed_version
     }
 }
 
-fn family_name(version: u32) -> &'static str {
+fn family_name(version: u32, lang: Language) -> &'static str {
     match (version >> 24) as u8 {
-        GATEWAY_FAMILY => "Yandex's gateway",
-        f if f == role(Mode::Router).family => "router",
-        f if f == role(Mode::Coordinator).family => "coordinator",
-        _ => "unknown",
+        GATEWAY_FAMILY => msg::gateway_family(lang),
+        f if f == role(Mode::Router).family => msg::router_family(lang),
+        f if f == role(Mode::Coordinator).family => msg::coordinator_family(lang),
+        _ => msg::unknown_family(lang),
     }
 }
 
@@ -310,15 +353,17 @@ impl Service {
 
     /// The getters' state, as C++ `status()` / `flashing()` would answer now.
     fn publish(&self) {
-        let status = self.status();
-        if *self.shared.status.borrow() != status {
-            *self.shared.status.borrow_mut() = status;
+        if self.phase != Phase::Failed {
+            let status = self.status();
+            if self.shared.status.borrow().as_ref().ok() != Some(&status) {
+                *self.shared.status.borrow_mut() = Ok(status);
+            }
         }
         self.shared.flashing.set(self.phase == Phase::Flashing);
     }
 
     fn start(&mut self) {
-        info!("zigbee: role {}", role(self.mode).name);
+        info!("{}", msg::role_selected(language(), role(self.mode).name));
         if self.mode == Mode::Off {
             return self.changed();
         }
@@ -330,7 +375,7 @@ impl Service {
     fn bring_up(&mut self) {
         self.phase = Phase::Starting;
         let Some(link) = (self.backend.open)(&self.cfg.lines) else {
-            return self.fail("cannot open the radio".into());
+            return self.fail(Failure::Radio);
         };
         self.link = Some(link);
         self.timers.set(Timer::Answer, ANSWER_TIMEOUT_MS);
@@ -367,7 +412,7 @@ impl Service {
         self.timers.cancel(Timer::Answer);
         let path = self.image_path().clone();
         let want = ybl_load(&path).ok().map(|(_, info)| info.version);
-        info!("zigbee: radio firmware 0x{version:08x}");
+        info!("{}", msg::radio_firmware(language(), version));
         match decide(version, want, self.mode, self.cfg.failed_version) {
             Decision::Run => {
                 self.outcome(0);
@@ -376,18 +421,21 @@ impl Service {
             Decision::Keep => {
                 // The radio did not take the new build.
                 warn!(
-                    "zigbee: keeping radio firmware 0x{version:08x} (0x{:08x} was not taken)",
-                    want.unwrap_or(0)
+                    "{}",
+                    msg::radio_keep(language(), version, want.unwrap_or(0))
                 );
                 self.run();
             }
             Decision::Flash => {
                 info!(
-                    "zigbee: radio runs {} firmware, the {} role needs {} 0x{:08x}",
-                    family_name(version),
-                    role(self.mode).name,
-                    path.display(),
-                    want.unwrap_or(0)
+                    "{}",
+                    msg::radio_needs_image(
+                        language(),
+                        family_name(version, language()),
+                        role(self.mode).name,
+                        path.display(),
+                        want.unwrap_or(0)
+                    )
                 );
                 self.flash();
             }
@@ -402,7 +450,6 @@ impl Service {
             return;
         };
         self.phase = Phase::Running;
-        self.error.clear();
         if self.mode == Mode::Router {
             let mut router = Router::new(link);
             router.start();
@@ -414,7 +461,7 @@ impl Service {
         deconz.attach(&mut coord);
         if !deconz.start() {
             self.coord = Some(coord);
-            return self.fail("cannot open the deCONZ port".into());
+            return self.fail(Failure::Deconz);
         }
         let mut hooks = CoordHooks {
             deconz: &mut deconz,
@@ -435,31 +482,23 @@ impl Service {
         let path = self.image_path().clone();
         let (image, info) = match ybl_load(&path) {
             Ok(v) => v,
-            Err(e) => return self.fail(e),
+            Err(e) => return self.fail(Failure::Image(e)),
         };
         if info.version == self.cfg.failed_version {
             // Given up on in an earlier start: not written on every restart. A new image
             // (update) or a role change tries again.
-            return self.fail(format!(
-                "the radio did not take firmware 0x{:08x}; not written again",
-                info.version
-            ));
+            return self.fail(Failure::AlreadyRejected(info.version));
         }
         if self.flashes >= MAX_FLASHES {
             self.outcome(info.version);
-            return self.fail(format!(
-                "the radio does not take firmware 0x{:08x}",
-                info.version
-            ));
+            return self.fail(Failure::Rejected(info.version));
         }
         self.flashes += 1;
         self.phase = Phase::Flashing;
         self.progress = 0.0;
         info!(
-            "zigbee: writing {} (version 0x{:08x}, {} bytes) to the radio",
-            path.display(),
-            info.version,
-            image.len()
+            "{}",
+            msg::radio_write_image(language(), path.display(), info.version, image.len())
         );
         self.changed();
         let lines = self.cfg.lines.clone();
@@ -483,9 +522,7 @@ impl Service {
         match spawned {
             Ok(t) => self.flasher = Some(t),
             Err(e) => {
-                let _ = self
-                    .flash_tx
-                    .send(FlashMsg::Done(Err(format!("thread: {e}"))));
+                let _ = self.flash_tx.send(FlashMsg::ThreadError(e));
             }
         }
     }
@@ -501,23 +538,29 @@ impl Service {
                     let _ = t.join();
                 }
                 match r {
-                    Ok(()) => info!("zigbee: radio firmware written"),
+                    Ok(()) => info!("{}", msg::radio_written(language())),
                     Err(e) => {
-                        error!("zigbee: writing the radio failed: {e}");
-                        self.error = e;
+                        error!("{}", msg::radio_write_failed(language(), e));
                     }
                 }
                 // Either way the radio runs some application again (or none): identify it.
                 self.bring_up();
             }
+            FlashMsg::ThreadError(e) => {
+                error!("{}", msg::flash_thread(language(), e));
+                self.bring_up();
+            }
         }
     }
 
-    fn fail(&mut self, why: String) {
-        error!("zigbee: {why}");
+    fn fail(&mut self, why: Failure) {
+        error!(
+            "{}",
+            msg::service_failure(language(), why.render(language()))
+        );
         self.tear_down();
         self.phase = Phase::Failed;
-        self.error = why;
+        *self.shared.status.borrow_mut() = Err(why);
         self.changed();
     }
 
@@ -527,7 +570,7 @@ impl Service {
                 if self.phase != Phase::Starting {
                     return;
                 }
-                warn!("zigbee: the radio does not identify its firmware");
+                warn!("{}", msg::radio_version_timeout(language()));
                 // Most likely an interrupted upload left no application, which only writing the
                 // image fixes.
                 self.flash();
@@ -567,7 +610,7 @@ impl Service {
                     (self.progress * 100.0) as i32
                 );
             }
-            Phase::Failed => return format!("error: {}", self.error),
+            Phase::Failed => unreachable!(),
             Phase::Starting => return "starting".into(),
             Phase::Running => {}
         }

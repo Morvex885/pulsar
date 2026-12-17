@@ -7,7 +7,10 @@ mod entities;
 mod logic;
 mod media;
 mod speech_numbers;
+mod thinking;
 mod voice;
+
+use crate::messages;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -15,13 +18,14 @@ use std::path::{Path, PathBuf};
 use log::{debug, error, info, warn};
 use pulsar_audio::FrontendEvent;
 use pulsar_bt::{BtEvent, BtHandle};
+use pulsar_core::i18n::{Language, language};
 use pulsar_core::model::Model;
 use pulsar_core::{ClockShot, Timers, UiState, now_ms};
 use pulsar_esphome::{ApiConfig, ApiEvent, ApiHandle, WakeWordInfo};
 use pulsar_hw::{InputEvent, InputHandle, LedsHandle, Rgb};
 use pulsar_lan::arbiter::{self, ArbiterEvent, ArbiterHandle};
 use pulsar_lan::mdns::{self, MdnsHandle, MdnsService};
-use pulsar_media::{Channel, Mixer, PlayId, PlayState, PlayerEvent, PlayerHandle};
+use pulsar_media::{Channel, Mixer, PlayId, PlayOutcome, PlayState, PlayerEvent, PlayerHandle};
 use pulsar_sendspin::{SendspinConfig, SendspinEvent, SendspinHandle};
 use pulsar_update::{Release, UpdateEvent, UpdaterHandle};
 use pulsar_zigbee::{ZigbeeConfig, ZigbeeEvent, ZigbeeHandle};
@@ -94,6 +98,7 @@ enum Tk {
     Watchdog,
     /// В follow-up-реплике речь не началась за окно.
     FollowupWait,
+    ThinkingCue,
     /// The shown running HA timer runs out.
     TimerTick,
     /// Next round of the timer ring.
@@ -200,6 +205,8 @@ pub struct Controller {
     /// Another station answers the wake word just heard.
     commands_blocked_until_ms: i64,
     bt_voice_until_ms: i64,
+    /// Даже без клиента Assist обращение к нему не становится локальной оценкой трека.
+    assist_words_until_ms: i64,
     run: RunBinding,
     /// voice_request_stop already sent for this dialog's run.
     stop_sent: bool,
@@ -209,6 +216,7 @@ pub struct Controller {
     tts_url: String,
     tts_played: bool,
     speech_display: speech_numbers::SpeechDisplay,
+    thinking: thinking::ThinkingSound,
     /// A run's TTS_START left HA's assist satellite "responding" until AnnounceFinished, also
     /// when nothing plays here, and that report is still to be sent (`send_tts_report`).
     tts_report_owed: bool,
@@ -292,16 +300,19 @@ fn light_rgb(l: &pulsar_esphome::LightState) -> Rgb {
 }
 
 impl Controller {
-    /// Loads the settings and starts every service. Err (to be logged by the caller, exit 1):
-    /// an invalid `PULSAR_PORT_OFFSET`, or the API server could not bind its port.
-    pub async fn start(model: &'static Model, state_path: PathBuf) -> Result<Controller, String> {
+    /// Ошибку запуска служб пишет вызывающий код перед выходом с кодом 1.
+    pub async fn start(
+        model: &'static Model,
+        state_path: PathBuf,
+        mut st: Settings,
+    ) -> Result<Controller, String> {
         // Before anything starts: a SIGTERM during the start-up still ends the daemon cleanly.
-        let term = signal(SignalKind::terminate()).map_err(|e| format!("signals: {e}"))?;
-        let int = signal(SignalKind::interrupt()).map_err(|e| format!("signals: {e}"))?;
+        let term = signal(SignalKind::terminate())
+            .map_err(|e| messages::signals(language(), e).to_string())?;
+        let int = signal(SignalKind::interrupt())
+            .map_err(|e| messages::signals(language(), e).to_string())?;
         let ports = logic::ports(std::env::var_os("PULSAR_PORT_OFFSET").as_deref())
-            .ok_or_else(|| "invalid PULSAR_PORT_OFFSET".to_owned())?;
-        let mut st = Settings::default();
-        st.load(&state_path);
+            .ok_or_else(|| messages::invalid_port_offset(language()).to_owned())?;
         let mut applied_tz = String::new();
         if !st.tz.is_empty() {
             // The clock shows local time before HA connects.
@@ -311,8 +322,15 @@ impl Controller {
         // After the TZ: the log's timestamps are local time.
         if ports.offset != 0 {
             info!(
-                "PULSAR_PORT_OFFSET={}: API {}, Sendspin {}, deCONZ {}, arbiter {}, no mDNS",
-                ports.offset, ports.api, ports.sendspin, ports.deconz, ports.arbiter
+                "{}",
+                messages::port_offset(
+                    language(),
+                    ports.offset,
+                    ports.api,
+                    ports.sendspin,
+                    ports.deconz,
+                    ports.arbiter
+                )
             );
         }
 
@@ -358,7 +376,7 @@ impl Controller {
                 (Some(handle), Some(rx))
             }
             Err(reason) => {
-                warn!("bluetooth: unavailable until Pulsar restarts: {reason}");
+                warn!("{}", messages::bluetooth_unavailable(language(), reason));
                 (None, None)
             }
         };
@@ -369,9 +387,20 @@ impl Controller {
             light_effects: strings(pulsar_hw::effect_names(model.led_layout)),
             clock_faces: with_none(strings(pulsar_clock::face_names())),
             music_styles: strings(pulsar_hw::music_styles()),
+            thinking_sounds: std::iter::once("Off".to_owned())
+                .chain(
+                    crate::settings::THINKING_SOUNDS
+                        .iter()
+                        .map(|(name, _)| (*name).to_owned()),
+                )
+                .collect(),
             case_colors: with_none(case_colors.clone()),
             clock_music_styles: strings(pulsar_clock::music_styles()),
             clock_formats: strings(pulsar_clock::time_formats()),
+            station_languages: Language::ALL
+                .into_iter()
+                .map(|l| l.label().to_owned())
+                .collect(),
             zigbee_modes: if model.zigbee_tty.is_empty() {
                 Vec::new()
             } else {
@@ -418,7 +447,7 @@ impl Controller {
 
         let mut mixer = Mixer::open(model);
         if !mixer.available() {
-            warn!("mixer unavailable");
+            warn!("{}", messages::mixer_unavailable(language()));
         }
         let (volume, migrated) = logic::initial_volume(
             st.has_volume,
@@ -433,8 +462,8 @@ impl Controller {
         let mut changed = false;
         if migrated {
             info!(
-                "volume {:.3} from an earlier build -> {:.3}",
-                st.volume_legacy, st.volume
+                "{}",
+                messages::migrated_volume(language(), st.volume_legacy, st.volume)
             );
             changed = true;
         }
@@ -445,8 +474,8 @@ impl Controller {
             let listed = case_colors.contains(&st.led_case_color);
             if !listed {
                 warn!(
-                    "case colour {} not in this firmware, none used",
-                    st.led_case_color
+                    "{}",
+                    messages::missing_case_colour(language(), &st.led_case_color)
                 );
             }
             // Leds logs an unreadable file.
@@ -457,13 +486,13 @@ impl Controller {
         }
         if !st.update_attempt.is_empty() {
             if st.update_attempt == VERSION {
-                info!("updated to {VERSION}");
+                info!("{}", messages::updated(language(), VERSION));
                 st.update_attempt.clear();
                 changed = true;
             } else {
                 warn!(
-                    "update to {} did not stay installed (rolled back?); automatic updates skip it",
-                    st.update_attempt
+                    "{}",
+                    messages::update_rolled_back(language(), &st.update_attempt)
                 );
             }
         }
@@ -498,7 +527,7 @@ impl Controller {
                 Ok((h, rx)) => (Some(h), Some(rx)),
                 Err(e) => {
                     debug!("{e}");
-                    error!("Sendspin player unavailable");
+                    error!("{}", messages::sendspin_unavailable(language()));
                     (None, None)
                 }
             };
@@ -527,7 +556,7 @@ impl Controller {
                     Some(m)
                 }
                 Err(_) => {
-                    warn!("api: mDNS advertising unavailable");
+                    warn!("{}", messages::mdns_unavailable(language()));
                     None
                 }
             }
@@ -624,12 +653,14 @@ impl Controller {
             arb_command: String::new(),
             commands_blocked_until_ms: 0,
             bt_voice_until_ms: 0,
+            assist_words_until_ms: 0,
             run: RunBinding::default(),
             stop_sent: false,
             voice_run: 0,
             tts_url: String::new(),
             tts_played: false,
             speech_display: speech_numbers::SpeechDisplay::default(),
+            thinking: thinking::ThinkingSound::default(),
             tts_report_owed: false,
             followup: logic::Followup::default(),
             announcing: false,
@@ -707,11 +738,11 @@ impl Controller {
                 k = self.timers.next() => self.on_timer(k),
                 () = self.state.due() => self.state.flush(&self.st),
                 _ = self.term.recv() => {
-                    info!("signal {}, exiting", libc::SIGTERM);
+                    info!("{}", messages::exit_signal(language(), libc::SIGTERM));
                     break ExitReason::Signal;
                 }
                 _ = self.int.recv() => {
-                    info!("signal {}, exiting", libc::SIGINT);
+                    info!("{}", messages::exit_signal(language(), libc::SIGINT));
                     break ExitReason::Signal;
                 }
                 ev = recv(&mut self.rx.input) => match ev {
@@ -773,8 +804,8 @@ impl Controller {
             }
             if !installed {
                 info!(
-                    "update to {}: cut short by the exit, not installed",
-                    self.install_version
+                    "{}",
+                    messages::update_interrupted(language(), &self.install_version)
                 );
                 self.st.update_attempt.clear();
                 self.persist();
@@ -786,12 +817,13 @@ impl Controller {
     fn on_timer(&mut self, k: Tk) {
         match k {
             Tk::UiAfterNotSubscribed | Tk::UiAfterError => self.update_ui(),
-            Tk::Watchdog => self.abort_dialog("no progress from Home Assistant, giving up"),
+            Tk::Watchdog => self.abort_dialog(voice::DialogFailure::NoProgress),
             Tk::FollowupWait => {
-                info!("follow-up: no speech started, conversation ends");
+                info!("{}", messages::followup_no_speech(language()));
                 self.play_no_reply_cue();
                 self.end_silent_followup();
             }
+            Tk::ThinkingCue => self.play_thinking_cue(),
             Tk::TimerTick => self.show_timers(),
             Tk::RingTick => self.ring_timer(),
             Tk::UpdateCheck => self.check_update(),
@@ -834,12 +866,19 @@ impl Controller {
                 }
                 self.publish_media();
             }
-            PlayerEvent::Done { id, ok } => {
+            PlayerEvent::Done { id, outcome } => {
+                if self
+                    .thinking
+                    .complete(id, outcome, self.st.thinking_sound, &mut self.timers)
+                {
+                    self.update_duck();
+                    return;
+                }
                 if self.music_play_id == Some(id) {
                     self.music_play_id = None;
                 }
                 if let Some(p) = self.pending.remove(&id) {
-                    self.play_done(p, ok);
+                    self.play_done(p, outcome == PlayOutcome::Played);
                 }
             }
         }

@@ -40,6 +40,7 @@ use std::os::fd::AsRawFd as _;
 use std::path::PathBuf;
 
 use log::{debug, error, info, warn};
+use pulsar_core::i18n::language;
 use pulsar_core::model::Model;
 use pulsar_core::{
     AmbientDimmer, ClockShot, MUSIC_STALE_MS, MusicFrame, SENDSPIN_FRESH_MS, Timers, UiState,
@@ -49,6 +50,7 @@ use tokio::sync::mpsc;
 
 use crate::clock_fx::{self, Anim, Frame, clamp};
 use crate::font::{self, Cell, DIGITS, Glyphs};
+use crate::messages as msg;
 use crate::sys::{self, Wall};
 
 const SEGS: usize = 7; // a..g
@@ -597,14 +599,17 @@ impl Leds {
         if found == 0 {
             // The whole panel is absent: one line, not one per LED.
             if model.has_clock {
-                error!("clock: no clock segments under {}", model.clock_dir);
+                error!("{}", msg::no_segments(language(), model.clock_dir));
             } else {
-                info!("clock: no clock segments under {}", model.clock_dir);
+                info!("{}", msg::no_segments(language(), model.clock_dir));
             }
             return None;
         }
         if found < total {
-            warn!("clock: {} of {total} segments missing", total - found);
+            warn!(
+                "{}",
+                msg::segments_missing(language(), total - found, total)
+            );
         }
         let colon: Vec<File> = model
             .clock_colon
@@ -620,7 +625,7 @@ impl Leds {
         if !model.clock_center.is_empty() {
             center = Self::open_led(model, model.clock_center);
             if center.is_none() {
-                warn!("clock: missing centre LED {}", model.clock_center);
+                warn!("{}", msg::centre_missing(language(), model.clock_center));
             }
         }
         let mut current = Vec::new();
@@ -645,15 +650,15 @@ impl Leds {
                 }
             }
         }
-        info!(
-            "clock: {found} segments, {} colon LEDs, {} dimming",
-            colon.len(),
-            if model.clock_chip_current {
-                "chip current"
+        info!("{}", {
+            let lang = language();
+            let dimming = if model.clock_chip_current {
+                msg::dimming_current(lang)
             } else {
-                "segment brightness"
-            }
-        );
+                msg::dimming_segments(lang)
+            };
+            msg::opened(lang, found, colon.len(), dimming)
+        });
         Some(Leds {
             seg,
             colon,
@@ -784,10 +789,7 @@ impl Clock {
         };
         let lvl = level(self.user_bri, ambient);
         if self.leds.set_level(lvl) {
-            debug!(
-                "clock: level={lvl} (user {:.2}, lux {:.1})",
-                self.user_bri, self.lux
-            );
+            debug!("{}", msg::level(language(), lvl, self.user_bri, self.lux));
         }
     }
 
@@ -904,7 +906,7 @@ pub fn spawn(model: &'static Model) -> ClockHandle {
         .flatten()
     else {
         if model.has_clock {
-            warn!("clock unavailable");
+            warn!("{}", msg::unavailable(language()));
         }
         return ClockHandle { tx: None };
     };

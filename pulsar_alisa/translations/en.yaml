@@ -1,0 +1,4 @@
+configuration:
+  threads:
+    name: CPU threads
+    description: Number of threads for Russian speech synthesis (1 to 16). More threads may speed up synthesis but increase CPU usage.

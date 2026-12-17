@@ -18,6 +18,9 @@
 /satellite/-
 # Байткод Python, который интерпретатор создаёт рядом со скриптами tools/.
 __pycache__/
+# Временная конфигурация pytest-homeassistant.
+/tests/pulsar/tests/testing_config/
 
 # Test recordings / synthesized speech.
 *.wav
+!/satellite/crates/pulsar/assets/thinking-*.wav

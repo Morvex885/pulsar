@@ -11,7 +11,10 @@ use zbus::{
     Connection, Message, MessageStream, ObjectPath, OwnedObjectPath, OwnedVariant, Variant,
 };
 
+use pulsar_core::i18n::language;
+
 use crate::Playback;
+use crate::messages as msg;
 
 const BLUEZ: &str = "org.bluez";
 const BLUEALSA: &str = "org.bluealsa";
@@ -370,7 +373,7 @@ async fn drain_during_setup<T>(
                 let message = message.ok_or(zbus::Error::InvalidReply)??;
                 if message.message_type() == Type::Signal {
                     if signals.len() == SIGNAL_CAPACITY {
-                        return Err(zbus::Error::Failure("Bluetooth setup signal queue overflow".into()));
+                        return Err(zbus::Error::Failure(msg::queue_overflow(language()).into()));
                     }
                     signals.push((message, signal_time()));
                 }
@@ -496,7 +499,11 @@ pub(crate) struct Bus {
 impl Bus {
     pub async fn connect() -> zbus::Result<Self> {
         let mut conn = Connection::system().await?;
-        conn.set_max_queued(SIGNAL_CAPACITY.try_into().expect("positive capacity"));
+        conn.set_max_queued(
+            SIGNAL_CAPACITY
+                .try_into()
+                .unwrap_or_else(|_| panic!("{}", msg::positive_capacity(language()))),
+        );
         let mut stream = MessageStream::from(&conn);
         let (owners, early) = drain_during_setup(&mut stream, subscribe(&conn)).await?;
         let owners = Rc::new(owners);
@@ -527,7 +534,7 @@ impl Bus {
             alsa,
         };
         if !bus.has_sink().await? {
-            return Err(zbus::Error::Failure("no incoming A2DP adapter".into()));
+            return Err(zbus::Error::Failure(msg::no_adapter(language()).into()));
         }
         bus.settle().await?;
         Ok(bus)
@@ -540,7 +547,10 @@ impl Bus {
         )?;
         let barrier = bluez.since.max(alsa.since);
         // Проверяем также краткую смену владельца с возвратом между снимками и проверкой.
-        let startup = self.startup.as_mut().expect("startup not finished");
+        let startup = self
+            .startup
+            .as_mut()
+            .unwrap_or_else(|| panic!("{}", msg::startup_not_finished(language())));
         let changed = startup
             .progress
             .wait_for(|progress| progress.is_some_and(|(seq, _)| seq >= barrier))
@@ -568,7 +578,11 @@ impl Bus {
     }
 
     pub fn finish_startup(&mut self) -> (BTreeSet<String>, HashMap<String, Instant>) {
-        let pairs = self.startup.take().expect("startup not finished").pairs;
+        let pairs = self
+            .startup
+            .take()
+            .unwrap_or_else(|| panic!("{}", msg::startup_not_finished(language())))
+            .pairs;
         (pairs.known, pairs.observed)
     }
 
@@ -716,7 +730,7 @@ async fn check_bluez_owner(conn: &Connection, pinned: &str) -> zbus::Result<()> 
 }
 
 fn owner_changed() -> zbus::Error {
-    zbus::Error::Failure("Bluetooth service owner changed".into())
+    zbus::Error::Failure(msg::owner_changed(language()).into())
 }
 
 async fn visibility(conn: &Connection, owner: &str, on: bool) -> zbus::Result<()> {
@@ -754,7 +768,7 @@ async fn call<B: serde::Serialize + zbus::zvariant::DynamicType>(
         conn.call_method(Some(owner), path, Some(iface), method, body),
     )
     .await
-    .map_err(|_| zbus::Error::Failure("D-Bus timeout".into()))??;
+    .map_err(|_| zbus::Error::Failure(msg::bus_timeout(language()).into()))??;
     Ok(())
 }
 
@@ -1055,7 +1069,9 @@ mod tests {
         let Err(err) = drain_during_setup::<()>(&mut stream, std::future::pending()).await else {
             panic!("overflow did not abort D-Bus setup");
         };
-        assert!(matches!(err, zbus::Error::Failure(reason) if reason.contains("queue overflow")));
+        assert!(
+            matches!(err, zbus::Error::Failure(reason) if reason == msg::queue_overflow(language()))
+        );
     }
 
     #[test]

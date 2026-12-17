@@ -60,7 +60,9 @@ pub(super) mod key {
     pub const SW_BLUETOOTH: u32 = 41;
     pub const TEXT_BLUETOOTH: u32 = 42;
     pub const ACTION_BT: u32 = 43;
-    pub const NUMBER_ASSIST_GAIN: u32 = 44;
+    pub const EVENT_VOICE_COMMAND: u32 = 44;
+    pub const SELECT_LANGUAGE: u32 = 45;
+    pub const SELECT_THINKING_SOUND: u32 = 46;
 }
 
 /// aioesphomeapi VoiceAssistantFeature: voice assistant, API audio, timers, announce, start
@@ -158,9 +160,11 @@ pub(super) struct Cache {
     zigbee_status: StrState,
     bt_status: StrState,
     music_viz: StrState,
+    thinking_sound: StrState,
     case_color: StrState,
     clock_music: StrState,
     clock_format: StrState,
+    language: StrState,
     pub(super) light: LightState,
     rssi: FloatState,
     ip: Option<Ipv4Addr>,
@@ -200,9 +204,11 @@ impl Cache {
             zigbee_status: StrState::default(),
             bt_status: StrState::default(),
             music_viz: StrState::default(),
+            thinking_sound: StrState::default(),
             case_color: StrState::default(),
             clock_music: StrState::default(),
             clock_format: StrState::default(),
+            language: StrState::default(),
             light: LightState::default(),
             rssi: FloatState::default(),
             ip: None,
@@ -485,6 +491,14 @@ impl Server {
             &self.cfg.music_styles,
             cfg,
         ));
+        out.push(select(
+            "thinking_sound",
+            key::SELECT_THINKING_SOUND,
+            "Thinking sound",
+            "mdi:timer-sand",
+            &self.cfg.thinking_sounds,
+            cfg,
+        ));
         if self.cfg.case_colors.len() > 1 {
             out.push(select(
                 "case_color",
@@ -510,6 +524,16 @@ impl Server {
                 "Clock format",
                 "mdi:hours-24",
                 &self.cfg.clock_formats,
+                cfg,
+            ));
+        }
+        if !self.cfg.station_languages.is_empty() {
+            out.push(select(
+                "language",
+                key::SELECT_LANGUAGE,
+                "Language",
+                "mdi:translate",
+                &self.cfg.station_languages,
                 cfg,
             ));
         }
@@ -572,6 +596,18 @@ impl Server {
             }
             out.push((msg::LIST_EVENT, w));
         }
+        let mut w = Writer::new();
+        entity_head(
+            &mut w,
+            "voice_command",
+            key::EVENT_VOICE_COMMAND,
+            "Voice command",
+        );
+        w.str(5, "mdi:account-voice", false);
+        for t in ["like", "dislike"] {
+            w.str(9, t, true);
+        }
+        out.push((msg::LIST_EVENT, w));
         let mut w = Writer::new();
         entity_head(&mut w, "restart", key::BUTTON_RESTART, "Restart");
         w.u32(7, ENTITY_CATEGORY_CONFIG, false);
@@ -962,6 +998,12 @@ impl Server {
             |c| &c.music_viz,
             to,
         );
+        self.send_cached_str(
+            msg::SELECT_STATE,
+            key::SELECT_THINKING_SOUND,
+            |c| &c.thinking_sound,
+            to,
+        );
         if self.cfg.case_colors.len() > 1 {
             self.send_cached_str(
                 msg::SELECT_STATE,
@@ -983,6 +1025,9 @@ impl Server {
                 |c| &c.clock_format,
                 to,
             );
+        }
+        if !self.cfg.station_languages.is_empty() {
+            self.send_cached_str(msg::SELECT_STATE, key::SELECT_LANGUAGE, |c| &c.language, to);
         }
         if !self.cfg.zigbee_modes.is_empty() {
             self.send_cached_str(
@@ -1165,13 +1210,18 @@ impl Server {
                 if id == SelectId::ZigbeeMode && self.cfg.zigbee_modes.is_empty() {
                     return;
                 }
+                if id == SelectId::Language && self.cfg.station_languages.is_empty() {
+                    return;
+                }
                 let key = match id {
                     SelectId::ClockFace => key::SELECT_CLOCK_FACE,
                     SelectId::ZigbeeMode => key::SELECT_ZIGBEE_MODE,
                     SelectId::MusicViz => key::SELECT_MUSIC_VIZ,
+                    SelectId::ThinkingSound => key::SELECT_THINKING_SOUND,
                     SelectId::CaseColor => key::SELECT_CASE_COLOR,
                     SelectId::ClockMusic => key::SELECT_CLOCK_MUSIC,
                     SelectId::ClockFormat => key::SELECT_CLOCK_FORMAT,
+                    SelectId::Language => key::SELECT_LANGUAGE,
                 };
                 if on
                     && (has_clock
@@ -1187,9 +1237,11 @@ impl Server {
                     SelectId::ClockFace => &mut c.clock_face,
                     SelectId::ZigbeeMode => &mut c.zigbee_mode,
                     SelectId::MusicViz => &mut c.music_viz,
+                    SelectId::ThinkingSound => &mut c.thinking_sound,
                     SelectId::CaseColor => &mut c.case_color,
                     SelectId::ClockMusic => &mut c.clock_music,
                     SelectId::ClockFormat => &mut c.clock_format,
+                    SelectId::Language => &mut c.language,
                 };
                 *s = StrState { has: true, v };
             }
@@ -1215,12 +1267,17 @@ impl Server {
                     self.send_light(None);
                 }
             }
-            Publish::Event(EventId::Button, event_type) => {
-                if !on || !self.cfg.has_buttons {
+            Publish::Event(id, event_type) => {
+                if !on {
                     return;
                 }
+                let key = match id {
+                    EventId::Button if self.cfg.has_buttons => key::EVENT_BUTTON,
+                    EventId::Button => return,
+                    EventId::VoiceCommand => key::EVENT_VOICE_COMMAND,
+                };
                 let mut w = Writer::new();
-                w.fixed32(1, key::EVENT_BUTTON, true);
+                w.fixed32(1, key, true);
                 w.str(2, &event_type, true);
                 self.broadcast(msg::EVENT_RESP, &w);
             }

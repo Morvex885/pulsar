@@ -186,6 +186,9 @@ flowchart LR
   должен пережить рестарт, падение или замену бинаря сразу после изменения, пишется через
   `persist_now()`.
 
+Общий ключ демона и станционных скриптов — `language` (базовый код языка, по умолчанию `ru`).
+Если `.prev` не знает этот ключ, при следующей записи он может пропасть.
+
 Смысл отдельных ключей: `zigbee_role` / `zigbee_flash_failed` —
 [zigbee.md, «Роли и state.conf»](zigbee.md#роли-и-stateconf); `update_attempt` —
 [development.md, «Обновления из HA»](development.md#обновления-из-ha).

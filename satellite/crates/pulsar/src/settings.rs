@@ -17,11 +17,28 @@ use std::path::{Path, PathBuf};
 use log::warn;
 use pulsar_core::Timers;
 use pulsar_core::fmt::{g6, parse_f32_prefix};
+use pulsar_core::i18n::{Language, language};
 use pulsar_esphome::LightState;
 use pulsar_zigbee::Mode;
 
+use crate::messages;
+
 /// A change is written this long after the last one.
 pub const SAVE_DELAY_MS: u64 = 1000;
+
+/// Стабильные метки для Home Assistant и state.conf, в порядке выбора.
+pub(crate) const THINKING_SOUNDS: &[(&str, &[u8])] = &[
+    ("Triplet", include_bytes!("../assets/thinking-cue.wav")),
+    ("Knock", include_bytes!("../assets/thinking-knock.wav")),
+    ("Bamboo", include_bytes!("../assets/thinking-bamboo.wav")),
+    ("Radar", include_bytes!("../assets/thinking-radar.wav")),
+    ("Pixel", include_bytes!("../assets/thinking-pixel.wav")),
+    ("Rise", include_bytes!("../assets/thinking-rise.wav")),
+];
+
+fn thinking_sound_index(label: &str) -> Option<usize> {
+    THINKING_SOUNDS.iter().position(|&(name, _)| name == label)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -74,6 +91,8 @@ pub struct Settings {
     pub voice_indication: bool,
     /// Звук начала прослушивания: после wake word и по кнопке действия.
     pub wake_sound: bool,
+    /// Индекс в `THINKING_SOUNDS`; `None` — «Off».
+    pub thinking_sound: Option<usize>,
     /// Сколько ждать начала речи в follow-up-реплике, с; 0 — не продолжать разговор.
     pub followup_duration_s: u32,
     /// Сдвиг начала звука запроса от точки хита спотера wake word, мс («Command start offset»).
@@ -91,6 +110,7 @@ pub struct Settings {
     /// Radio image version given up on (the radio did not take it); not written again until the
     /// role changes or another image version is installed.
     pub zigbee_flash_failed: u32,
+    pub language: Language,
 }
 
 impl Default for Settings {
@@ -121,6 +141,7 @@ impl Default for Settings {
             led_speed: 1.0,
             voice_indication: true,
             wake_sound: true,
+            thinking_sound: None,
             followup_duration_s: 10,
             // Подбор 2026-11-04 (Миди, 35 фраз «Алиса»/«Яндекс», STT faster-whisper): хвост
             // «Алисы» («Так,» перед командой) — до +20 мс, с +30 мс отрезается начало команды
@@ -134,6 +155,7 @@ impl Default for Settings {
             update_attempt: String::new(),
             zigbee_role: Mode::Off,
             zigbee_flash_failed: 0,
+            language: Language::default(),
         }
     }
 }
@@ -160,6 +182,28 @@ impl Settings {
         true
     }
 
+    pub fn thinking_sound_label(&self) -> &'static str {
+        self.thinking_sound
+            .map_or("Off", |index| THINKING_SOUNDS[index].0)
+    }
+
+    /// Неизвестная метка команды не меняет текущий звук.
+    pub fn set_thinking_sound(&mut self, label: &str) -> bool {
+        let next = if label == "Off" {
+            None
+        } else if let Some(index) = thinking_sound_index(label) {
+            Some(index)
+        } else {
+            return false;
+        };
+
+        if self.thinking_sound == next {
+            return false;
+        }
+        self.thinking_sound = next;
+        true
+    }
+
     /// The C++ `Settings::load` loop: lines split at '\n' only (a '\r' stays in the value), the
     /// key up to the first '='; unknown keys and lines without '=' are skipped.
     ///
@@ -167,6 +211,8 @@ impl Settings {
     /// invalid byte becomes U+FFFD. Such values never come from HA (its strings are UTF-8) nor
     /// from either daemon's own writes.
     pub fn parse(&mut self, text: &[u8]) {
+        self.language = Language::default();
+        self.thinking_sound = None;
         for line in text.split(|&b| b == b'\n') {
             let Some(eq) = line.iter().position(|&b| b == b'=') else {
                 continue;
@@ -177,6 +223,7 @@ impl Settings {
             let on = v == "1";
             match k {
                 b"bluetooth_enabled" => self.bluetooth_enabled = on,
+                b"language" => self.language = Language::from_code(&v).unwrap_or_default(),
                 b"volume2" => {
                     self.volume = fv;
                     self.has_volume = true;
@@ -220,6 +267,7 @@ impl Settings {
                 }
                 b"voice_indication" => self.voice_indication = on,
                 b"wake_sound" => self.wake_sound = on,
+                b"thinking_sound" => self.thinking_sound = thinking_sound_index(&v),
                 b"followup_duration_s" => {
                     if let Some(s) = pulsar_esphome::followup_duration_s(fv) {
                         self.followup_duration_s = s;
@@ -271,10 +319,10 @@ impl Settings {
              light_b={}\nlight_effect={}\n{wake_key}{wake_word}{wake_end}tz={}\n\
              auto_update={}\nupdate_attempt={}\nzigbee_role={}\nzigbee_flash_failed={:x}\n\
              nearest_answers={}\nmusic_viz={}\n\
-             led_speed={}\nvoice_indication={}\nled_case_color={}\nclock_music={}\n\
+             led_speed={}\nvoice_indication={}\nthinking_sound={}\nled_case_color={}\nclock_music={}\n\
              clock_auto_brightness={}\nfollowup_duration_s={}\nclock_format={}\n\
              command_start_offset_ms={}\nclock_spoken_numbers={}\nmic_gain_db={}\n\
-             wake_sound={}\nclock_colon_blink={}\nbluetooth_enabled={}\nassist_gain_db={}\n",
+             wake_sound={}\nclock_colon_blink={}\nbluetooth_enabled={}\nlanguage={}\n",
             f(self.volume),
             f(self.volume_legacy),
             b(self.muted),
@@ -297,6 +345,7 @@ impl Settings {
             self.music_viz,
             f(self.led_speed),
             b(self.voice_indication),
+            self.thinking_sound_label(),
             self.led_case_color,
             self.clock_music,
             b(self.clock_auto_brightness),
@@ -308,7 +357,7 @@ impl Settings {
             b(self.wake_sound),
             b(self.clock_colon_blink),
             b(self.bluetooth_enabled),
-            self.assist_gain_db,
+            self.language.code(),
         )
     }
 
@@ -322,7 +371,7 @@ impl Settings {
         let mut f = match File::create(&tmp) {
             Ok(f) => f,
             Err(e) => {
-                warn!("cannot write {}: {e}", tmp.display());
+                warn!("{}", messages::cannot_write(language(), tmp.display(), e));
                 return false;
             }
         };
@@ -332,7 +381,7 @@ impl Settings {
         // close(2) is not checked: fsync has already reported any write-back error.
         drop(f);
         if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
-            warn!("cannot write {}: {e}", path.display());
+            warn!("{}", messages::cannot_write(language(), path.display(), e));
             let _ = std::fs::remove_file(&tmp);
             return false;
         }
@@ -343,7 +392,7 @@ impl Settings {
             _ => Path::new("."),
         };
         if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
-            warn!("cannot sync {}: {e}", dir.display());
+            warn!("{}", messages::cannot_sync(language(), dir.display(), e));
         }
         true
     }

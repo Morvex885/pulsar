@@ -41,7 +41,7 @@ description: >-
 2. Последовательность: `push satellite/build/<arch>/pulsar` → `stop` → `test-start` → тест →
    `test-stop` → `start`.
 3. Клиент: `tools/esphome_check.py --host <ip> --port 16053 <command>`; команды (`dump`, `commands`,
-   `voice-fake`, `announce`, `timer`, `set-key`, `scenario-*`) — в `--help` и docstring скрипта.
+   `voice-fake`, `announce`, `timer`, `set-key`, `scenario-*`) — в `python3 tools/esphome_check.py --help`.
 4. Лог тестового экземпляра: `test-log [N]`; лог демона: `log [N]`.
 5. `test-start` кладёт в `/tmp/pulsar-test/` образы радио со станции поверх отправленных `push`;
    если образа на станции нет, отправленный остаётся, и тестовый экземпляр прошьёт им радио сам,

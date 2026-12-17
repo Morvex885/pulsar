@@ -1,0 +1,14 @@
+homeassistant==2026.12.2
+pytest-homeassistant==2026.12.2
+# Плагин не запускает установщик зависимостей компонентов во время тестов.
+home-assistant-frontend==20261125.5
+gazetteer-matcher==1.1.0
+hassil==3.13.1
+home-assistant-intents==2026.12.1
+music-assistant-client==1.8.1
+aiohasupervisor==0.11.0
+mutagen==1.48.1
+ha-ffmpeg==3.2.2
+wyoming==1.11.0
+pymicro-vad==1.0.1
+pyspeex-noise==1.0.2

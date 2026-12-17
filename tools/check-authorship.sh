@@ -5,8 +5,33 @@
 # Правило: AGENTS.md, раздел «Git»; в CI его исполняет job `commits` (authorship.yml).
 # Скрипт обязан работать в busybox/dash, поэтому только POSIX sh.
 
+lang=${PULSAR_LANG:-}
+case "${lang%%[-_]*}" in [Ee][Nn]) lang=en ;; *) lang=ru ;; esac
+
+msg() {
+    key=$1
+    shift
+    case "$key:$lang" in
+        # i18n-begin
+        usage:ru) fmt='Использование: tools/check-authorship.sh <A..B> | --text <файл>\n' ;;
+        usage:en) fmt='usage: tools/check-authorship.sh <A..B> | --text <file>\n' ;;
+        file_unreadable:ru) fmt='check-authorship: не удалось прочитать «%s»\n' ;;
+        file_unreadable:en) fmt='check-authorship: cannot read '\''%s'\''\n' ;;
+        git_log_failed:ru) fmt='check-authorship: ошибка git log для «%s»\n' ;;
+        git_log_failed:en) fmt='check-authorship: git log failed for '\''%s'\''\n' ;;
+        author:ru) fmt='%s автор: %s\n' ;;
+        author:en) fmt='%s author: %s\n' ;;
+        committer:ru) fmt='%s коммиттер: %s\n' ;;
+        committer:en) fmt='%s committer: %s\n' ;;
+        message:ru) fmt='%s сообщение: %s\n' ;;
+        message:en) fmt='%s message: %s\n' ;;
+        # i18n-end
+        *) return 1 ;;
+    esac
+    printf "$fmt" "$@"
+}
 usage() {
-    echo "usage: tools/check-authorship.sh <A..B> | --text <file>" >&2
+    msg usage >&2
     exit 2
 }
 
@@ -78,11 +103,11 @@ check_msg() {
                 echo bad
             fi
         elif printf '%s\n' "$line" | grep -qiE "$BOTBLOCK"; then
-            printf '%s\n' "$1 message: $line"
+            msg message "$1" "$line"
             echo bad
         elif printf '%s\n' "$line" | grep -qiE "$SIGN" &&
             { is_ai "$line" || printf '%s\n' "$line" | grep -qiE "$SIGNAMB"; }; then
-            printf '%s\n' "$1 message: $line"
+            msg message "$1" "$line"
             echo bad
         fi
     done
@@ -98,7 +123,7 @@ trap 'exit 2' HUP INT TERM
 
 if [ "$mode" = text ]; then
     if [ ! -r "$2" ]; then
-        printf '%s\n' "check-authorship: cannot read '$2'" >&2
+        msg file_unreadable "$2" >&2
         exit 2
     fi
     # Описание PR из веб-интерфейса GitHub приходит с CRLF: \r мешал бы сравнению имени целиком.
@@ -107,7 +132,7 @@ if [ "$mode" = text ]; then
     check_msg pr <"$tmp" >"$out"
 else
     if ! git log --format='%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e' "$1" >"$tmp"; then
-        printf '%s\n' "check-authorship: git log failed for '$1'" >&2
+        msg git_log_failed "$1" >&2
         exit 2
     fi
 
@@ -132,7 +157,7 @@ else
         for pair in "author:$an" "author:$ae" "committer:$cn" "committer:$ce"; do
             v=${pair#*:}
             if is_ai_name "$v"; then
-                printf '%s\n' "$short ${pair%%:*}: $v"
+                msg "${pair%%:*}" "$short" "$v"
                 echo bad
             fi
         done
