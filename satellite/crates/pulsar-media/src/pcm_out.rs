@@ -73,49 +73,106 @@ pub(crate) enum OutEvent {
 struct FeedState {
     // После EOS хвост ответа остаётся у писателя, хотя Output уже отпустил элемент.
     assist_gain: Option<Arc<AtomicU32>>,
+    limiter: Limiter,
     data: VecDeque<u8>,
     eof: bool,
     cancelled: bool,
 }
 
 impl FeedState {
-    fn pcm_gain(&self, channel_gain: f32) -> PcmGain {
+    fn pcm_gain(&self, channel_gain: f32) -> f32 {
         let assist = self
             .assist_gain
             .as_ref()
             .map_or(1.0, |g| f32::from_bits(g.load(Ordering::Relaxed)));
-        PcmGain::new(channel_gain * assist)
-    }
-}
-
-struct PcmGain {
-    gain: f32,
-    knee_factor: f32,
-}
-
-impl PcmGain {
-    const FULL: f32 = 32768.0;
-    const KNEE: f32 = 0.8 * Self::FULL;
-
-    fn new(gain: f32) -> Self {
-        // Выше порога сохраняем единичный начальный наклон и выводим максимум на полную шкалу.
-        let knee_factor = if gain > 1.0 {
-            1.0 / (Self::FULL - Self::KNEE) - 1.0 / (Self::FULL * gain - Self::KNEE)
-        } else {
-            0.0
-        };
-        Self { gain, knee_factor }
+        channel_gain * assist
     }
 
-    #[allow(clippy::cast_possible_truncation, reason = "выход в шкале PCM i16")]
-    fn scale(&self, sample: i16) -> i16 {
-        let x = f32::from(sample) * self.gain;
-        if self.gain <= 1.0 || x.abs() <= Self::KNEE {
-            return x as i16;
+    fn writable(&self, gain: f32) -> usize {
+        let frames = self.data.len() / FRAME_BYTES;
+        if gain <= 1.0 {
+            return frames;
         }
-        let d = x.abs() - Self::KNEE;
-        (Self::KNEE + d / (1.0 + self.knee_factor * d)).copysign(x) as i16
+        let remaining = self.limiter.remaining(gain);
+        if !self.eof && frames < remaining + BLOCK {
+            return 0;
+        }
+        frames.min(remaining)
     }
+}
+
+// 5 мс на плавное снижение перед пиком следующего блока. Оба канала идут с одной
+// огибающей. Запас в 1 дБ до полной шкалы оставляем только при усилении.
+const BLOCK: usize = RATE as usize / 200;
+const CEILING: f32 = 29204.0;
+
+#[derive(Default)]
+struct Limiter {
+    requested: f32,
+    start: f32,
+    end: f32,
+    offset: usize,
+    planned: bool,
+}
+
+impl Limiter {
+    fn remaining(&self, gain: f32) -> usize {
+        if self.requested == gain {
+            BLOCK - self.offset
+        } else {
+            BLOCK
+        }
+    }
+
+    fn level(&self, frame: usize) -> f32 {
+        self.start + (self.end - self.start) * (frame as f32 / BLOCK as f32)
+    }
+
+    fn plan(&mut self, data: &VecDeque<u8>, gain: f32) {
+        if self.planned && self.requested == gain {
+            return;
+        }
+        let mut bytes = data
+            .iter()
+            .copied()
+            .take(data.len() / FRAME_BYTES * FRAME_BYTES);
+        let mut peak_limit = || {
+            let mut peak = 0;
+            for _ in 0..BLOCK * CHANNELS as usize {
+                let (Some(lo), Some(hi)) = (bytes.next(), bytes.next()) else {
+                    break;
+                };
+                peak = peak.max(i16::from_le_bytes([lo, hi]).unsigned_abs());
+            }
+            gain.min(CEILING / f32::from(peak.max(1)))
+        };
+        let current = peak_limit();
+        let next = peak_limit();
+        // При первом блоке и смене ползунка не полагаемся на прогноз старого уровня.
+        self.start = if self.requested == gain {
+            self.end.min(current)
+        } else {
+            current
+        };
+        // Отпускаем ограничение постепенно (около 100 мс), не выше безопасного
+        // уровня ни текущего, ни следующего блока.
+        self.end = (self.start + (gain - self.start) * 0.05)
+            .min(current)
+            .min(next);
+        self.requested = gain;
+        self.offset = 0;
+        self.planned = true;
+    }
+
+    fn advance(&mut self, written: usize) {
+        self.offset = (self.offset + written) % BLOCK;
+        self.planned = self.offset != 0;
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, reason = "выход в шкале PCM i16")]
+fn scale(sample: i16, gain: f32) -> i16 {
+    (f32::from(sample) * gain) as i16
 }
 
 /// PCM of one item between its reader and the writer.
@@ -443,10 +500,9 @@ impl Writer {
                     return;
                 }
             };
-            let (done, empty) = (
-                st.eof && st.data.len() < FRAME_BYTES,
-                st.data.len() < FRAME_BYTES,
-            );
+            let done = st.eof && st.data.len() < FRAME_BYTES;
+            let empty =
+                st.writable(st.pcm_gain(f32::from_bits(self.gain.load(Ordering::Relaxed)))) == 0;
             drop(st);
             if wrote {
                 feed.space.notify_all();
@@ -495,7 +551,8 @@ impl Writer {
     fn write(&mut self, st: &mut FeedState) -> Result<bool, ()> {
         let mut wrote = false;
         loop {
-            let frames = st.data.len() / FRAME_BYTES;
+            let gain = st.pcm_gain(f32::from_bits(self.gain.load(Ordering::Relaxed)));
+            let frames = st.writable(gain);
             if frames == 0 {
                 return Ok(wrote);
             }
@@ -513,24 +570,43 @@ impl Writer {
                 return Ok(wrote);
             }
             let n = frames.min(avail);
-            let gain = st.pcm_gain(f32::from_bits(self.gain.load(Ordering::Relaxed)));
+            if gain > 1.0 {
+                st.limiter.plan(&st.data, gain);
+            }
             let (head, tail) = st.data.as_slices();
             let head_frames = head.len() / FRAME_BYTES;
-            let res = if gain.gain == 1.0 && head_frames > 0 {
+            let res = if gain == 1.0 && head_frames > 0 {
                 let n = n.min(head_frames);
                 pcm.writei(&head[..n * FRAME_BYTES], n)
             } else {
                 // Scaled (or a frame across the ring's wrap): copied into scratch.
                 self.scratch.clear();
-                let mut bytes = head.iter().chain(tail).copied().take(n * FRAME_BYTES);
-                while let (Some(lo), Some(hi)) = (bytes.next(), bytes.next()) {
-                    let v = gain.scale(i16::from_le_bytes([lo, hi]));
-                    self.scratch.extend_from_slice(&v.to_le_bytes());
+                let mut bytes = head.iter().chain(tail).copied();
+                for frame in 0..n {
+                    let level = if gain > 1.0 {
+                        st.limiter.level(st.limiter.offset + frame)
+                    } else {
+                        gain
+                    };
+                    for _ in 0..CHANNELS {
+                        let sample =
+                            i16::from_le_bytes([bytes.next().unwrap(), bytes.next().unwrap()]);
+                        self.scratch
+                            .extend_from_slice(&scale(sample, level).to_le_bytes());
+                    }
                 }
                 pcm.writei(&self.scratch, n)
             };
             match res {
+                Ok(0) => return Ok(wrote),
                 Ok(w) => {
+                    // ALSA может принять лишь часть блока. Не сдвигаем огибающую
+                    // по кадрам, которые остались в очереди.
+                    if gain > 1.0 {
+                        st.limiter.advance(w);
+                    } else {
+                        st.limiter = Limiter::default();
+                    }
                     st.data.drain(..w * FRAME_BYTES);
                     wrote = true;
                 }
@@ -655,16 +731,16 @@ mod tests {
         };
         let output = |v| {
             let master = pulsar_core::volume::master_gain(mini, v);
-            let sample = st.pcm_gain(master).scale(10000);
+            let sample = scale(10000, st.pcm_gain(master));
             assert!((f32::from(sample) - 10000.0 * master * 1.995262).abs() <= 1.0);
             sample
         };
         assert!(output(0.5) > output(0.1));
         gain.store(10.0_f32.powf(-0.3).to_bits(), Ordering::Relaxed);
-        assert_eq!(st.pcm_gain(1.0).scale(10000), 5011);
+        assert_eq!(scale(10000, st.pcm_gain(1.0)), 5011);
         gain.store(10.0_f32.powf(0.6).to_bits(), Ordering::Relaxed);
-        assert_eq!(st.pcm_gain(0.0).scale(i16::MIN), 0);
-        assert_eq!(FeedState::default().pcm_gain(0.5).scale(30000), 15000);
+        assert_eq!(scale(i16::MIN, st.pcm_gain(0.0)), 0);
+        assert_eq!(scale(30000, FeedState::default().pcm_gain(0.5)), 15000);
     }
 
     #[test]
@@ -677,28 +753,54 @@ mod tests {
         for master in [1.0, 0.5] {
             let gain = st.pcm_gain(master);
             for s in i16::MIN..=i16::MAX {
-                assert_eq!(gain.scale(s), (f32::from(s) * master) as i16);
+                assert_eq!(scale(s, gain), (f32::from(s) * master) as i16);
             }
         }
     }
 
     #[test]
-    fn amplified_peaks_are_soft_limited_and_symmetric() {
-        let gain = PcmGain::new(10.0_f32.powf(0.6));
-        for sign in [-1, 1] {
-            assert_eq!(gain.scale(sign * 1000), sign * 3981);
-            let low = gain.scale(sign * 12000) * sign;
-            let high = gain.scale(sign * 24000) * sign;
-            assert!(0 < low && low < high && high < i16::MAX);
-        }
-        let mut previous = i16::MIN;
-        for s in i16::MIN..=i16::MAX {
-            let y = gain.scale(s);
-            assert!(y >= previous);
-            previous = y;
-            if s > 0 {
-                assert!((i32::from(y) + i32::from(gain.scale(-s))).abs() <= 1);
+    fn limiter_anticipates_stereo_peak_and_recovers_slowly() {
+        let mut st = FeedState::default();
+        let gain = 10.0_f32.powf(0.6);
+        for right in [1000_i16, i16::MIN, 1000, 1000] {
+            for _ in 0..BLOCK {
+                st.data.extend(1000_i16.to_le_bytes());
+                st.data.extend(right.to_le_bytes());
             }
         }
+        st.limiter.plan(&st.data, gain);
+        assert_eq!(scale(1000, st.limiter.level(0)), 3981);
+        let middle = st.limiter.level(BLOCK / 2);
+        st.limiter.plan(&st.data, gain);
+        assert_eq!(st.limiter.level(BLOCK / 2), middle);
+        assert!(middle < gain && middle > 1.0);
+        let boundary = st.limiter.level(BLOCK);
+        assert_eq!(scale(i16::MIN, boundary), -29204);
+        for n in [37, BLOCK - 37, BLOCK] {
+            st.data.drain(..n * FRAME_BYTES);
+            st.limiter.advance(n);
+            st.limiter.plan(&st.data, gain);
+            if n == 37 {
+                assert_eq!(st.limiter.level(BLOCK / 2), middle);
+                assert_eq!(st.writable(gain), BLOCK - 37);
+            } else {
+                assert_eq!(st.limiter.level(0), boundary);
+            }
+        }
+        assert!(st.limiter.end > boundary && st.limiter.end < 1.1);
+    }
+
+    #[test]
+    fn short_stream_waits_for_lookahead_but_drains_final_peak() {
+        let mut st = FeedState::default();
+        st.data.extend(i16::MAX.to_le_bytes());
+        st.data.extend(0_i16.to_le_bytes());
+        st.data.push_back(1);
+        assert_eq!(st.writable(4.0), 0);
+        assert_eq!(st.writable(1.0), 1);
+        st.eof = true;
+        assert_eq!(st.writable(4.0), 1);
+        st.limiter.plan(&st.data, 4.0);
+        assert!(scale(i16::MAX, st.limiter.level(0)).abs_diff(29204) <= 1);
     }
 }
