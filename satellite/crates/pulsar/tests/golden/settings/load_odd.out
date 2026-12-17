@@ -35,3 +35,4 @@ clock_colon_blink=1
 bluetooth_enabled=0
 language=ru
 assist_gain_db=0
+whisper_gain_db=0

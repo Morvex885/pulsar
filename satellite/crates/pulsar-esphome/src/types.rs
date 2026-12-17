@@ -348,8 +348,16 @@ pub fn assist_gain_db(v: f32) -> Option<i32> {
     })
 }
 
+pub const WHISPER_GAIN_MIN_DB: i32 = -20;
+
+pub fn whisper_gain_db(v: f32) -> Option<i32> {
+    v.is_finite()
+        .then(|| v.round().clamp(WHISPER_GAIN_MIN_DB as f32, 0.0) as i32)
+}
+
 /// Яркость часов 0..100 %, прокрутка часов 100..2000 мс, скорость LED 0.25..4 ×, follow-up 0..10 с,
-/// сдвиг начала команды −100..200 мс, усиление микрофона 0..40 дБ и ответов Assist −12..12 дБ.
+/// сдвиг начала команды −100..200 мс, усиление микрофона 0..40 дБ и ответов Assist −12..12 дБ,
+/// поправка при шёпоте −20..0 дБ.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NumberId {
@@ -360,6 +368,7 @@ pub enum NumberId {
     CommandOffset = 5,
     MicGain = 6,
     AssistGain = 7,
+    WhisperGain = 8,
 }
 
 #[repr(u32)]
