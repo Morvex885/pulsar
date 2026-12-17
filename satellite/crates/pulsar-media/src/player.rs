@@ -1173,11 +1173,22 @@ impl PlayerHandle {
     }
 
     /// Поправка в дБ действует и на уже звучащий ответ.
-    pub fn set_assist_gain_db(&self, db: i32) {
+    pub fn set_assist_gain_db(&self, response_db: i32, dialog_db: i32) {
+        let db = response_db + dialog_db;
         let gain = 10.0_f32.powf(db as f32 / 20.0);
         self.inner
             .assist_gain
             .store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    // Сигнал завершения переживает диалог. Поправка остаётся у конкретного звука,
+    // даже если следующий ответ уже меняет громкость речи.
+    fn cue_gain(db: i32) -> Option<Arc<AtomicU32>> {
+        (db != 0).then(|| Arc::new(AtomicU32::new(10.0_f32.powf(db as f32 / 20.0).to_bits())))
+    }
+
+    pub fn play_assist_cue(&self, url: String, db: i32) -> PlayId {
+        self.play_with_gain(Channel::Announce, vec![url], Self::cue_gain(db))
     }
 
     pub fn play_speech(&self, url: String) -> PlayId {
@@ -1205,7 +1216,7 @@ impl PlayerHandle {
 
     /// Фоновый сигнал не должен заменять звуки с более высоким приоритетом, включая те,
     /// которые ещё стоят в очереди GLib и не успели сменить публичное состояние канала.
-    pub fn play_idle_announce(&self, url: String) -> Option<PlayId> {
+    pub fn play_idle_announce(&self, url: String, db: i32) -> Option<PlayId> {
         self.inner.exec.as_ref()?;
         let ch = Channel::Announce;
         let id = {
@@ -1232,7 +1243,7 @@ impl PlayerHandle {
             .as_ref()
             .is_some_and(|play| play.id == id);
             if still_pending {
-                m.play(ch, id, vec![url], None);
+                m.play(ch, id, vec![url], Self::cue_gain(db));
             }
         });
         Some(id)
@@ -1833,7 +1844,7 @@ mod tests {
     #[test]
     fn idle_announce_stopped_before_pump_never_opens_the_uri() {
         let mut r = Rig::new();
-        let cue = r.h.play_idle_announce("/thinking.wav".into()).unwrap();
+        let cue = r.h.play_idle_announce("/thinking.wav".into(), 0).unwrap();
         r.h.stop_announce(cue);
         r.pump();
         assert!(r.calls().is_empty());
@@ -1849,10 +1860,10 @@ mod tests {
     #[test]
     fn queued_idle_announce_yields_to_answer_and_cannot_stop_it() {
         let mut r = Rig::new();
-        let cue = r.h.play_idle_announce("/thinking.wav".into()).unwrap();
-        assert!(r.h.play_idle_announce("/extra.wav".into()).is_none());
+        let cue = r.h.play_idle_announce("/thinking.wav".into(), 0).unwrap();
+        assert!(r.h.play_idle_announce("/extra.wav".into(), 0).is_none());
         let answer = r.h.play(Announce, urls(&["/answer.wav"]));
-        assert!(r.h.play_idle_announce("/extra.wav".into()).is_none());
+        assert!(r.h.play_idle_announce("/extra.wav".into(), 0).is_none());
         r.pump();
         assert_eq!(
             r.calls(),
@@ -1899,7 +1910,7 @@ mod tests {
         let mut r = Rig::new();
         // Из-за музыки PlayId сигнала отличается от поколения его вывода.
         r.h.play(Music, urls(&["/music.mp3"]));
-        let cue = r.h.play_idle_announce("/thinking.wav".into()).unwrap();
+        let cue = r.h.play_idle_announce("/thinking.wav".into(), 0).unwrap();
         r.pump();
         r.out(OutEvent::Started(1));
         r.calls();
@@ -1968,6 +1979,27 @@ mod tests {
     }
 
     #[test]
+    fn whispered_speech_and_cues_use_separate_gains() {
+        let r = Rig::new();
+        r.h.play_idle_announce("/thinking.wav".into(), -20).unwrap();
+        r.pump();
+        let cue = r.fake.lock().unwrap().assist_gain.clone().unwrap();
+        r.h.play_speech("/answer.wav".into());
+        r.pump();
+        let speech = r.fake.lock().unwrap().assist_gain.clone().unwrap();
+        for (response, dialog, expected) in [
+            (12, -12, 1.0),
+            (6, -18, 0.251189),
+            (12, -20, 0.398107),
+            (-12, -20, 0.025119),
+        ] {
+            r.h.set_assist_gain_db(response, dialog);
+            assert!((f32::from_bits(speech.load(Ordering::Relaxed)) - expected).abs() < 0.00001);
+            assert!((f32::from_bits(cue.load(Ordering::Relaxed)) - 0.1).abs() < 0.00001);
+        }
+    }
+
+    #[test]
     fn speech_gain_is_live_through_drain_and_does_not_transfer() {
         let mut r = Rig::new();
         let id = r.h.play_speech("/answer.wav".into());
@@ -1976,13 +2008,13 @@ mod tests {
         let current = || f32::from_bits(gain.load(Ordering::Relaxed));
         assert_eq!(current(), 1.0);
         r.calls();
-        r.h.set_assist_gain_db(6);
+        r.h.set_assist_gain_db(6, 0);
         r.pump();
         assert!((current() - 1.995262).abs() < 0.00001);
         assert!(r.calls().is_empty());
         r.msg(Announce, Msg::Eos);
         assert_eq!(r.calls(), ["ch1 Null", "out end"]);
-        r.h.set_assist_gain_db(-6);
+        r.h.set_assist_gain_db(-6, 0);
         r.pump();
         assert!((current() - 0.501187).abs() < 0.00001);
         assert!(r.calls().is_empty());
@@ -1997,7 +2029,7 @@ mod tests {
         assert!(r.fake.lock().unwrap().assist_gain.is_none());
         r.msg(Announce, Msg::Eos);
         r.out(OutEvent::PlayedOut(2));
-        r.h.play_idle_announce("/thinking.wav".into()).unwrap();
+        r.h.play_idle_announce("/thinking.wav".into(), 0).unwrap();
         r.pump();
         assert!(r.fake.lock().unwrap().assist_gain.is_none());
         r.h.play(Announce, urls(&["/a.wav", "/b.wav"]));
@@ -2499,7 +2531,7 @@ mod tests {
         h.pause(Music);
         h.stop(Music);
         h.set_channel_gain(Music, 0.5);
-        assert!(h.play_idle_announce("/thinking.wav".into()).is_none());
+        assert!(h.play_idle_announce("/thinking.wav".into(), 0).is_none());
         assert!(rx.try_recv().is_err());
         let b = h.play(Announce, Vec::new());
         assert_eq!(b, PlayId(2));

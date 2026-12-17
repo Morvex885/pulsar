@@ -165,7 +165,10 @@ impl Controller {
         }
         match self.thinking.playback_path(index) {
             Ok(path) => {
-                self.thinking.playback = self.player.play_idle_announce(path).map(|id| (id, index));
+                self.thinking.playback = self
+                    .player
+                    .play_idle_announce(path, self.dialog_gain_db)
+                    .map(|id| (id, index));
             }
             Err(err) => {
                 self.timers.cancel(Tk::ThinkingCue);
