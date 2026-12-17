@@ -1335,15 +1335,16 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
                     assert_eq!(field(&m, 8).unwrap().u32(), 1);
                 }
             }
-            // 21 сущность и сервис led_show; нет часов, Lux, аппаратного MUTE, цвета корпуса и
+            // Включая сервис led_show; нет часов, Lux, аппаратного MUTE, цвета корпуса и
             // Button. Язык станции и звук ожидания доступны и без часов.
-            assert_eq!(keys.len(), 22, "keys: {keys:?}");
+            assert_eq!(keys.len(), 23, "keys: {keys:?}");
             assert!(keys.contains(&45));
             assert!(keys.contains(&44));
             assert!(keys.contains(&key::SELECT_THINKING_SOUND));
             assert!(keys.contains(&key::NUMBER_FOLLOWUP_DURATION));
             assert!(keys.contains(&key::NUMBER_COMMAND_OFFSET));
             assert!(keys.contains(&key::NUMBER_MIC_GAIN));
+            assert!(keys.contains(&key::NUMBER_ASSIST_GAIN));
             assert!(keys.contains(&key::ACTION_LED_SHOW));
             assert!(keys.contains(&key::SW_WAKE_SOUND));
             let absent = [
@@ -1872,7 +1873,7 @@ async fn command_offset_is_universal_config_clamped_and_replayed() {
 }
 
 #[tokio::test]
-async fn mic_gain_is_universal_config_clamped_and_replayed() {
+async fn gains_are_universal_config_clamped_and_replayed() {
     for has_clock in [true, false] {
         local()
             .run_until(async {
@@ -1884,42 +1885,51 @@ async fn mic_gain_is_universal_config_clamped_and_replayed() {
                 event(&mut rx).await;
                 p.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
                 p.sync().await;
-                for (input, expected) in [
-                    (-3.0, Some(0.0)),
-                    (33.6, Some(34.0)),
-                    (99.0, Some(40.0)),
-                    (f32::NAN, None),
-                    (f32::INFINITY, None),
+                for (key, id, value, cases) in [
+                    (
+                        key::NUMBER_MIC_GAIN,
+                        NumberId::MicGain,
+                        34.0,
+                        &[(-3.0, 0.0), (33.6, 34.0), (99.0, 40.0)][..],
+                    ),
+                    (
+                        key::NUMBER_ASSIST_GAIN,
+                        NumberId::AssistGain,
+                        -6.0,
+                        &[
+                            (-99.0, -12.0),
+                            (-5.6, -6.0),
+                            (0.0, 0.0),
+                            (5.6, 6.0),
+                            (99.0, 12.0),
+                        ][..],
+                    ),
                 ] {
-                    p.send(
-                        msg::NUMBER_CMD,
-                        &kv(key::NUMBER_MIC_GAIN, |w| w.flt(2, input, true)),
-                    )
-                    .await;
-                    assert_eq!(
-                        drain(&mut p, &mut rx).await,
-                        expected
-                            .map(|v| ApiEvent::Number(NumberId::MicGain, v))
-                            .into_iter()
-                            .collect::<Vec<_>>(),
-                        "{input}"
-                    );
+                    for &(input, expected) in cases {
+                        p.send(msg::NUMBER_CMD, &kv(key, |w| w.flt(2, input, true)))
+                            .await;
+                        assert_eq!(
+                            drain(&mut p, &mut rx).await,
+                            [ApiEvent::Number(id, expected)],
+                            "{input}"
+                        );
+                    }
+                    for input in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                        p.send(msg::NUMBER_CMD, &kv(key, |w| w.flt(2, input, true)))
+                            .await;
+                        assert!(drain(&mut p, &mut rx).await.is_empty());
+                    }
+                    h.publish_number(id, value);
+                    let pushed = p.sync().await;
+                    p.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
+                    for frames in [pushed, p.sync().await] {
+                        let (_, m) = frames
+                            .iter()
+                            .find(|(_, m)| state_key(m) == Some(key))
+                            .unwrap();
+                        assert_eq!(field(m, 2).unwrap().flt(), value);
+                    }
                 }
-                // Состояние уходит и на моделях без часов, и повторяется новому подписчику.
-                h.publish_number(NumberId::MicGain, 34.0);
-                let pushed = p.sync().await;
-                let (_, m) = pushed
-                    .iter()
-                    .find(|(_, m)| state_key(m) == Some(key::NUMBER_MIC_GAIN))
-                    .unwrap();
-                assert_eq!(field(m, 2).unwrap().flt(), 34.0);
-                p.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
-                let replayed = p.sync().await;
-                let (_, m) = replayed
-                    .iter()
-                    .find(|(_, m)| state_key(m) == Some(key::NUMBER_MIC_GAIN))
-                    .unwrap();
-                assert_eq!(field(m, 2).unwrap().flt(), 34.0);
             })
             .await;
     }

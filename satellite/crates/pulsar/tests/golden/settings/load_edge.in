@@ -13,3 +13,4 @@ light_on=1
 thinking_sound=Radar
 clock_music=Off
 clock_format=bogus
+assist_gain_db=6

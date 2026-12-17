@@ -420,6 +420,7 @@ impl Controller {
         };
         let (api, api_rx) = pulsar_esphome::spawn(id.clone(), cfg, api_listener);
         let (player, player_rx) = pulsar_media::spawn(model);
+        player.set_assist_gain_db(st.assist_gain_db);
         let (arbiter, arbiter_rx) = arbiter::spawn(id.name.clone(), ports.arbiter);
 
         // Hardware first: UI feedback should work even if HA is not connected.

@@ -96,6 +96,7 @@ impl Controller {
             self.st.command_start_offset_ms as f32,
         );
         api.publish_number(NumberId::MicGain, self.st.mic_gain_db as f32);
+        api.publish_number(NumberId::AssistGain, self.st.assist_gain_db as f32);
         api.publish_select(SelectId::MusicViz, &self.st.music_viz);
         api.publish_select(SelectId::ThinkingSound, self.st.thinking_sound_label());
         api.publish_select(SelectId::ClockMusic, &self.st.clock_music);
@@ -267,6 +268,14 @@ impl Controller {
                 };
                 self.st.mic_gain_db = db;
                 self.mic.set_mic_gain(db);
+                self.api.publish_number(id, db as f32);
+            }
+            NumberId::AssistGain => {
+                let Some(db) = pulsar_esphome::assist_gain_db(value) else {
+                    return;
+                };
+                self.st.assist_gain_db = db;
+                self.player.set_assist_gain_db(db);
                 self.api.publish_number(id, db as f32);
             }
         }

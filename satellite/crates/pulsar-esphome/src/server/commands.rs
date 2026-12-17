@@ -295,6 +295,12 @@ impl Server {
                 };
                 (NumberId::MicGain, db as f32)
             }
+            key::NUMBER_ASSIST_GAIN => {
+                let Some(db) = crate::assist_gain_db(v) else {
+                    return;
+                };
+                (NumberId::AssistGain, db as f32)
+            }
             _ => return,
         };
         self.emit(ApiEvent::Number(id, v));

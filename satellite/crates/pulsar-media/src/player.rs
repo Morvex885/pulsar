@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString, c_void};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
@@ -285,7 +285,7 @@ pub(crate) trait Backend: Send {
     fn element(&self, ch: Channel) -> *const c_void;
     /// ANNOUNCE: item `item` of the PCM output starts (the pipeline is in NULL); false when its
     /// output could not be set up.
-    fn out_begin(&mut self, item: u64) -> bool;
+    fn out_begin(&mut self, item: u64, assist_gain: Option<Arc<AtomicU32>>) -> bool;
     /// ANNOUNCE reached EOS and its pipeline is in NULL: the output plays the rest, then reports
     /// PlayedOut.
     fn out_end(&mut self);
@@ -527,7 +527,7 @@ impl Machine {
     // Every (re)start passes through NULL: GstPipeline's auto-flush-bus (on by default) drops
     // all queued bus messages on READY -> NULL, so an EOS/ERROR still pending from the previous
     // uri cannot end this one.
-    fn start_current(&mut self, ch: Channel) {
+    fn start_current(&mut self, ch: Channel, assist_gain: Option<Arc<AtomicU32>>) {
         let c = &self.chans[ch.index()];
         let uri = to_uri(&c.urls[c.index]).into_owned();
         info!(
@@ -544,7 +544,7 @@ impl Machine {
             self.out_gen += 1;
             let item = self.out_gen;
             self.chans[ch.index()].out_gen = item;
-            if !self.backend.out_begin(item) {
+            if !self.backend.out_begin(item, assist_gain) {
                 error!("{}", messages::no_output(language(), ch.index(), &uri));
                 self.advance(ch, false);
                 return;
@@ -579,7 +579,7 @@ impl Machine {
         c.resume_ns = 0;
         if c.index + 1 < c.urls.len() {
             c.index += 1;
-            self.start_current(ch);
+            self.start_current(ch, None);
         } else {
             let all_ok = c.all_ok;
             self.finish(ch, all_ok);
@@ -617,7 +617,7 @@ impl Machine {
         let c = &mut self.chans[ch.index()];
         c.retry_src = 0;
         if c.active {
-            self.start_current(ch);
+            self.start_current(ch, None);
         }
     }
 
@@ -793,7 +793,13 @@ impl Machine {
         }
     }
 
-    fn play(&mut self, ch: Channel, id: PlayId, urls: Vec<String>) {
+    fn play(
+        &mut self,
+        ch: Channel,
+        id: PlayId,
+        urls: Vec<String>,
+        assist_gain: Option<Arc<AtomicU32>>,
+    ) {
         if urls.is_empty() {
             self.halt(ch, true);
             self.shared.complete(ch, id, PlayOutcome::Failed);
@@ -810,7 +816,7 @@ impl Machine {
         c.all_ok = true;
         c.retries = 0;
         c.resume_ns = 0;
-        self.start_current(ch);
+        self.start_current(ch, assist_gain);
     }
 
     fn pause(&mut self, ch: Channel) {
@@ -980,8 +986,8 @@ impl Backend for GstBackend {
         self.pipes[ch.index()].addr()
     }
 
-    fn out_begin(&mut self, item: u64) -> bool {
-        let Some(fd) = self.out.begin(item) else {
+    fn out_begin(&mut self, item: u64, assist_gain: Option<Arc<AtomicU32>>) -> bool {
+        let Some(fd) = self.out.begin(item, assist_gain) else {
             return false;
         };
         self.pipes[Channel::Announce.index()].set_out_fd(fd);
@@ -1107,6 +1113,7 @@ fn start(shared: &Arc<Shared>, model: &'static Model) -> Option<GlibThread> {
 }
 
 struct Inner {
+    assist_gain: Arc<AtomicU32>,
     shared: Arc<Shared>,
     next_id: Cell<u64>,
     /// При ошибке инициализации обычный play() сразу сообщает Failed.
@@ -1137,6 +1144,7 @@ impl PlayerHandle {
             inner: Rc::new(Inner {
                 shared,
                 next_id: Cell::new(1),
+                assist_gain: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
                 exec,
             }),
         }
@@ -1161,12 +1169,37 @@ impl PlayerHandle {
     /// (3 times, 1/2/4 s apart, resuming at the position reached) before moving on; local files
     /// and ANNOUNCE fail at once.
     pub fn play(&self, ch: Channel, urls: Vec<String>) -> PlayId {
+        self.play_with_gain(ch, urls, None)
+    }
+
+    /// Поправка в дБ действует и на уже звучащий ответ.
+    pub fn set_assist_gain_db(&self, db: i32) {
+        let gain = 10.0_f32.powf(db as f32 / 20.0);
+        self.inner
+            .assist_gain
+            .store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn play_speech(&self, url: String) -> PlayId {
+        self.play_with_gain(
+            Channel::Announce,
+            vec![url],
+            Some(Arc::clone(&self.inner.assist_gain)),
+        )
+    }
+
+    fn play_with_gain(
+        &self,
+        ch: Channel,
+        urls: Vec<String>,
+        assist_gain: Option<Arc<AtomicU32>>,
+    ) -> PlayId {
         let id = self.next_play_id();
         self.inner.shared.supersede(ch, Some(id));
         if self.inner.exec.is_none() {
             self.inner.shared.complete(ch, id, PlayOutcome::Failed);
         }
-        self.invoke(move |m| m.play(ch, id, urls));
+        self.invoke(move |m| m.play(ch, id, urls, assist_gain));
         id
     }
 
@@ -1199,7 +1232,7 @@ impl PlayerHandle {
             .as_ref()
             .is_some_and(|play| play.id == id);
             if still_pending {
-                m.play(ch, id, vec![url]);
+                m.play(ch, id, vec![url], None);
             }
         });
         Some(id)
@@ -1410,6 +1443,7 @@ mod tests {
 
     #[derive(Default)]
     struct Fake {
+        assist_gain: Option<Arc<AtomicU32>>,
         calls: Vec<String>,
         timers: Vec<(u32, u32, Timer)>,
         next_src: u32,
@@ -1473,7 +1507,8 @@ mod tests {
         fn element(&self, _: Channel) -> *const c_void {
             std::ptr::null()
         }
-        fn out_begin(&mut self, item: u64) -> bool {
+        fn out_begin(&mut self, item: u64, assist_gain: Option<Arc<AtomicU32>>) -> bool {
+            self.0.lock().unwrap().assist_gain = assist_gain;
             self.log(format!("out begin {item}"));
             true
         }
@@ -1930,6 +1965,53 @@ mod tests {
         // After the list ended, a late event of its item changes nothing.
         r.out(OutEvent::PlayedOut(2));
         assert!(r.events().is_empty());
+    }
+
+    #[test]
+    fn speech_gain_is_live_through_drain_and_does_not_transfer() {
+        let mut r = Rig::new();
+        let id = r.h.play_speech("/answer.wav".into());
+        r.pump();
+        let gain = r.fake.lock().unwrap().assist_gain.clone().unwrap();
+        let current = || f32::from_bits(gain.load(Ordering::Relaxed));
+        assert_eq!(current(), 1.0);
+        r.calls();
+        r.h.set_assist_gain_db(6);
+        r.pump();
+        assert!((current() - 1.995262).abs() < 0.00001);
+        assert!(r.calls().is_empty());
+        r.msg(Announce, Msg::Eos);
+        assert_eq!(r.calls(), ["ch1 Null", "out end"]);
+        r.h.set_assist_gain_db(-6);
+        r.pump();
+        assert!((current() - 0.501187).abs() < 0.00001);
+        assert!(r.calls().is_empty());
+        assert!(!r.events().iter().any(|e| matches!(e, Done { .. })));
+
+        r.h.play(Announce, urls(&["/wake.wav"]));
+        r.pump();
+        assert!(r.events().contains(&Done {
+            id,
+            outcome: Interrupted
+        }));
+        assert!(r.fake.lock().unwrap().assist_gain.is_none());
+        r.msg(Announce, Msg::Eos);
+        r.out(OutEvent::PlayedOut(2));
+        r.h.play_idle_announce("/thinking.wav".into()).unwrap();
+        r.pump();
+        assert!(r.fake.lock().unwrap().assist_gain.is_none());
+        r.h.play(Announce, urls(&["/a.wav", "/b.wav"]));
+        r.pump();
+        assert!(r.fake.lock().unwrap().assist_gain.is_none());
+        r.msg(Announce, Msg::Eos);
+        r.out(OutEvent::PlayedOut(4));
+        assert!(r.calls().iter().any(|c| c == "out begin 5"));
+        assert!(r.fake.lock().unwrap().assist_gain.is_none());
+        r.h.play_speech("/again.wav".into());
+        r.pump();
+        let f = r.fake.lock().unwrap();
+        let next = f.assist_gain.as_ref().unwrap().load(Ordering::Relaxed);
+        assert!((f32::from_bits(next) - 0.501187).abs() < 0.00001);
     }
 
     #[test]
