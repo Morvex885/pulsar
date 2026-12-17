@@ -148,11 +148,14 @@ impl Limiter {
         };
         let current = peak_limit();
         let next = peak_limit();
-        // При первом блоке и смене ползунка не полагаемся на прогноз старого уровня.
-        self.start = if self.requested == gain {
-            self.end.min(current)
-        } else {
+        // Смена громкости не должна сбрасывать ослабление после пика. При частичной
+        // записи продолжаем с достигнутого уровня, а не с прогноза на конец блока.
+        self.start = if self.requested == 0.0 {
             current
+        } else if self.planned {
+            self.level(self.offset).min(current)
+        } else {
+            self.end.min(current)
         };
         // Отпускаем ограничение постепенно (около 100 мс), не выше безопасного
         // уровня ни текущего, ни следующего блока.
@@ -788,6 +791,29 @@ mod tests {
             }
         }
         assert!(st.limiter.end > boundary && st.limiter.end < 1.1);
+    }
+
+    #[test]
+    fn lowering_gain_after_peak_preserves_release_even_mid_block() {
+        let mut limiter = Limiter::default();
+        let mut data = VecDeque::new();
+        data.extend(i16::MIN.to_le_bytes());
+        data.extend(0_i16.to_le_bytes());
+        for _ in 1..3 * BLOCK {
+            data.extend(7000_i16.to_le_bytes());
+            data.extend(7000_i16.to_le_bytes());
+        }
+        limiter.plan(&data, 10.0_f32.powf(0.6));
+        limiter.advance(BLOCK);
+        data.drain(..BLOCK * FRAME_BYTES);
+        limiter.plan(&data, 10.0_f32.powf(0.55));
+        assert_eq!(scale(7000, limiter.level(0)), 6238);
+        let halfway = limiter.level(BLOCK / 2);
+        assert!(halfway > limiter.start && halfway < limiter.end);
+        limiter.advance(BLOCK / 2);
+        data.drain(..BLOCK / 2 * FRAME_BYTES);
+        limiter.plan(&data, 10.0_f32.powf(0.5));
+        assert_eq!(limiter.level(0), halfway);
     }
 
     #[test]
