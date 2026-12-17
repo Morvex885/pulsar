@@ -71,14 +71,55 @@ pub(crate) enum OutEvent {
 
 #[derive(Default)]
 struct FeedState {
+    // После EOS хвост ответа остаётся у писателя, хотя Output уже отпустил элемент.
+    assist_gain: Option<Arc<AtomicU32>>,
     data: VecDeque<u8>,
     eof: bool,
     cancelled: bool,
 }
 
+impl FeedState {
+    fn pcm_gain(&self, channel_gain: f32) -> PcmGain {
+        let assist = self
+            .assist_gain
+            .as_ref()
+            .map_or(1.0, |g| f32::from_bits(g.load(Ordering::Relaxed)));
+        PcmGain::new(channel_gain * assist)
+    }
+}
+
+struct PcmGain {
+    gain: f32,
+    knee_factor: f32,
+}
+
+impl PcmGain {
+    const FULL: f32 = 32768.0;
+    const KNEE: f32 = 0.8 * Self::FULL;
+
+    fn new(gain: f32) -> Self {
+        // Выше порога сохраняем единичный начальный наклон и выводим максимум на полную шкалу.
+        let knee_factor = if gain > 1.0 {
+            1.0 / (Self::FULL - Self::KNEE) - 1.0 / (Self::FULL * gain - Self::KNEE)
+        } else {
+            0.0
+        };
+        Self { gain, knee_factor }
+    }
+
+    #[allow(clippy::cast_possible_truncation, reason = "выход в шкале PCM i16")]
+    fn scale(&self, sample: i16) -> i16 {
+        let x = f32::from(sample) * self.gain;
+        if self.gain <= 1.0 || x.abs() <= Self::KNEE {
+            return x as i16;
+        }
+        let d = x.abs() - Self::KNEE;
+        (Self::KNEE + d / (1.0 + self.knee_factor * d)).copysign(x) as i16
+    }
+}
+
 /// PCM of one item between its reader and the writer.
 struct Feed {
-    item_gain: f32,
     state: Mutex<FeedState>,
     space: Condvar,
 }
@@ -158,7 +199,11 @@ impl Output {
     }
 
     /// Item `item` starts (any previous one is dropped); returns the fd for the fdsink.
-    pub(crate) fn begin(&mut self, item: u64, item_gain: f32) -> Option<RawFd> {
+    pub(crate) fn begin(
+        &mut self,
+        item: u64,
+        assist_gain: Option<Arc<AtomicU32>>,
+    ) -> Option<RawFd> {
         self.flush();
         let (src, sink_end) = UnixStream::pair()
             .inspect_err(|e| error!("{}", messages::announce_socketpair(language(), e)))
@@ -170,8 +215,10 @@ impl Output {
             .inspect_err(|e| error!("{}", messages::announce_socket(language(), e)))
             .ok()?;
         let feed = Arc::new(Feed {
-            item_gain,
-            state: Mutex::default(),
+            state: Mutex::new(FeedState {
+                assist_gain,
+                ..FeedState::default()
+            }),
             space: Condvar::new(),
         });
         let reader_feed = Arc::clone(&feed);
@@ -388,7 +435,7 @@ impl Writer {
             }
         }
         if self.phase == Phase::Playing {
-            let wrote = match self.write(&mut st, feed.item_gain) {
+            let wrote = match self.write(&mut st) {
                 Ok(w) => w,
                 Err(()) => {
                     drop(st);
@@ -445,7 +492,7 @@ impl Writer {
     }
 
     /// Пишет доступные устройству кадры. Ошибка означает, что восстановить PCM не удалось.
-    fn write(&mut self, st: &mut FeedState, item_gain: f32) -> Result<bool, ()> {
+    fn write(&mut self, st: &mut FeedState) -> Result<bool, ()> {
         let mut wrote = false;
         loop {
             let frames = st.data.len() / FRAME_BYTES;
@@ -466,10 +513,10 @@ impl Writer {
                 return Ok(wrote);
             }
             let n = frames.min(avail);
-            let gain = f32::from_bits(self.gain.load(Ordering::Relaxed)) * item_gain;
+            let gain = st.pcm_gain(f32::from_bits(self.gain.load(Ordering::Relaxed)));
             let (head, tail) = st.data.as_slices();
             let head_frames = head.len() / FRAME_BYTES;
-            let res = if gain == 1.0 && head_frames > 0 {
+            let res = if gain.gain == 1.0 && head_frames > 0 {
                 let n = n.min(head_frames);
                 pcm.writei(&head[..n * FRAME_BYTES], n)
             } else {
@@ -477,11 +524,7 @@ impl Writer {
                 self.scratch.clear();
                 let mut bytes = head.iter().chain(tail).copied().take(n * FRAME_BYTES);
                 while let (Some(lo), Some(hi)) = (bytes.next(), bytes.next()) {
-                    #[allow(
-                        clippy::cast_possible_truncation,
-                        reason = "пики усиленного ответа насыщаются на границах i16"
-                    )]
-                    let v = (f32::from(i16::from_le_bytes([lo, hi])) * gain) as i16;
+                    let v = gain.scale(i16::from_le_bytes([lo, hi]));
                     self.scratch.extend_from_slice(&v.to_le_bytes());
                 }
                 pcm.writei(&self.scratch, n)
@@ -595,5 +638,67 @@ impl Writer {
             messages::announce_error(language(), pulsar_alsa::strerror(err))
         );
         Err(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speech_tracks_master_and_live_gain() {
+        let mini = pulsar_core::model::model_from_dt_id(b"axg_s420_v03").unwrap();
+        let gain = Arc::new(AtomicU32::new(10.0_f32.powf(0.3).to_bits()));
+        let st = FeedState {
+            assist_gain: Some(Arc::clone(&gain)),
+            ..FeedState::default()
+        };
+        let output = |v| {
+            let master = pulsar_core::volume::master_gain(mini, v);
+            let sample = st.pcm_gain(master).scale(10000);
+            assert!((f32::from(sample) - 10000.0 * master * 1.995262).abs() <= 1.0);
+            sample
+        };
+        assert!(output(0.5) > output(0.1));
+        gain.store(10.0_f32.powf(-0.3).to_bits(), Ordering::Relaxed);
+        assert_eq!(st.pcm_gain(1.0).scale(10000), 5011);
+        gain.store(10.0_f32.powf(0.6).to_bits(), Ordering::Relaxed);
+        assert_eq!(st.pcm_gain(0.0).scale(i16::MIN), 0);
+        assert_eq!(FeedState::default().pcm_gain(0.5).scale(30000), 15000);
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn neutral_gain_preserves_every_sample() {
+        let st = FeedState {
+            assist_gain: Some(Arc::new(AtomicU32::new(1.0_f32.to_bits()))),
+            ..FeedState::default()
+        };
+        for master in [1.0, 0.5] {
+            let gain = st.pcm_gain(master);
+            for s in i16::MIN..=i16::MAX {
+                assert_eq!(gain.scale(s), (f32::from(s) * master) as i16);
+            }
+        }
+    }
+
+    #[test]
+    fn amplified_peaks_are_soft_limited_and_symmetric() {
+        let gain = PcmGain::new(10.0_f32.powf(0.6));
+        for sign in [-1, 1] {
+            assert_eq!(gain.scale(sign * 1000), sign * 3981);
+            let low = gain.scale(sign * 12000) * sign;
+            let high = gain.scale(sign * 24000) * sign;
+            assert!(0 < low && low < high && high < i16::MAX);
+        }
+        let mut previous = i16::MIN;
+        for s in i16::MIN..=i16::MAX {
+            let y = gain.scale(s);
+            assert!(y >= previous);
+            previous = y;
+            if s > 0 {
+                assert!((i32::from(y) + i32::from(gain.scale(-s))).abs() <= 1);
+            }
+        }
     }
 }

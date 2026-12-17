@@ -63,6 +63,7 @@ pub(super) mod key {
     pub const EVENT_VOICE_COMMAND: u32 = 44;
     pub const SELECT_LANGUAGE: u32 = 45;
     pub const SELECT_THINKING_SOUND: u32 = 46;
+    pub const NUMBER_ASSIST_GAIN: u32 = 47;
 }
 
 /// aioesphomeapi VoiceAssistantFeature: voice assistant, API audio, timers, announce, start
@@ -468,7 +469,11 @@ impl Server {
             key::NUMBER_ASSIST_GAIN,
             "Assist response gain",
             "mdi:account-voice",
-            (0.0, crate::ASSIST_GAIN_MAX_DB as f32, 1.0),
+            (
+                crate::ASSIST_GAIN_MIN_DB as f32,
+                crate::ASSIST_GAIN_MAX_DB as f32,
+                1.0,
+            ),
             "dB",
         ));
         let select = |oid, key, name, icon, options: &[String], category: Option<u32>| {

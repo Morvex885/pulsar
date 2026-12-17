@@ -337,17 +337,19 @@ pub fn mic_gain_db(v: f32) -> Option<u32> {
         .then(|| v.round().clamp(0.0, MIC_GAIN_MAX_DB as f32) as u32)
 }
 
-/// Верхняя граница «Assist response gain» в дБ.
-pub const ASSIST_GAIN_MAX_DB: u32 = 12;
+pub const ASSIST_GAIN_MIN_DB: i32 = -12;
+pub const ASSIST_GAIN_MAX_DB: i32 = 12;
 
 /// «Assist response gain» из команды HA или state.conf, с шагом в 1 дБ.
-pub fn assist_gain_db(v: f32) -> Option<u32> {
-    v.is_finite()
-        .then(|| v.round().clamp(0.0, ASSIST_GAIN_MAX_DB as f32) as u32)
+pub fn assist_gain_db(v: f32) -> Option<i32> {
+    v.is_finite().then(|| {
+        v.round()
+            .clamp(ASSIST_GAIN_MIN_DB as f32, ASSIST_GAIN_MAX_DB as f32) as i32
+    })
 }
 
 /// Яркость часов 0..100 %, прокрутка часов 100..2000 мс, скорость LED 0.25..4 ×, follow-up 0..10 с,
-/// сдвиг начала команды −100..200 мс, усиление микрофона 0..40 дБ и ответов Assist 0..12 дБ.
+/// сдвиг начала команды −100..200 мс, усиление микрофона 0..40 дБ и ответов Assist −12..12 дБ.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NumberId {

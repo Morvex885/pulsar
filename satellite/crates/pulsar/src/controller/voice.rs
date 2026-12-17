@@ -490,7 +490,7 @@ impl Controller {
         self.update_ui();
         let url = self.tts_url.clone();
         let dialog = self.dialog;
-        let id = self.player.play_speech(url, self.st.assist_gain_db);
+        let id = self.player.play_speech(url);
         self.pending.insert(id, Pending::Tts { dialog });
     }
 

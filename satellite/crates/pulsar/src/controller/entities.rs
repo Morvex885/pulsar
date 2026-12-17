@@ -275,6 +275,7 @@ impl Controller {
                     return;
                 };
                 self.st.assist_gain_db = db;
+                self.player.set_assist_gain_db(db);
                 self.api.publish_number(id, db as f32);
             }
         }
