@@ -320,7 +320,7 @@ Set it up once for all the speakers in your home.
 - **Weather.** Select a `weather` entity with daily and hourly forecasts.
 - **Exchange rates.** Select the Russian central bank or your own sensor.
 
-After each update of the Pulsar integration, Home Assistant shows one notification with the version and links to the changes and settings. This updates the integration on the HA server, not the speaker firmware. The “Firmware” button on the speaker does not install the integration. Marketplace does not change the binary, scripts, or modules on the speaker.
+Marketplace may offer an update even for a firmware-only release. In that case, you don't need to update the integration. When you install a newer version of the integration itself, Pulsar shows one notification in Home Assistant with the version and links to the changes and settings. The “Firmware” button on the speaker does not install the integration. Marketplace does not change the binary, scripts, or modules on the speaker.
 
 </details>
 
