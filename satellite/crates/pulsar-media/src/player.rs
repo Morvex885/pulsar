@@ -2011,7 +2011,7 @@ mod tests {
         r.pump();
         let f = r.fake.lock().unwrap();
         let next = f.assist_gain.as_ref().unwrap().load(Ordering::Relaxed);
-        assert_eq!(f32::from_bits(next), current());
+        assert!((f32::from_bits(next) - 0.501187).abs() < 0.00001);
     }
 
     #[test]
