@@ -93,7 +93,7 @@ impl FeedState {
         if gain <= 1.0 {
             return frames;
         }
-        let remaining = self.limiter.remaining(gain);
+        let remaining = BLOCK - self.limiter.offset;
         if !self.eof && frames < remaining + BLOCK {
             return 0;
         }
@@ -108,7 +108,6 @@ const CEILING: f32 = 29204.0;
 
 #[derive(Default)]
 struct Limiter {
-    requested: f32,
     start: f32,
     end: f32,
     offset: usize,
@@ -116,20 +115,15 @@ struct Limiter {
 }
 
 impl Limiter {
-    fn remaining(&self, gain: f32) -> usize {
-        if self.requested == gain {
-            BLOCK - self.offset
-        } else {
-            BLOCK
-        }
-    }
-
     fn level(&self, frame: usize) -> f32 {
         self.start + (self.end - self.start) * (frame as f32 / BLOCK as f32)
     }
 
     fn plan(&mut self, data: &VecDeque<u8>, gain: f32) {
-        if self.planned && self.requested == gain {
+        // Не сдвигаем границу частично записанного блока: иначе будущий пик
+        // попадёт в текущий блок и оборвёт плавное снижение. Новое усиление
+        // подхватим на следующей границе (не позже чем через 5 мс звука).
+        if self.planned {
             return;
         }
         let mut bytes = data
@@ -148,12 +142,9 @@ impl Limiter {
         };
         let current = peak_limit();
         let next = peak_limit();
-        // Смена громкости не должна сбрасывать ослабление после пика. При частичной
-        // записи продолжаем с достигнутого уровня, а не с прогноза на конец блока.
-        self.start = if self.requested == 0.0 {
+        // При усилении безопасный уровень всегда положительный, ноль — первый блок.
+        self.start = if self.end == 0.0 {
             current
-        } else if self.planned {
-            self.level(self.offset).min(current)
         } else {
             self.end.min(current)
         };
@@ -162,8 +153,6 @@ impl Limiter {
         self.end = (self.start + (gain - self.start) * 0.05)
             .min(current)
             .min(next);
-        self.requested = gain;
-        self.offset = 0;
         self.planned = true;
     }
 
@@ -813,7 +802,31 @@ mod tests {
         limiter.advance(BLOCK / 2);
         data.drain(..BLOCK / 2 * FRAME_BYTES);
         limiter.plan(&data, 10.0_f32.powf(0.5));
-        assert_eq!(limiter.level(0), halfway);
+        assert_eq!(limiter.level(limiter.offset), halfway);
+    }
+
+    #[test]
+    fn changing_gain_before_peak_keeps_the_attack_boundary() {
+        let mut st = FeedState::default();
+        for right in [1000_i16, i16::MIN, 1000] {
+            for _ in 0..BLOCK {
+                st.data.extend(1000_i16.to_le_bytes());
+                st.data.extend(right.to_le_bytes());
+            }
+        }
+        st.limiter.plan(&st.data, 10.0_f32.powf(0.55));
+        let level = st.limiter.level(64);
+        st.data.drain(..64 * FRAME_BYTES);
+        st.limiter.advance(64);
+        let gain = 10.0_f32.powf(0.6);
+        st.limiter.plan(&st.data, gain);
+        assert_eq!(st.writable(gain), BLOCK - 64);
+        assert_eq!(st.limiter.level(st.limiter.offset), level);
+        assert!(level > 2.8);
+        st.data.drain(..(BLOCK - 64) * FRAME_BYTES);
+        st.limiter.advance(BLOCK - 64);
+        st.limiter.plan(&st.data, gain);
+        assert_eq!(scale(i16::MIN, st.limiter.level(0)), -29204);
     }
 
     #[test]
