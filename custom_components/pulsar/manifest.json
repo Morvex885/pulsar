@@ -9,7 +9,7 @@
   "integration_type": "service",
   "issue_tracker": "https://github.com/Morvex885/pulsar/issues",
   "single_config_entry": true,
-  "version": "0.8.0",
+  "version": "0.8.1",
   "zeroconf": [
     {"type": "_esphomelib._tcp.local.", "properties": {"project_name": "pulsar.satellite"}}
   ]
