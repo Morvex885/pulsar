@@ -365,14 +365,18 @@ async fn early_claims_are_ranked_among_themselves() {
 async fn lookback_and_wake_word_select_the_peers() {
     let mut r = Rig::new("st-me");
     r.peer("st-b", "alisa", false, -30.0);
-    r.run_for(500).await;
+    r.run_for(2000).await;
     r.claim(1, -10.0, false, true);
-    r.run_for(250).await;
+    r.run_for(249).await;
+    assert_eq!(r.decided(), None);
+    // Приём пакета запускает очистку истории до решения по нашей заявке.
+    r.peer("st-c", "yandex", true, -1.0);
+    r.run_for(1).await;
     assert_eq!(r.decided(), Some((1, false, "st-b".into(), 1)));
 
     let mut r = Rig::new("st-me");
     r.peer("st-b", "alisa", false, -30.0);
-    r.run_for(501).await;
+    r.run_for(2001).await;
     r.claim(1, -10.0, false, true);
     r.peer("st-c", "yandex", true, -1.0);
     r.run_for(250).await;
@@ -402,10 +406,10 @@ async fn resent_copies_count_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn claims_are_kept_2000_ms() {
+async fn claims_are_kept_through_the_longest_decision_window() {
     let mut r = Rig::new("st-me");
     r.peer("st-b", "alisa", false, -30.0);
-    r.run_for(2000).await;
+    r.run_for(2500).await;
     r.peer("st-c", "alisa", false, -30.0);
     assert_eq!(r.a.recent.len(), 2);
     r.run_for(1).await;

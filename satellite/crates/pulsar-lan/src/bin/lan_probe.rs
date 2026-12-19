@@ -1,16 +1,15 @@
-//! Probe of the LAN services next to a running daemon: use alternative arbitration ports and the
-//! `_pulsartest._tcp` service type only (docs/stations.md).
+//! Проба LAN-сервисов рядом с работающим демоном: использовать только альтернативные порты
+//! арбитража и сервисный тип `_pulsartest._tcp` (см. docs/stations.md).
 //!
 //!   lan_probe mdns <host> <service> <port> <seconds> [txt...]
-//!       responder for <host>.local with one service; prints every question it answered
+//!       ответчик для <host>.local с одним сервисом; печатает каждый отвеченный запрос
 //!   lan_probe claim <station> <port> <wake> <level> [busy]
-//!       claims at once, prints the decision
+//!       сразу отправляет заявку и печатает решение
 //!   lan_probe claim-on-peer <station> <port> <wake> <level> [timeout_s=60] [delay_ms=0]
-//!       claims as soon as another station's claim arrives (same 250 ms window without
-//!       synchronising the starts), or delay_ms later (300 = the early-claim rule: the peer's
-//!       claim is then older than the window but within the 500 ms lookback); prints the decision
+//!       отправляет заявку при получении чужой (в том же окне без синхронизации стартов) или
+//!       через delay_ms и печатает решение (см. docs/voice.md, «Арбитраж между станциями»)
 //!   lan_probe listen <port> <seconds>
-//!       prints every claim received
+//!       печатает каждую полученную заявку
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
