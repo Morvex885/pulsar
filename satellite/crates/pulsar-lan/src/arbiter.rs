@@ -72,6 +72,16 @@ impl Claim {
             WINDOW_MS
         }
     }
+
+    // У Bluetooth-режима без HA нет звука активации и дедупликации HA, поэтому для чужих
+    // Bluetooth-заявок сохраняем прежний горизонт 500 мс.
+    fn lookback_ms(&self) -> i64 {
+        if self.kind == ClaimKind::Bluetooth {
+            BLUETOOTH_WINDOW_MS
+        } else {
+            LOOKBACK_MS
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -563,7 +573,7 @@ fn decision<'a>(
     // (or whoever beat it) answers already, so we yield whatever our level.
     let mut early: Option<&Claim> = None;
     for r in recent {
-        if r.at_ms < claim_ms - LOOKBACK_MS || r.claim.wake != mine.wake {
+        if r.at_ms < claim_ms - r.claim.lookback_ms() || r.claim.wake != mine.wake {
             continue;
         }
         peers += 1;

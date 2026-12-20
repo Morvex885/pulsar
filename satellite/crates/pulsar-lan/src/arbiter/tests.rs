@@ -304,7 +304,7 @@ async fn bluetooth_fallback_peers_elect_one_station() {
 
 #[tokio::test(start_paused = true)]
 async fn bluetooth_early_claim_and_lookback_boundaries() {
-    // 500 мс — ещё внутри BLUETOOTH_WINDOW_MS: побеждает более громкая заявка.
+    // 500 мс — ещё внутри BLUETOOTH_WINDOW_MS: побеждает более громкая Bluetooth-заявка.
     let mut r = Rig::new("st-me");
     r.bluetooth_peer("st-b", -30.0);
     r.run_for(500).await;
@@ -312,27 +312,28 @@ async fn bluetooth_early_claim_and_lookback_boundaries() {
     r.run_for(500).await;
     assert_eq!(r.decided(), Some((1, true, "st-me".into(), 1)));
 
-    // 501 мс — старше BLUETOOTH_WINDOW_MS: ранняя заявка побеждает независимо от громкости.
+    // 501 мс — Bluetooth-заявка соседа уже устарела и не подавляет новое обращение.
     let mut r = Rig::new("st-me");
-    r.bluetooth_peer("st-b", -30.0);
+    r.bluetooth_peer("st-b", -10.0);
     r.run_for(501).await;
-    r.claim_bluetooth(1, -10.0);
+    r.claim_bluetooth(1, -30.0);
     r.run_for(500).await;
-    assert_eq!(r.decided(), Some((1, false, "st-b".into(), 1)));
+    assert_eq!(r.decided(), Some((1, true, "st-me".into(), 0)));
 
-    // 2000 мс — на границе LOOKBACK_MS, очистка перед решением не стирает раннюю заявку.
+    // 2000 мс — обычная Wake-заявка соседа на границе LOOKBACK_MS всё ещё подавляет Bluetooth,
+    // и очистка истории перед решением её не стирает.
     let mut r = Rig::new("st-me");
-    r.bluetooth_peer("st-b", -30.0);
+    r.peer("st-b", "alisa", false, -30.0);
     r.run_for(2000).await;
     r.claim_bluetooth(1, -10.0);
     r.run_for(499).await;
-    r.bluetooth_peer("st-c", -40.0);
+    r.peer("st-c", "yandex", true, -1.0);
     r.run_for(1).await;
-    assert_eq!(r.decided(), Some((1, false, "st-b".into(), 2)));
+    assert_eq!(r.decided(), Some((1, false, "st-b".into(), 1)));
 
-    // 2001 мс — заявка старше LOOKBACK_MS и игнорируется.
+    // 2001 мс — обычная Wake-заявка старше LOOKBACK_MS и игнорируется.
     let mut r = Rig::new("st-me");
-    r.bluetooth_peer("st-b", -30.0);
+    r.peer("st-b", "alisa", false, -30.0);
     r.run_for(2001).await;
     r.claim_bluetooth(1, -10.0);
     r.run_for(500).await;
