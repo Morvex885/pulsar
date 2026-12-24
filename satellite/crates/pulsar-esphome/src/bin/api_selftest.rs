@@ -80,6 +80,11 @@ impl Echo {
         match ev {
             ApiEvent::ClientConnected { client_info } => println!("HOOK connected '{client_info}'"),
             ApiEvent::ClientDisconnected => println!("HOOK disconnected"),
+            ApiEvent::SpeakerRequest {
+                client, call_id, ..
+            } => self
+                .api
+                .speaker_reply(client, call_id, Err("unsupported".into())),
             ApiEvent::VoiceSubscribed(sub) => {
                 println!("HOOK voice_subscribed {}", b(sub));
                 if sub {
@@ -105,7 +110,7 @@ impl Echo {
                 actors::spawn_actor("selftest-announce", async move {
                     let at = Instant::now() + Duration::from_millis(300);
                     if wait_until(&stopped, at).await {
-                        api.voice_announce_finished(true);
+                        api.voice_announce_finished(r.route, true);
                     }
                 });
             }
@@ -324,6 +329,7 @@ async fn run(port: u16, name: String, run_s: i64, key_path: Option<PathBuf>) -> 
         has_lux: true,
         has_hw_mic_mute: true,
         has_buttons: true,
+        has_speaker_id: false,
         has_auto_brightness: true,
         led_layout: Default::default(),
         key_path,

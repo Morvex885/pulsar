@@ -1,5 +1,6 @@
 import { editor, updateEditorStates } from "./editors.js";
 import { MusicSetup } from "./music-setup.js";
+import { SpeakerSetup } from "./speakers.js";
 import { VoiceSetup } from "./voice.js";
 import { button, el, icon, row } from "./elements.js";
 
@@ -13,16 +14,17 @@ const drafts = new WeakMap();
 const icons = {
   assistant_profile: "message-text-outline",
   music_setup: "music",
+  speakers: "account-multiple-outline",
   weather: "weather-partly-cloudy",
   currency: "currency-usd",
   voice: "account-voice",
 };
 const groups = {
-  assistants: ["assistant_profile", "music_setup"],
+  assistants: ["assistant_profile", "music_setup", "speakers"],
   skills,
   synthesis: ["voice"],
 };
-const accents = { assistant_profile: "purple", weather: "yellow", currency: "green", voice: "purple" };
+const accents = { assistant_profile: "purple", speakers: "pink", weather: "yellow", currency: "green", voice: "purple" };
 
 function beforeUnload(event) {
   event.preventDefault();
@@ -39,10 +41,11 @@ class PulsarPanel extends HTMLElement {
     // Область объявлений должна существовать до смены текста и переживать render().
     this.voiceLive = el("div", "", "voice-live");
     this.musicLive = el("div", "", "voice-live");
-    for (const region of [this.voiceLive, this.musicLive]) {
+    this.speakerLive = el("div", "", "voice-live");
+    for (const region of [this.voiceLive, this.musicLive, this.speakerLive]) {
       region.setAttribute("aria-live", "polite");
     }
-    this.attachShadow({ mode: "open" }).append(link, this.page, this.voiceLive, this.musicLive);
+    this.attachShadow({ mode: "open" }).append(link, this.page, this.voiceLive, this.musicLive, this.speakerLive);
     this.collapsed = new Set();
     this.skillBindings = [];
     this.epoch = 0;
@@ -64,6 +67,7 @@ class PulsarPanel extends HTMLElement {
         entry: this.entryId, revision: this.revision, user: this.hass.user.id,
         view: this.view, draft: this.draft,
         musicDialog: this.musicSetup?.dialogState(),
+        speakerDialog: this.speakers?.dialogState(),
       });
     }
   }
@@ -75,6 +79,7 @@ class PulsarPanel extends HTMLElement {
     this.controller?.abort();
     this.dialog?.close();
     this.musicSetup?.close();
+    this.speakers?.close();
     this.voice?.close();
     this.epoch++;
     this.localeEpoch++;
@@ -138,7 +143,7 @@ class PulsarPanel extends HTMLElement {
     return this.frame?.view ?? "home";
   }
   get dirty() {
-    return this.draft != null && this.baseline !== JSON.stringify(this.draft);
+    return this.speakers?.dirty ?? (this.draft != null && this.baseline !== JSON.stringify(this.draft));
   }
   changed() {
     this.discarded = false;
@@ -148,6 +153,9 @@ class PulsarPanel extends HTMLElement {
   reset(keepMusicSetup = false) {
     this.voice?.stopAudio();
     this.voiceLive.textContent = "";
+    this.speakers?.close();
+    this.speakers = null;
+    this.speakerLive.textContent = "";
     if (!keepMusicSetup) {
       this.musicSetup?.close();
       this.musicSetup = null;
@@ -276,8 +284,11 @@ class PulsarPanel extends HTMLElement {
     dialog.showModal();
     return result;
   }
-  confirmDiscard() {
-    return this.confirm(this.t("discard_title"), this.t("discard_body"), this.t("discard"));
+  async confirmDiscard() {
+    const confirmed = await this.confirm(this.t("discard_title"), this.t("discard_body"), this.t("discard"));
+    // Опрос мог обновить профили, пока подтверждение закрывало редактор.
+    if (!confirmed && this.isConnected && this.speakers) this.render();
+    return confirmed;
   }
   async leave() {
     if (this.saving || this.returning || this.popPrompt) return false;
@@ -383,6 +394,7 @@ class PulsarPanel extends HTMLElement {
     drafts.delete(this.hass.connection);
     this.draft = saved.draft;
     if (this.musicSetup && saved.musicDialog) Object.assign(this.musicSetup, saved.musicDialog);
+    if (this.speakers) this.speakers.pendingDraft = saved.speakerDialog;
     this.changed();
   }
   profileAgents(agents) {
@@ -407,6 +419,11 @@ class PulsarPanel extends HTMLElement {
         this.restoreDraft();
         if (refreshEditor) this.refresh();
         this.musicSetup.load();
+        return;
+      case "speakers":
+        this.speakers = new SpeakerSetup(this);
+        this.restoreDraft();
+        this.speakers.load();
         return;
       case "voice":
         if (!this.voice.loading) this.voice.load();
@@ -546,6 +563,7 @@ class PulsarPanel extends HTMLElement {
       assistant_profile: { text: this.profileStatus(), issue: unavailable ? this.t("profile_unavailable") :
         disabled ? this.t("profile_assist_off") : null },
       music_setup: { text: this.t(!s.music_setup ? "music_not_configured" : s.music_setup.enabled ? "on" : "off") },
+      speakers: { text: this.t("home_speakers") },
     };
     for (const key of skills) {
       const field = key === "weather" ? "weather_entity" : "rates_sensor";
@@ -687,6 +705,7 @@ class PulsarPanel extends HTMLElement {
     const sections = this.sections();
     const root = this.view === "home" ? this.overview(sections) : el("section", "", "detail");
     if (this.musicSetup) this.musicSetup.render(root);
+    else if (this.speakers) this.speakers.render(root);
     else if (this.draft) editor(this, root);
     else if (this.view === "voice") this.voice.render(root);
     main.append(this.cards(sections), root);

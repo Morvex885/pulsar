@@ -18,6 +18,7 @@ from .music_mcp import (
 from .music_setup import group_status, speakers
 from .sentences import async_action
 from .settings import valid_music_uri
+from .speaker_api import SpeakerError
 
 PLAYLIST_LIMIT = 25
 
@@ -162,8 +163,39 @@ async def async_music_status(
     }
 
 
+def validate_profile_music(hass: HomeAssistant, music: dict) -> dict:
+    """Привязка к одной библиотеке; незаданные поля наследуются от дома."""
+    if not isinstance(music, dict):
+        raise SpeakerError("invalid")
+    slots = ("wave", "favorites", "default")
+    keys = {"server", "username", *slots, *(f"{slot}_server" for slot in slots)}
+    clean = {}
+    for key, value in music.items():
+        if key not in keys or (value is not None and not isinstance(value, str)):
+            raise SpeakerError("invalid")
+        if value and (value := value.strip()):
+            clean[key] = value
+    server = clean.get("server")
+    if server and not any(entry.entry_id == server and not entry.disabled_by
+                          for entry in loaded_servers(hass)):
+        raise SpeakerError("unavailable")
+    if (username := clean.get("username")) and (
+        not server or len(username) > 128 or not username.isprintable()
+    ):
+        raise SpeakerError("invalid")
+    for key in slots:
+        uri = clean.get(key)
+        owner = f"{key}_server"
+        if not uri or (key == "default" and uri in ("resume", "wave", "favorites")):
+            clean.pop(owner, None)
+        elif not valid_music_uri(uri) or not server or clean.get(owner) != server:
+            raise SpeakerError("invalid")
+    return clean
+
+
 async def async_music_playlists(
-    hass: HomeAssistant, server: str, search: str, offset: int, context: Context
+    hass: HomeAssistant, server: str, search: str, offset: int, context: Context,
+    *, username: str | None = None,
 ) -> dict:
     data = {
         "config_entry_id": server,
@@ -173,6 +205,8 @@ async def async_music_playlists(
     }
     if search := search.strip():
         data["search"] = search
+    if username is not None:
+        data["username"] = username
     response = await async_action(
         hass, "music_assistant", "get_library", data, context, response=True
     )

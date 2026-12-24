@@ -1,4 +1,8 @@
 pulsar_core::messages! {
+    speaker_unavailable(err: impl std::fmt::Display) {
+        Ru => "Распознавание голоса недоступно: {err}",
+        En => "Speaker identification unavailable: {err}"
+    }
     thinking_sound_error(err: impl std::fmt::Display) {
         Ru => "Звук ожидания: {err}",
         En => "Thinking sound: {err}"

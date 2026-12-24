@@ -2,12 +2,13 @@
 //! (controller.cpp "voice pipeline", "timers", on_command).
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
 use pulsar_bt::{BtAction, BtHandle, Playback};
 use pulsar_core::i18n::language;
 use pulsar_core::{ClockShot, UiState, now_ms};
-use pulsar_esphome::{AnnounceRequest, EventId, TimerEvent, TimerInfo, VaEvent};
+use pulsar_esphome::{AnnounceRequest, AnnounceRoute, EventId, TimerEvent, TimerInfo, VaEvent};
 use pulsar_lan::arbiter::Claim;
 use pulsar_media::{Channel, PlayState};
 use pulsar_sendspin::Transport;
@@ -29,12 +30,276 @@ pub(super) enum DialogFailure {
 enum PipelineStart {
     Button,
     Automatic,
+    Announcement {
+        route: AnnounceRoute,
+        question: Option<Question>,
+    },
     WakeWord,
     Arbitrated(String),
 }
 
+const QUESTION_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy)]
+enum QuestionPhase {
+    Armed(Instant),
+    Playing { seq: u64, route: AnnounceRoute },
+    Listening(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QuestionKind {
+    Plain,
+    Sample(u64, u64),
+    Verification,
+}
+
+impl QuestionKind {
+    fn is_sample(self) -> bool {
+        matches!(self, Self::Sample(..))
+    }
+}
+
+pub(super) struct Question {
+    client: u64,
+    token: String,
+    phase: QuestionPhase,
+    kind: QuestionKind,
+}
+
+impl Question {
+    fn valid_token(token: &str) -> bool {
+        token.len() == 32
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+
+    fn claim(
+        &mut self,
+        client: u64,
+        token: &str,
+        now: Instant,
+        seq: u64,
+        route: AnnounceRoute,
+    ) -> bool {
+        if self.client != client
+            || self.token != token
+            || !matches!(self.phase, QuestionPhase::Armed(until) if now < until)
+        {
+            return false;
+        }
+        self.phase = QuestionPhase::Playing { seq, route };
+        true
+    }
+
+    fn take_playing(question: &mut Option<Self>, seq: u64) -> Option<Self> {
+        match question.as_ref()?.phase {
+            QuestionPhase::Playing { seq: playing, .. } if playing == seq => question.take(),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SampleEvent {
+    Continue,
+    SpeechStart,
+    StopAudio,
+    Text(bool),
+    End,
+    Cancel,
+}
+
+impl SampleEvent {
+    fn from_voice(ev: VaEvent, text: &str, error: &str) -> Self {
+        match ev {
+            VaEvent::SttVadStart => Self::SpeechStart,
+            VaEvent::SttVadEnd => Self::StopAudio,
+            VaEvent::SttEnd if logic::stt_stop(text) => Self::Cancel,
+            VaEvent::SttEnd => Self::Text(!text.trim().is_empty()),
+            VaEvent::Error if error == "stt-no-text-recognized" => Self::Text(false),
+            VaEvent::RunEnd => Self::End,
+            VaEvent::Error
+            | VaEvent::IntentStart
+            | VaEvent::IntentProgress
+            | VaEvent::IntentEnd
+            | VaEvent::TtsStart
+            | VaEvent::TtsEnd
+            | VaEvent::TtsStreamStart
+            | VaEvent::TtsStreamEnd => Self::Cancel,
+            _ => Self::Continue,
+        }
+    }
+}
+
 impl Controller {
-    fn arbitration_on(&self) -> bool {
+    pub(super) fn question_busy(&self) -> bool {
+        self.question.as_ref().is_some_and(
+            |q| !matches!(q.phase, QuestionPhase::Armed(until) if Instant::now() >= until),
+        )
+    }
+
+    pub(super) fn open_question(
+        &mut self,
+        client: u64,
+        token: String,
+        kind: QuestionKind,
+    ) -> Result<(), &'static str> {
+        if !Question::valid_token(&token) {
+            return Err("invalid");
+        }
+        if (kind.is_sample() && !self.enroll_active) || self.verification_owns(client, &token) {
+            return Err("stale");
+        }
+        if (!kind.is_sample() && self.enroll_active)
+            || self.announcing
+            || self.arbitrating
+            || self.mic_muted()
+            || self.st.muted
+            || self.timer_ringing
+            || self.phase != Phase::Idle
+            || self.question_busy()
+        {
+            return Err("busy");
+        }
+        self.drop_verification();
+        self.question = Some(Question {
+            client,
+            token,
+            phase: QuestionPhase::Armed(Instant::now() + QUESTION_OPEN_TIMEOUT),
+            kind,
+        });
+        Ok(())
+    }
+
+    pub(super) fn cancel_question(&mut self, client: u64, token: &str) -> Result<(), &'static str> {
+        if !Question::valid_token(token) {
+            return Err("invalid");
+        }
+        let question = self
+            .question
+            .as_ref()
+            .filter(|q| q.client == client && q.token == token);
+        if self.sample_cancel_token(client, token) || question.is_some_and(|q| q.kind.is_sample()) {
+            self.cancel_enrollment(false);
+        } else if self.verification_owns(client, token) {
+            self.cancel_verification();
+        } else if let Some(q) = question {
+            if matches!(q.phase, QuestionPhase::Armed(_)) {
+                self.question = None;
+            } else {
+                self.discard_question();
+            }
+        }
+        Ok(())
+    }
+
+    fn claim_question_announce(&mut self, req: &AnnounceRequest) -> Option<bool> {
+        let Some(token) = req.question_token.as_deref() else {
+            return Some(false);
+        };
+        let client = req.route.client_id();
+        let mic_muted = self.mic_muted();
+        // Запоздавший или повторный маркер не владеет отдельным подтверждением.
+        let q = self.question.as_mut().filter(|q| {
+            q.client == client && q.token == token && matches!(q.phase, QuestionPhase::Armed(_))
+        })?;
+        if !req.start_conversation
+            || self.phase != Phase::Idle
+            || mic_muted
+            || self.st.muted
+            || self.arbitrating
+            || self.timer_ringing
+            || self.announcing
+            || self.enroll_active != q.kind.is_sample()
+            || !q.claim(
+                client,
+                token,
+                Instant::now(),
+                self.announce_seq + 1,
+                req.route,
+            )
+        {
+            let sample = q.kind.is_sample();
+            self.question = None;
+            self.api.voice_announce_finished(req.route, false);
+            if sample {
+                self.cancel_enrollment(false);
+            }
+            return None;
+        }
+        Some(true)
+    }
+
+    fn playing_question(&self) -> bool {
+        self.question.as_ref().is_some_and(
+            |q| matches!(q.phase, QuestionPhase::Playing { seq, .. } if seq == self.announce_seq),
+        )
+    }
+
+    fn listening_question(&self) -> bool {
+        self.question.as_ref().is_some_and(
+            |q| matches!(q.phase, QuestionPhase::Listening(dialog) if dialog == self.dialog),
+        )
+    }
+
+    fn listening_sample(&self) -> bool {
+        self.listening_question() && self.question.as_ref().is_some_and(|q| q.kind.is_sample())
+    }
+
+    fn verification_question(&self) -> bool {
+        self.question
+            .as_ref()
+            .is_some_and(|q| q.kind == QuestionKind::Verification)
+    }
+
+    pub(super) fn cancel_verification(&mut self) {
+        if self.verification_question() {
+            self.discard_question();
+        } else {
+            self.drop_verification();
+        }
+    }
+
+    // Запись уже инвалидирована. Чужой вопрос и чужое воспроизведение не трогаем.
+    pub(super) fn stop_recording_question(&mut self) {
+        if self.question.as_ref().is_some_and(|q| q.kind.is_sample()) {
+            self.discard_question();
+        }
+    }
+
+    pub(super) fn discard_question(&mut self) {
+        self.drop_verification();
+        let Some(q) = self.question.take() else {
+            return;
+        };
+        match q.phase {
+            QuestionPhase::Armed(_) => {
+                self.api.speaker_question_interrupted(q.client, q.token);
+            }
+            QuestionPhase::Playing { seq, route } => {
+                // Done прерванного объявления уже не владеет подтверждением.
+                self.api.voice_announce_finished(route, false);
+                if let Some(id) = self.pending.iter().find_map(|(&id, p)| {
+                    matches!(p, Pending::Announce { seq: pending, .. } if *pending == seq)
+                        .then_some(id)
+                }) {
+                    self.pending.remove(&id);
+                    self.player.stop_announce(id);
+                }
+                if seq == self.announce_seq {
+                    self.announce_seq += 1;
+                    self.announcing = false;
+                    self.end_announce();
+                }
+            }
+            QuestionPhase::Listening(dialog) if dialog == self.dialog => self.finish_interaction(),
+            _ => {}
+        }
+    }
+
+    pub(super) fn arbitration_on(&self) -> bool {
         self.st.nearest_answers && self.arbiter.ok()
     }
 
@@ -60,19 +325,55 @@ impl Controller {
                 self.closing_earcon = false;
                 self.update_duck();
             }
-            Pending::Announce { conv, seq } => {
-                // Exactly once per announcement, also when cut short.
-                self.api.voice_announce_finished(ok);
-                if seq == self.announce_seq {
+            Pending::Announce {
+                conv,
+                seq,
+                voice_run,
+                route,
+                question,
+            } => {
+                let current = seq == self.announce_seq;
+                let claimed = if question {
+                    Question::take_playing(&mut self.question, seq)
+                } else {
+                    None
+                };
+                let owed = !question || claimed.is_some();
+                if current {
                     self.announcing = false;
-                    if ok
-                        && conv
-                        && self.phase == Phase::Idle
-                        && !self.timer_ringing
-                        && !self.mic_muted()
-                    {
-                        self.start_pipeline(PipelineStart::Automatic, Vec::new());
+                }
+                // Вытесненный ответ тоже меняет dialog при завершении.
+                // Перехват ответа мог забрать только новый запуск Assist.
+                if owed
+                    && ok
+                    && conv
+                    && current
+                    && voice_run == self.voice_run
+                    && self.phase == Phase::Idle
+                    && !self.timer_ringing
+                    && !self.mic_muted()
+                    && (!question || !self.st.muted)
+                    && self.api.voice_subscribed()
+                {
+                    // Подтверждение объявления заменяет отчёт прошлого ответа,
+                    // иначе прежний AnnounceFinished завершит ожидание нового.
+                    self.tts_report_owed = false;
+                    self.start_pipeline(
+                        PipelineStart::Announcement {
+                            route,
+                            question: claimed,
+                        },
+                        Vec::new(),
+                    );
+                } else if owed {
+                    // Если HA ждал автоматический вопрос, без готового захвата
+                    // надо сразу отпустить перехват STT.
+                    self.api.voice_announce_finished(route, ok && !conv);
+                    if claimed.is_some_and(|q| q.kind.is_sample()) {
+                        self.cancel_enrollment(false);
                     }
+                }
+                if current {
                     self.end_announce();
                 }
                 self.resume_ring();
@@ -118,6 +419,9 @@ impl Controller {
         self.run.reset();
         self.followup = logic::Followup::default();
         self.tts_report_owed = false;
+        self.identity_reset(true);
+        self.cancel_enrollment(false);
+        self.discard_question();
         if matches!(self.phase, Phase::Listening | Phase::Processing) {
             self.finish_interaction();
         }
@@ -140,6 +444,13 @@ impl Controller {
                     .claim(&self.active_wake_word, level_db, true, false);
             }
             return self.stop_timer_ring();
+        }
+        if self.enroll_active {
+            return self.enroll_wake(level_db);
+        }
+        self.cancel_verification();
+        if self.playing_question() || self.listening_question() {
+            self.discard_question();
         }
         if matches!(self.phase, Phase::Listening | Phase::Processing) || self.arbitrating {
             return;
@@ -278,26 +589,72 @@ impl Controller {
 
     /// The only way into LISTENING (the watchdog bounds it).
     fn start_pipeline(&mut self, start: PipelineStart, preroll: Vec<i16>) {
+        let (announce, question, explicit, phrase) = match start {
+            PipelineStart::Announcement { route, question } => {
+                (Some(route), question, false, String::new())
+            }
+            PipelineStart::WakeWord => (
+                None,
+                None,
+                true,
+                logic::wake_word_phrase(&self.active_wake_word).to_owned(),
+            ),
+            PipelineStart::Arbitrated(phrase) => (None, None, true, phrase),
+            PipelineStart::Button => (None, None, true, String::new()),
+            PipelineStart::Automatic => (None, None, false, String::new()),
+        };
+        let kind = question.as_ref().map_or(QuestionKind::Plain, |q| q.kind);
         if self.mic_muted() {
             return;
         }
-        // The button, a continued conversation or HA's start_conversation win.
+        // Любой запуск, кроме принятого вопроса для этого образца, вытесняет запись.
         self.cancel_arbitration();
         self.timers.cancel(Tk::FollowupWait);
+        if !kind.is_sample() {
+            self.cancel_enrollment(false);
+        }
+        self.identity_reset(kind != QuestionKind::Verification);
         if !self.api.voice_subscribed() {
-            warn!("{}", messages::wake_without_subscription(language()));
-            self.show_ui(UiState::Error);
-            self.timers.set(Tk::UiAfterNotSubscribed, 1500);
+            if let Some(route) = announce {
+                self.api.voice_announce_finished(route, false);
+                self.cancel_enrollment(false);
+            } else {
+                warn!("{}", messages::wake_without_subscription(language()));
+                self.show_ui(UiState::Error);
+                self.timers.set(Tk::UiAfterNotSubscribed, 1500);
+            }
             return;
         }
         self.stop_thinking_sound();
-        self.thinking.begin_request(self.st.thinking_sound);
-        let explicit = !matches!(start, PipelineStart::Automatic);
-        let phrase = match start {
-            PipelineStart::WakeWord => logic::wake_word_phrase(&self.active_wake_word).to_owned(),
-            PipelineStart::Arbitrated(phrase) => phrase,
-            PipelineStart::Button | PipelineStart::Automatic => String::new(),
-        };
+        let is_question = question.is_some();
+        if let Some((route, mut q)) = announce.zip(question) {
+            let dialog = self.dialog + 1;
+            let started = match kind {
+                QuestionKind::Sample(generation, attempt) => {
+                    // После запуска токен нужен даже после очистки вопроса в RUN_END.
+                    self.start_sample(generation, attempt, std::mem::take(&mut q.token), dialog)
+                }
+                QuestionKind::Verification => {
+                    self.start_verification(q.client, std::mem::take(&mut q.token), dialog)
+                }
+                QuestionKind::Plain => {
+                    self.mic.reset_voice();
+                    true
+                }
+            };
+            if !started {
+                self.api.voice_announce_finished(route, false);
+                self.cancel_enrollment(false);
+                return;
+            }
+            q.phase = QuestionPhase::Listening(dialog);
+            self.question = Some(q);
+        } else {
+            self.discard_question();
+        }
+        if kind == QuestionKind::Plain {
+            self.thinking.begin_request(self.st.thinking_sound);
+        }
         info!("{}", messages::voice_start(language(), &phrase));
         self.commands_blocked_until_ms = 0;
         self.phase = Phase::Listening;
@@ -313,13 +670,17 @@ impl Controller {
         self.update_duck();
         // Автоматическое приглашение не должно обрывать объявление или сигнал завершения:
         // ошибка старого run может прийти раньше уже поставленного в очередь Done объявления.
-        let wake_sound =
-            self.st.wake_sound && (explicit || !self.announcing && !self.closing_earcon);
+        self.speaker_hold = None;
+        // У вопроса знакомства сигнал уже прозвучал после подсказки
+        // и до открытия микрофона, независимо от пользовательской настройки.
+        let wake_sound = !is_question
+            && self.st.wake_sound
+            && (explicit || !self.announcing && !self.closing_earcon);
         match logic::wake_cue(explicit, wake_sound) {
             logic::WakeCue::Keep => {}
             logic::WakeCue::Sound => {
                 let sound = format!("{SOUNDS}{}", self.model.wake_sound);
-                self.player.play(Channel::Announce, vec![sound]);
+                self.speaker_hold = Some(self.player.play(Channel::Announce, vec![sound]));
             }
             logic::WakeCue::Cut => self.player.stop(Channel::Announce),
         }
@@ -327,9 +688,14 @@ impl Controller {
         // the new dialog's listening state.
         self.send_tts_report(false);
         // A failed send comes back as VoiceStartFailed / VoiceAudioOverflow of this run.
-        self.voice_run = self.api.voice_request_start(phrase);
-        // HA drops audio queued before the start and queues what follows it on the same
-        // connection.
+        self.voice_run = match announce {
+            Some(route) => self.api.voice_request_start_after(route),
+            None => self.api.voice_request_start(phrase),
+        };
+        if kind == QuestionKind::Plain {
+            self.speaker_begin(&preroll);
+        }
+        // Для вопроса нет pre-roll; HA принимает только звук после запроса запуска.
         for chunk in preroll.chunks(512) {
             self.api.voice_send_audio(chunk.to_vec());
         }
@@ -353,9 +719,19 @@ impl Controller {
         if ev != VaEvent::IntentProgress {
             info!("{}", messages::voice_event(language(), code));
         }
+        let replaced = ev == VaEvent::RunStart && !self.run.awaiting_run_start;
         if !self.run.accept(ev) {
             debug!("{}", messages::voice_replaced_event(language(), code));
             return;
+        }
+        if replaced && self.sample_pending() {
+            // Запись относится к прежнему run: не посылать stop новому.
+            self.stop_sent = true;
+            return self.cancel_enrollment(false);
+        }
+        if replaced && (self.verification_question() || self.verification.is_some()) {
+            self.stop_sent = true;
+            return self.cancel_verification();
         }
         if self.phase == Phase::Idle {
             // The run of a dialog that already ended; it is being stopped. A TTS_START that got
@@ -367,8 +743,15 @@ impl Controller {
             debug!("{}", messages::voice_late_event(language(), code));
             return;
         }
+        if self.listening_sample() {
+            return self.on_sample_event(ev, get("text"), get("code"), get("message"));
+        }
+        if self.listening_question() && self.verification_question() {
+            return self.on_verification_event(ev, get("text"), get("code"));
+        }
         self.followup
             .on_event(ev, get("continue_conversation") == "1");
+        self.identity_event(ev, get("text"));
         match ev {
             VaEvent::RunStart => {
                 self.tts_url = get("url").to_owned();
@@ -381,7 +764,9 @@ impl Controller {
                     self.timers.set(Tk::FollowupWait, ms);
                 }
             }
-            VaEvent::SttVadStart => self.timers.cancel(Tk::FollowupWait),
+            VaEvent::SttVadStart => {
+                self.timers.cancel(Tk::FollowupWait);
+            }
             VaEvent::SttVadEnd | VaEvent::SttEnd => {
                 if ev == VaEvent::SttEnd
                     && matches!(self.phase, Phase::Listening | Phase::Processing)
@@ -474,6 +859,81 @@ impl Controller {
             }
             // Any other type, including one newer than this build, only re-arms the watchdog.
             _ => {}
+        }
+        self.arm_watchdog();
+    }
+
+    fn on_sample_event(&mut self, ev: VaEvent, text: &str, error: &str, message: &str) {
+        match SampleEvent::from_voice(ev, text, error) {
+            SampleEvent::SpeechStart => {
+                if self.phase == Phase::Listening
+                    && let Some(s) = &mut self.speaker
+                {
+                    s.speech_start();
+                }
+            }
+            SampleEvent::StopAudio => {
+                self.stop_streaming();
+                self.update_ui();
+            }
+            SampleEvent::Text(valid) => {
+                self.stop_streaming();
+                self.sample_stt(valid);
+                self.update_ui();
+            }
+            SampleEvent::End => {
+                self.stop_streaming();
+                // RUN_END уже принят RunBinding, поэтому очистка не посылает HA новый stop.
+                // Саму попытку может завершить решение HA после смены dialog.
+                if self.sample_run_end() {
+                    self.finish_interaction();
+                }
+                return;
+            }
+            SampleEvent::Cancel => {
+                match ev {
+                    VaEvent::SttEnd => info!("{}", messages::voice_stt_stop(language())),
+                    VaEvent::Error => {
+                        warn!("{}", messages::pipeline_failed(language(), error, message));
+                    }
+                    _ => {}
+                }
+                return self.cancel_enrollment(false);
+            }
+            SampleEvent::Continue => {}
+        }
+        self.arm_watchdog();
+    }
+
+    fn on_verification_event(&mut self, ev: VaEvent, text: &str, error: &str) {
+        if matches!(ev, VaEvent::WakeWordStart | VaEvent::WakeWordEnd) {
+            return self.cancel_verification();
+        }
+        match SampleEvent::from_voice(ev, text, error) {
+            SampleEvent::SpeechStart => {
+                if self.phase == Phase::Listening
+                    && let Some(s) = &mut self.speaker
+                {
+                    s.speech_start();
+                }
+            }
+            SampleEvent::StopAudio => {
+                self.stop_streaming();
+                self.update_ui();
+            }
+            SampleEvent::Text(true) => {
+                self.stop_streaming();
+                if !self.verification_stt() {
+                    return self.cancel_verification();
+                }
+                self.update_ui();
+            }
+            SampleEvent::End => {
+                self.stop_streaming();
+                return self.verification_run_end();
+            }
+            SampleEvent::Text(false) | SampleEvent::Cancel => return self.cancel_verification(),
+            SampleEvent::Continue => {}
         }
         self.arm_watchdog();
     }
@@ -573,6 +1033,11 @@ impl Controller {
     }
 
     fn end_interaction(&mut self, keep_numbers: bool) {
+        if self.listening_question() {
+            self.question = None;
+        }
+        self.drop_unfinished_verification();
+        self.identity_reset(false);
         self.stop_thinking_sound();
         self.timers.cancel(Tk::FollowupWait);
         // The dialog may end before its run does (answer cut short, cancel, timeout): stop the
@@ -613,6 +1078,12 @@ impl Controller {
                 DialogFailure::SlowNetwork => messages::pipeline_slow_network(language()),
             }
         );
+        if self.listening_sample() {
+            return self.cancel_enrollment(false);
+        }
+        if self.verification_question() {
+            return self.cancel_verification();
+        }
         self.error_shown = true;
         self.show_ui(UiState::Error);
         self.finish_interaction();
@@ -650,6 +1121,10 @@ impl Controller {
     /// completion then only reports to HA); the dialog of an interrupted answer is ended or
     /// replaced by the caller, otherwise by the TTS completion.
     pub(super) fn interrupt_speech(&mut self) {
+        if self.playing_question() {
+            self.cancel_enrollment(false);
+            self.discard_question();
+        }
         self.player.stop(Channel::Announce);
         if self.announcing {
             self.announcing = false;
@@ -671,7 +1146,7 @@ impl Controller {
             self.st.wake_sound,
             self.announcing,
             self.timer_ringing,
-            self.closing_earcon,
+            self.closing_earcon || self.enroll_active,
         ) {
             self.play_closing_earcon(format!("{SOUNDS}{}", self.model.cancel_sound));
         }
@@ -692,6 +1167,18 @@ impl Controller {
         if self.timer_ringing {
             return self.stop_timer_ring();
         }
+        if self.enroll_active {
+            self.cancel_enrollment(false);
+            return;
+        }
+        if self.question_busy() || self.verification.is_some() {
+            return self.discard_question();
+        }
+        if self.sendspin_pairing_prompt
+            && let Some(ss) = &self.sendspin
+        {
+            return ss.confirm_pairing_window();
+        }
         if matches!(self.phase, Phase::Listening | Phase::Processing) {
             return self.cancel_dialog();
         }
@@ -709,6 +1196,13 @@ impl Controller {
     /// async_internal_announce), so a dialog still active here is either ending (its RUN_END or
     /// the watchdog follows) or was started by HA after the announcement.
     pub(super) fn on_announce(&mut self, req: AnnounceRequest) {
+        let Some(question) = self.claim_question_announce(&req) else {
+            return;
+        };
+        if !question {
+            self.cancel_enrollment(false);
+            self.discard_question();
+        }
         if self.phase == Phase::Idle {
             info!("{}", messages::announce(language(), &req.text));
         } else {
@@ -717,22 +1211,31 @@ impl Controller {
                 messages::announce_during_dialog(language(), &req.text)
             );
         }
-        let mut urls = Vec::with_capacity(2);
+        let mut urls = Vec::with_capacity(
+            1 + usize::from(question) + usize::from(!req.preannounce_media_id.is_empty()),
+        );
         if !req.preannounce_media_id.is_empty() {
             urls.push(req.preannounce_media_id);
         }
         urls.push(req.media_id);
+        if question {
+            urls.push(format!("{SOUNDS}{}", self.model.wake_sound));
+        }
         self.announcing = true;
         self.announce_seq += 1;
         let seq = self.announce_seq;
         self.update_duck();
         self.update_ui();
         self.publish_media();
-        self.play_announce(
-            urls,
+        let id = self.player.play(Channel::Announce, urls);
+        self.pending.insert(
+            id,
             Pending::Announce {
                 conv: req.start_conversation,
                 seq,
+                voice_run: self.voice_run,
+                route: req.route,
+                question,
             },
         );
     }
@@ -824,6 +1327,8 @@ impl Controller {
         if !self.timer_ringing {
             return;
         }
+        self.cancel_enrollment(false);
+        self.discard_question();
         if now_ms() - self.timer_ring_started_ms > TIMER_RING_MAX_MS {
             return self.stop_timer_ring();
         }
@@ -939,9 +1444,22 @@ impl Controller {
         if self.mic_muted() || word.is_empty() {
             return;
         }
-        let now = now_ms();
         let command = logic::command_of(word)
             .filter(|c| !matches!(c, VoiceCommand::Bluetooth(_)) || self.bt.is_some());
+        if self.enroll_active {
+            // Во время образца только «стоп» и «хватит» относятся к записи.
+            // Отмена не трогает ни музыку, ни посторонние объявления.
+            if matches!(command, Some(VoiceCommand::Stop)) {
+                self.cancel_enrollment(false);
+            }
+            return;
+        }
+        if matches!(command, Some(VoiceCommand::Stop))
+            && (self.question_busy() || self.verification.is_some())
+        {
+            return self.discard_question();
+        }
+        let now = now_ms();
         if command.is_none() && self.bt.is_none() {
             return;
         }
@@ -1068,6 +1586,74 @@ impl Controller {
         } else if self.music_pause() {
             // «стоп» = пауза, как в стоке; см. docs/voice.md, «Командный спотер».
             self.clock.play(ClockShot::Pause);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn question_playback_consumes_only_its_own_token_and_completion() {
+        let now = Instant::now();
+        let route = AnnounceRoute::default();
+        let make = |token: &str, attempt| Question {
+            client: 42,
+            token: token.to_owned(),
+            phase: QuestionPhase::Armed(now + QUESTION_OPEN_TIMEOUT),
+            kind: QuestionKind::Sample(11, attempt),
+        };
+        let mut q = Some(make("old", 1));
+        let old = q.as_mut().unwrap();
+        assert!(!old.claim(41, "old", now, 1, route));
+        assert!(!old.claim(42, "other", now, 1, route));
+        assert!(!old.claim(42, "old", now + QUESTION_OPEN_TIMEOUT, 1, route));
+        assert!(old.claim(42, "old", now, 1, route));
+        assert!(!old.claim(42, "old", now, 1, route));
+
+        // Прерывание забирает право на подтверждение до прихода Done.
+        assert!(Question::take_playing(&mut q, 1).is_some());
+        q = Some(make("new", 2));
+        let new = q.as_mut().unwrap();
+        assert!(!new.claim(42, "old", now, 2, route));
+        assert!(new.claim(42, "new", now, 2, route));
+        assert!(Question::take_playing(&mut q, 1).is_none());
+        let new = Question::take_playing(&mut q, 2).unwrap();
+        assert_eq!(new.kind, QuestionKind::Sample(11, 2));
+    }
+
+    #[test]
+    fn sample_vad_end_stops_only_audio_and_stt_stop_still_cancels() {
+        assert_eq!(
+            SampleEvent::from_voice(VaEvent::SttVadEnd, "", ""),
+            SampleEvent::StopAudio
+        );
+        assert_eq!(
+            SampleEvent::from_voice(VaEvent::SttEnd, "Стоп!", ""),
+            SampleEvent::Cancel
+        );
+        assert_eq!(
+            SampleEvent::from_voice(VaEvent::SttEnd, "Транскрипция с ошибкой", ""),
+            SampleEvent::Text(true)
+        );
+    }
+
+    #[test]
+    fn sample_silence_is_distinct_from_stt_failure_or_a_non_stt_pipeline() {
+        assert_eq!(
+            SampleEvent::from_voice(VaEvent::SttEnd, " \t", ""),
+            SampleEvent::Text(false)
+        );
+        assert_eq!(
+            SampleEvent::from_voice(VaEvent::Error, "", "stt-no-text-recognized"),
+            SampleEvent::Text(false)
+        );
+        for ev in [VaEvent::Error, VaEvent::IntentStart, VaEvent::TtsStart] {
+            assert_eq!(
+                SampleEvent::from_voice(ev, "", "stt-stream-failed"),
+                SampleEvent::Cancel
+            );
         }
     }
 }

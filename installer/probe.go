@@ -92,6 +92,7 @@ func hasZigbee(code string) bool { return code == "cucumber" }
 type station struct {
 	serial, arch, code string
 	zigbee             bool
+	firstInstall       bool
 }
 
 // found: installable stations, in the order printed by probe.
@@ -174,6 +175,7 @@ func probe(s string, ours bool) {
 		skip(tr("station_unsupported_abi", name))
 		return
 	}
+	st := station{serial: s, arch: arch, code: code, zigbee: hasZigbee(code)}
 	var state string
 	if _, err := sh(s, "pidof pulsar >/dev/null"); err == nil {
 		state = tr("satellite_running")
@@ -181,8 +183,9 @@ func probe(s string, ours bool) {
 		state = tr("satellite_not_running")
 	} else {
 		state = tr("stock_yandex")
+		st.firstInstall = true
 	}
-	found = append(found, station{serial: s, arch: arch, code: code, zigbee: hasZigbee(code)})
+	found = append(found, st)
 	note := ""
 	if arch != abis(code)[0] {
 		note = tr("station_build_note", arch)

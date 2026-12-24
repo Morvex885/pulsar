@@ -37,6 +37,7 @@
   "init_write_failed": "%[1]s: writing %[2]s failed:\n%[3]s",
   "init_written": "Wrote %[1]s:",
   "input_error": "Cannot read input: %[1]v",
+  "integration_hint": "\nAdd the speaker to Home Assistant via ESPHome (port 6053).\nFor voice profiles, music control, weather forecasts and exchange rates,\nset up the Pulsar integration once for all speakers (Home Assistant 2026.12.2+).\nhttps://github.com/Morvex885/pulsar/blob/main/README.en.md#pulsar-integration",
   "invalid_language_option": "Specify --lang only once with one of these language codes: %[1]s",
   "looking_for_stations": "== looking for stations",
   "looking_via_mdns": "Looking for stations via mDNS...",

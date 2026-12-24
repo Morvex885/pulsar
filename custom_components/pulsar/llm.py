@@ -2,6 +2,8 @@
 
 import json
 
+import probatio as p
+
 from homeassistant.components import conversation
 from homeassistant.components.homeassistant.exposed_entities import async_should_expose
 from homeassistant.components.llm import LLMTools
@@ -18,6 +20,49 @@ from .music_setup import resolve_player
 from .sentences import async_can_read
 from .settings import assistant_profile_defaults, profile_device
 from .skill_tools import _loaded, available_tools, instructions
+from .speaker_api import current_profile, stations
+
+
+def _consent(hass):
+    if (entry := _loaded(hass)) and (speakers := entry.runtime_data.get("speakers")):
+        if speakers.llm_enabled:
+            return speakers
+    return None
+
+
+class CurrentSpeaker(llm.Tool):
+    integration = DOMAIN
+    name = "pulsar__current_speaker"
+    parameters = p.Schema({})
+    annotations = llm.ToolAnnotations(
+        read_only=True, destructive=False, idempotent=True, open_world=False
+    )
+
+    def __init__(self, speakers, description):
+        self._speakers = speakers
+        self.description = description
+
+    async def async_call(self, hass, tool_input, llm_context):
+        denied = llm.ToolResult(data={"error": "not_available"}, error=True)
+        if (
+            _consent(hass) is not self._speakers
+            or llm_context.assistant != conversation.DOMAIN
+            or tool_input.tool_args
+        ):
+            return denied
+        device, context = llm_context.device_id, llm_context.context
+        station = stations(hass).get(device)
+        if not station or not context:
+            return llm.ToolResult(data={"name": None})
+        satellite = station["satellite_id"]
+        if not await async_can_read(hass, context, satellite):
+            return denied
+        profile = await current_profile(hass, satellite, device, context)
+        if _consent(hass) is not self._speakers:
+            return denied
+        if profile and self._speakers.allows(profile["profile_id"], device, satellite):
+            return llm.ToolResult(data={"name": profile["name"]})
+        return llm.ToolResult(data={"name": None})
 
 
 def music_prompt(
@@ -150,6 +195,10 @@ def async_get_tools(
     skills = available_tools(hass, llm_context.assistant)
     tools: list[llm.Tool] = list(skills)
     prompts = [music.prompt if music else None, instructions(skills, language)]
+    if llm_context.assistant == conversation.DOMAIN and (speakers := _consent(hass)):
+        instruction = PACKS[language].PROMPTS["speaker"]
+        tools.append(CurrentSpeaker(speakers, instruction))
+        prompts.append(instruction)
     if mode := _profile_mode(hass, llm_context):
         prompts.append(_profile_text(
             language, voice=mode == "voice", operations={tool.operation for tool in skills}

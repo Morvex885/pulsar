@@ -24,6 +24,23 @@ use crate::version::VERSION;
 
 impl Controller {
     pub(super) fn on_api(&mut self, ev: ApiEvent) {
+        // Уже распознанный «Стоп» должен опередить подтверждение образца и Done.
+        // Для отключения микрофона и других команд API приоритет над PCM сохраняется.
+        if self.sample_pending()
+            && matches!(
+                ev,
+                ApiEvent::SpeakerRequest { .. } | ApiEvent::VoiceEvent { .. }
+            )
+        {
+            let pending = self.rx.frontend.as_ref().map_or(0, |rx| rx.len());
+            for _ in 0..pending {
+                let Some(event) = self.rx.frontend.as_mut().and_then(|rx| rx.try_recv().ok())
+                else {
+                    break;
+                };
+                self.on_frontend(event);
+            }
+        }
         match ev {
             ApiEvent::ClientConnected { client_info } => self.on_client_connected(&client_info),
             ApiEvent::ClientDisconnected => {
@@ -31,6 +48,19 @@ impl Controller {
                 self.voice_link_lost();
             }
             ApiEvent::VoiceSubscribed(s) => self.on_voice_subscribed(s),
+            ApiEvent::SpeakerRequest {
+                client,
+                call_id,
+                encrypted,
+                payload,
+            } => self.speaker_request(
+                pulsar_audio::speaker::Ticket {
+                    client,
+                    call_id,
+                    encrypted,
+                },
+                &payload,
+            ),
             ApiEvent::VoiceEvent { event, data } => self.on_voice_event(event, &data),
             ApiEvent::Announce(req) => self.on_announce(req),
             ApiEvent::Timer(t) => self.on_timer_event(t),
@@ -162,10 +192,7 @@ impl Controller {
                 self.st.mic_muted =
                     logic::sw_mute_after_switch(state, self.st.mic_muted, self.hw_mic_muted);
                 if !state {
-                    self.cancel_arbitration();
-                    if self.phase == logic::Phase::Listening {
-                        self.finish_interaction();
-                    }
+                    self.cut_microphone();
                 }
                 self.update_detection();
                 self.update_ui();
@@ -466,10 +493,12 @@ impl Controller {
             warn!("{}", messages::wake_model_failed(language(), &id));
         }
         let (request, changed) = self.wake_switch.report(&mut self.st, req, &id, ok);
+        if self.active_wake_word != id {
+            self.active_wake_word.clone_from(&id);
+        }
         if changed {
             self.wake_word_changed(&id);
         }
-        self.active_wake_word.clone_from(&id);
         let recovered = if self
             .unlisted_wake_word
             .as_ref()
@@ -491,6 +520,17 @@ impl Controller {
         self.persist();
     }
 
+    fn cut_microphone(&mut self) {
+        // Отключённый микрофон не должен ни завершать образец, ни публиковать совпадение.
+        self.cancel_arbitration();
+        self.cancel_enrollment(false);
+        self.discard_question();
+        self.identity_reset(true);
+        if self.phase == logic::Phase::Listening {
+            self.finish_interaction();
+        }
+    }
+
     // ---------------- buttons, sensors, Zigbee ----------------
 
     pub(super) fn on_input(&mut self, ev: InputEvent) {
@@ -498,10 +538,10 @@ impl Controller {
             InputEvent::BluetoothPairing => self.set_bluetooth(true),
             InputEvent::PlayPause => self.bluetooth_play_pause_button(),
             InputEvent::Mute(m) | InputEvent::MuteSync(m) => {
-                if m {
-                    self.cancel_arbitration();
-                }
                 self.hw_mic_muted = m;
+                if m {
+                    self.cut_microphone();
+                }
                 info!("{}", messages::hardware_mic_mute(language(), u8::from(m)));
                 self.api.publish_binary_sensor(BinarySensorId::HwMicMute, m);
                 let sw_muted = logic::sw_mute_after_hw_event(self.st.mic_muted, ev);
@@ -512,9 +552,6 @@ impl Controller {
                     self.persist();
                 }
                 self.publish_microphones();
-                if m && self.phase == logic::Phase::Listening {
-                    self.finish_interaction();
-                }
                 self.update_detection();
                 self.update_ui();
             }
@@ -530,10 +567,7 @@ impl Controller {
                 );
                 self.st.mic_muted = muted;
                 if muted {
-                    self.cancel_arbitration();
-                    if self.phase == logic::Phase::Listening {
-                        self.finish_interaction();
-                    }
+                    self.cut_microphone();
                 }
                 self.update_detection();
                 self.update_ui();
@@ -552,11 +586,6 @@ impl Controller {
                 );
                 if p == Press::Long {
                     return; // exposed to HA automations only
-                }
-                if self.sendspin_pairing_prompt
-                    && let Some(ss) = &self.sendspin
-                {
-                    return ss.confirm_pairing_window();
                 }
                 self.action_button();
             }
@@ -714,6 +743,7 @@ impl Controller {
             self.sendspin_streaming(),
             self.bt.as_ref().is_some_and(|bt| bt.playing()),
             self.zigbee_flashing(),
+            self.enroll_active || self.question_busy(),
         )
     }
 

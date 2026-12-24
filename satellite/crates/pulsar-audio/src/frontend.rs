@@ -184,6 +184,11 @@ impl FrontendHandle {
         self.inner.shared.set_detection(on);
     }
 
+    /// Сбрасывает буферы и события предыдущего захвата, не меняя состояние микрофонов.
+    pub fn reset_voice(&self) {
+        self.inner.shared.reset_voice();
+    }
+
     /// Устаревший Wake нужно сбросить вместе с удержанием потока, которое он открыл.
     pub fn discard_stale_voice(&self, event: &FrontendEvent) -> bool {
         self.inner.shared.discard_stale_voice(event)
@@ -314,6 +319,10 @@ impl Shared {
         let _ = self.voice_epoch.try_update(Relaxed, Relaxed, |v| {
             (VoiceEpoch(v).enabled() != on).then(|| v.wrapping_add(1))
         });
+    }
+
+    fn reset_voice(&self) {
+        self.voice_epoch.fetch_add(2, Relaxed);
     }
 
     fn voice_epoch(&self) -> VoiceEpoch {
@@ -563,7 +572,7 @@ fn capture(model: &'static Model, period: usize, shared: &Shared, pipe: &Pipe) {
         };
         let epoch = shared.voice_epoch();
         if epoch != capture_epoch && epoch.enabled() {
-            // Буфер ALSA ещё может хранить кадры, записанные до снятия блокировки.
+            // Буфер ALSA ещё может хранить кадры предыдущего захвата или выключенных микрофонов.
             if let Err(e) = p.drop_frames().and_then(|()| p.prepare()) {
                 warn!(
                     "{}",
@@ -1188,6 +1197,44 @@ mod tests {
         assert!(!shared.discard_stale_voice(&FrontendEvent::Audio {
             epoch: resumed,
             pcm,
+        }));
+    }
+
+    #[test]
+    fn ending_a_sample_drops_buffered_audio_and_wake_preroll() {
+        let shared = Shared::new(true);
+        let sample = shared.voice_epoch();
+        let mut fifo = Fifo::new(1, 2, 8);
+        let mut ring = PrerollRing::new(3, 2);
+        fifo.push_captured(&[10, 11], sample);
+        ring.start_epoch(sample);
+        ring.push(&[0.5, 0.75], 1.0).unwrap();
+        shared.wake_pending.fetch_add(1, Relaxed);
+        let wake = FrontendEvent::Wake {
+            epoch: sample,
+            phrase: "Алиса".to_owned(),
+            level_db: -20.0,
+            preroll: ring.tail(2),
+        };
+
+        shared.reset_voice();
+        assert!(shared.discard_stale_voice(&wake));
+        assert_eq!(shared.wake_pending.load(Acquire), 0);
+        assert!(shared.discard_stale_voice(&FrontendEvent::Audio {
+            epoch: sample,
+            pcm: vec![10, 11],
+        }));
+
+        let next = shared.voice_epoch();
+        fifo.push_captured(&[30, 31], next);
+        let mut pcm = [0; 2];
+        assert!(fifo.take_chunk(&mut pcm));
+        assert_eq!(pcm, [30, 31]);
+        ring.start_epoch(next);
+        assert!(ring.tail(2).is_empty());
+        assert!(!shared.discard_stale_voice(&FrontendEvent::Audio {
+            epoch: next,
+            pcm: pcm.to_vec(),
         }));
     }
 

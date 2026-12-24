@@ -21,7 +21,7 @@ func TestInstallerCatalogs(t *testing.T) {
 	// Контракт аргументов: s — строка, v — ошибка, d — число. Порядок вывода задаёт каталог.
 	groups := map[string]string{
 		"": `adb_install adb_start_failed adb_unusable autostart_summary build_start choose_stations
-			close_console daemon_identical health_marker_missing looking_for_stations looking_via_mdns
+			close_console daemon_identical health_marker_missing integration_hint looking_for_stations looking_via_mdns
 			meta_push_corrupted meta_stage_failed no_default_route no_stations not_yandex_station
 			nothing_to_do pass_station_address payload_missing rollback_prompt rollback_retry rootfs_invalid_df rootfs_missing_mount
 			rootfs_writable satellite_not_running satellite_running shell_no_status stock_yandex
@@ -153,6 +153,68 @@ func TestChooseStations(t *testing.T) {
 	for _, answer := range []string{"0", "+1", "4", "al"} {
 		if chosen, err := chooseStations(answer, stations); err == nil {
 			t.Errorf("invalid selection %q accepted: %v", answer, chosen)
+		}
+	}
+}
+
+func TestIntegrationHint(t *testing.T) {
+	fresh := station{serial: "first", firstInstall: true}
+	update := station{serial: "second"}
+	for lang, url := range map[string]string{
+		"ru": "https://github.com/Morvex885/pulsar#интеграция-pulsar",
+		"en": "https://github.com/Morvex885/pulsar/blob/main/README.en.md#pulsar-integration",
+	} {
+		for _, tc := range []struct {
+			name     string
+			chosen   []station
+			noEnable bool
+			hint     bool
+			status   int
+			note     string
+		}{
+			{name: "two-new", chosen: []station{fresh, {serial: "second", firstInstall: true}}, hint: true},
+			{name: "mixed", chosen: []station{update, fresh}, hint: true},
+			{name: "updates", chosen: []station{update}},
+			{name: "no-enable", chosen: []station{fresh}, noEnable: true},
+			{name: "error", chosen: []station{fresh, update}, status: 1},
+			{name: "lost", chosen: []station{fresh, update}, status: 1, note: "autostart lost"},
+			{name: "retained", chosen: []station{fresh, update}, hint: true, note: "old hook retained"},
+		} {
+			t.Run(lang+"/"+tc.name, func(t *testing.T) {
+				out, err := os.CreateTemp(t.TempDir(), "stdout")
+				if err != nil {
+					t.Fatal(err)
+				}
+				oldOut, oldOpts, oldLang := os.Stdout, opts, installerLanguage
+				t.Cleanup(func() { os.Stdout, opts, installerLanguage = oldOut, oldOpts, oldLang })
+				os.Stdout, opts, installerLanguage = out, options{noEnable: tc.noEnable}, lang
+				status := installSelected(tc.chosen, func(st station) (bool, string, bool) {
+					if st == update {
+						return tc.name != "error", tc.note, tc.name == "lost"
+					}
+					return true, "", false
+				})
+				if err := out.Close(); err != nil {
+					t.Fatal(err)
+				}
+				data, err := os.ReadFile(out.Name())
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := ""
+				if tc.hint {
+					want = tr("integration_hint") + "\n"
+					if !strings.HasSuffix(want, url+"\n") || !strings.Contains(want, "6053") {
+						t.Errorf("wrong connection instructions: %q", want)
+					}
+				}
+				if tc.note != "" {
+					want += tr("autostart_summary") + "\nsecond: " + tc.note + "\n"
+				}
+				if status != tc.status || string(data) != want {
+					t.Errorf("status=%d, output=%q; want %d, %q", status, data, tc.status, want)
+				}
+			})
 		}
 	}
 }

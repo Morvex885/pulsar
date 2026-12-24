@@ -47,6 +47,7 @@ fn selftest(compilation_time: &str) -> (DeviceIdentity, ApiConfig) {
         has_lux: true,
         has_hw_mic_mute: true,
         has_buttons: true,
+        has_speaker_id: false,
         has_auto_brightness: true,
         key_path: None,
     };
@@ -211,7 +212,8 @@ async fn drain(p: &mut Peer, rx: &mut UnboundedReceiver<ApiEvent>) -> Vec<ApiEve
 async fn commands_are_validated_like_cxx() {
     local()
         .run_until(async {
-            let (id, cfg) = selftest("now");
+            let (id, mut cfg) = selftest("now");
+            cfg.has_speaker_id = true;
             let (h, mut rx, port) = start_with(id, cfg);
             let mut p = Peer::connect(port).await;
             p.hello("HA").await;
@@ -439,6 +441,11 @@ async fn commands_are_validated_like_cxx() {
                 action(key::ACTION_CLOCK_FACE, &[s(""), (None, None, Some(0))]),
             )
             .await;
+            // Старые публичные действия не работают даже с поддержкой профилей.
+            for k in [56, 57] {
+                c.send(msg::EXECUTE_SERVICE_REQ, action(k, &[s("Мама")]))
+                    .await;
+            }
             c.send(
                 msg::EXECUTE_SERVICE_REQ,
                 action(
@@ -476,6 +483,12 @@ async fn commands_are_validated_like_cxx() {
             )
             .await;
             c.send(msg::EXECUTE_SERVICE_REQ, action(999, &[s("a"), s("b")]))
+                .await;
+            // Сохранённые в HA кнопки и поле имени больше не управляют профилями.
+            for k in 49..=51 {
+                c.send(msg::BUTTON_CMD, kv(k, |_| {})).await;
+            }
+            c.send(msg::TEXT_CMD, kv(48, |w| w.str(2, "Мама", false)))
                 .await;
             let act = |id, v: &str, seconds| ApiEvent::Action {
                 id,
@@ -598,8 +611,13 @@ async fn commands_are_validated_like_cxx() {
                     ApiEvent::Announce(AnnounceRequest {
                         media_id: "http://x/a.mp3".into(),
                         text: "Привет".into(),
+                        question_token: None,
                         preannounce_media_id: String::new(),
                         start_conversation: true,
+                        route: AnnounceRoute {
+                            client: 1,
+                            voice: None,
+                        },
                     }),
                 ]
             );
@@ -1109,6 +1127,7 @@ async fn states_go_to_subscribers_and_zigbee_entities_need_modes() {
             assert!(!keys.contains(&key::BUTTON_ZIGBEE_JOIN));
             assert!(!keys.contains(&45));
             h.publish_select(SelectId::Language, "Русский");
+            assert!(!keys.contains(&key::TEXT_SPEAKER));
             p.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
             let states = p.sync().await;
             assert!(states.iter().all(|(t, _)| *t != msg::EVENT_RESP));
@@ -1288,6 +1307,89 @@ async fn bluetooth_entities_are_gated_on_the_adapter_and_round_trip() {
                 .find(|(_, m)| state_key(m) == Some(key::TEXT_BLUETOOTH))
                 .unwrap();
             assert_eq!(field(&tx.1, 2).unwrap().str(), "ready");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn speaker_id_exposes_only_the_last_recognized_name_on_supported_stations() {
+    local()
+        .run_until(async {
+            let speaker_state = |messages: &[(u32, Vec<u8>)]| {
+                messages
+                    .iter()
+                    .find(|(t, m)| {
+                        *t == msg::TEXT_SENSOR_STATE && state_key(m) == Some(key::TEXT_SPEAKER)
+                    })
+                    .map(|(_, m)| field(m, 2).unwrap().str())
+            };
+            let mut basic_entities = std::collections::HashSet::new();
+            let dir = TmpDir::new("entity-speaker");
+            let path = dir.path().join("api_key");
+            std::fs::write(&path, KEY_B64).unwrap();
+            for (supported, secured) in [(false, false), (true, false), (true, true)] {
+                let (_, mut cfg) = selftest("now");
+                cfg.has_speaker_id = supported;
+                cfg.key_path = secured.then(|| path.clone());
+                let (h, mut rx, port) = start_with(identity(), cfg);
+                let connect = || async {
+                    if secured {
+                        Peer::noise(port, &crate::key::decode_psk(KEY_B64.as_bytes()).unwrap())
+                            .await
+                            .unwrap()
+                    } else {
+                        Peer::connect(port).await
+                    }
+                };
+                let mut p = connect().await;
+                p.hello("HA").await;
+                event(&mut rx).await;
+                h.publish_text_sensor(TextSensorId::Speaker, "Мама");
+                p.send(msg::LIST_ENTITIES_REQ, &Writer::new()).await;
+                let mut keys = std::collections::HashSet::new();
+                loop {
+                    let (t, m) = p.recv().await.unwrap();
+                    if t == msg::LIST_DONE {
+                        break;
+                    }
+                    let k = field(&m, 2).unwrap().u32();
+                    // Прежние сущности, действия и приватный RPC не объявляются в ESPHome.
+                    assert!(!matches!(k, 48..=53 | 55..=57 | 0x5053_5001));
+                    if k == key::TEXT_SPEAKER {
+                        assert_eq!(t, msg::LIST_TEXT_SENSOR);
+                        assert_eq!(field(&m, 1).unwrap().str(), "speaker");
+                    }
+                    assert!(keys.insert(k), "duplicate entity key {k}");
+                }
+                assert_eq!(keys.remove(&key::TEXT_SPEAKER), secured);
+                if supported {
+                    assert_eq!(keys, basic_entities);
+                } else {
+                    basic_entities = keys;
+                }
+
+                p.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
+                assert_eq!(
+                    speaker_state(&p.sync().await),
+                    secured.then(|| "Мама".into())
+                );
+                h.publish_text_sensor(TextSensorId::Speaker, "unknown");
+                assert_eq!(
+                    speaker_state(&p.sync().await),
+                    secured.then(|| "unknown".into())
+                );
+
+                let mut reconnect = connect().await;
+                reconnect.hello("HA").await;
+                event(&mut rx).await;
+                reconnect
+                    .send(msg::SUBSCRIBE_STATES_REQ, &Writer::new())
+                    .await;
+                assert_eq!(
+                    speaker_state(&reconnect.sync().await),
+                    secured.then(|| "unknown".into())
+                );
+            }
         })
         .await;
 }
@@ -1635,25 +1737,46 @@ async fn eof_with_pending_batch_still_answers_everything() {
         .await;
 }
 
+async fn subscribe(server: &mut Server, port: u16, name: &str) -> (u64, Peer) {
+    let mut p = Peer::connect(port).await;
+    let (stream, addr) = server.listener.accept().await.unwrap();
+    stream.writable().await.unwrap();
+    server.on_accept(stream, addr);
+    let id = server.next_client;
+    let mut hello = Writer::new();
+    hello.str(1, name, false);
+    let input = &mut server.client(id).unwrap().rbuf;
+    append_plain(input, msg::HELLO_REQ, hello.data());
+    append_plain(input, msg::SUBSCRIBE_STATES_REQ, &[]);
+    append_plain(input, msg::PING_REQ, &[]);
+    server.process(id, None);
+    while p.recv().await.expect("нет ответа на ping").0 != msg::PING_RESP {}
+    (id, p)
+}
+
+#[tokio::test]
+async fn provisioning_does_not_send_speaker_state_after_disconnect_request() {
+    let dir = TmpDir::new("speaker-key-reload");
+    let key_path = dir.path().join("api_key");
+    let mut cfg = config(Some(key_path.clone()));
+    cfg.has_speaker_id = true;
+    let listener = bind(0).unwrap();
+    let port = listener.port();
+    let (mut s, _handle) = new_server(identity(), cfg, listener);
+    let (id, mut plain) = subscribe(&mut s, port, "plain").await;
+    std::fs::write(key_path, KEY_B64).unwrap();
+    // Удерживаем DISCONNECT_REQ в буфере, как при временной неготовности сокета.
+    s.batch = Some(id);
+    s.reload_key();
+    s.publish(Publish::TextSensor(TextSensorId::Speaker, "Eva".into()));
+    s.batch = None;
+    s.flush(id);
+    plain.expect(msg::DISCONNECT_REQ).await;
+    assert!(plain.closed().await.is_empty());
+}
+
 #[tokio::test]
 async fn eof_batch_drains_voice_in_order_without_broadcasting_to_closed_peer() {
-    async fn subscribe(server: &mut Server, port: u16, name: &str) -> (u64, Peer) {
-        let mut p = Peer::connect(port).await;
-        let (stream, addr) = server.listener.accept().await.unwrap();
-        stream.writable().await.unwrap();
-        server.on_accept(stream, addr);
-        let id = server.next_client;
-        let mut hello = Writer::new();
-        hello.str(1, name, false);
-        let input = &mut server.client(id).unwrap().rbuf;
-        append_plain(input, msg::HELLO_REQ, hello.data());
-        append_plain(input, msg::SUBSCRIBE_STATES_REQ, &[]);
-        append_plain(input, msg::PING_REQ, &[]);
-        server.process(id, None);
-        while p.recv().await.expect("нет ответа на ping").0 != msg::PING_RESP {}
-        (id, p)
-    }
-
     for (already_subscribed, unsubscribe) in [(true, false), (true, true), (false, false)] {
         let (id, cfg) = selftest("now");
         let listener = bind(0).unwrap();

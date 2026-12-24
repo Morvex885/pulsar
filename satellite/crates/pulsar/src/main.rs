@@ -48,6 +48,21 @@ fn arm_teardown_watchdog(status: i32) {
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let arg = args.next();
+    if arg.as_deref() == Some(OsStr::new("--speaker-check")) {
+        if args.next().is_some() {
+            return ExitCode::FAILURE;
+        }
+        return match pulsar_audio::speaker::Embedder::open_checked() {
+            Ok(model) if writeln!(std::io::stdout(), "{}", model.space).is_ok() => {
+                ExitCode::SUCCESS
+            }
+            Err(reason) => {
+                let _ = writeln!(std::io::stderr(), "{reason}");
+                ExitCode::FAILURE
+            }
+            _ => ExitCode::FAILURE,
+        };
+    }
     if arg.as_deref() == Some(OsStr::new("--version")) {
         if args.next().as_deref() == Some(OsStr::new("--supervisor-protocol"))
             && args.next().is_none()

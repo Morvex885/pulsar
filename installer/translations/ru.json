@@ -37,6 +37,7 @@
   "init_write_failed": "%[1]s: не удалось записать %[2]s:\n%[3]s",
   "init_written": "Записан %[1]s:",
   "input_error": "Не удалось прочитать ответ: %[1]v",
+  "integration_hint": "\nДобавьте колонку в Home Assistant через ESPHome (порт 6053).\nДля голосовых профилей, управления музыкой, прогноза погоды и курсов валют\nподключите интеграцию Pulsar один раз для всех колонок (Home Assistant 2026.12.2+).\nhttps://github.com/Morvex885/pulsar#интеграция-pulsar",
   "invalid_language_option": "Укажите --lang только один раз с одним из этих кодов языка: %[1]s",
   "looking_for_stations": "== поиск станций",
   "looking_via_mdns": "Поиск станций через mDNS...",

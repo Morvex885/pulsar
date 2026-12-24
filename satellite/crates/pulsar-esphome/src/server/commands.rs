@@ -2,11 +2,14 @@
 //! server did, become `ApiEvent`s.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use log::{debug, info, warn};
 use pulsar_core::i18n::{Language, language};
+use tokio::time::Instant;
 
 use super::entities::{CLOCK_TEXT_MAX, LED_SPEED_MAX, LED_SPEED_MIN, clamp01, key};
+use super::speaker_rpc::SPEAKER_SERVICE_KEY;
 use super::{Server, Timer, msg};
 use crate::messages as m;
 use crate::proto::{Reader, WireType, zigzag32};
@@ -130,7 +133,7 @@ impl Server {
             msg::NUMBER_CMD => self.on_number_cmd(r),
             msg::TEXT_CMD => self.on_text_cmd(r),
             msg::SELECT_CMD => self.on_select_cmd(r),
-            msg::EXECUTE_SERVICE_REQ => self.on_execute_service(r),
+            msg::EXECUTE_SERVICE_REQ => self.on_execute_service(id, r),
             msg::LIGHT_CMD => self.on_light_cmd(r),
             msg::VA_EVENT_RESP => self.on_voice_event(id, r),
             msg::VA_TIMER_EVENT_RESP => self.on_timer_event(r),
@@ -144,6 +147,21 @@ impl Server {
                         4 => a.start_conversation = f.boolean(),
                         _ => {}
                     }
+                }
+                a.route.client = id;
+                if self.cfg.has_speaker_id
+                    && a.start_conversation
+                    && let Some(token) = a.text.strip_prefix("pulsar:speaker-question:")
+                {
+                    a.question_token = Some(token.to_owned());
+                    a.text.clear();
+                }
+                if a.start_conversation && self.voice_client() == Some(id) {
+                    // HA ждёт окончания объявления 5 минут. Сокращённый срок
+                    // перехвата ответа относится только к вопросам Pulsar.
+                    let secs = if a.question_token.is_some() { 60 } else { 300 };
+                    a.route.voice =
+                        Some((self.voice_epoch, Instant::now() + Duration::from_secs(secs)));
                 }
                 info!("{}", m::announce(language(), &a.text, &a.media_id));
                 self.emit(ApiEvent::Announce(a));
@@ -387,19 +405,25 @@ impl Server {
         self.emit(ApiEvent::Select(id, s));
     }
 
-    fn on_execute_service(&mut self, r: &mut Reader<'_>) {
+    fn on_execute_service(&mut self, id: u64, r: &mut Reader<'_>) {
+        #[derive(Clone, Copy, Default)]
         struct Arg<'a> {
             s: &'a [u8],
             i: i32,
         }
+        let start = r.clone();
         let mut k = 0;
         // Only the first three are kept: no action takes more, and the count decides.
-        let mut args: Vec<Arg<'_>> = Vec::with_capacity(3);
+        let mut args = [Arg::default(); 3];
         let mut n_args = 0usize;
         let mut bt_valid = true;
         while let Some(f) = r.next() {
             if f.num == 1 {
                 k = f.u32();
+                if k == SPEAKER_SERVICE_KEY {
+                    self.on_speaker_request(id, start);
+                    return;
+                }
                 bt_valid &= f.wt == WireType::Fixed32;
             }
             // 3/4 call_id / return_response: actions declare no response.
@@ -421,10 +445,10 @@ impl Server {
                 }
             }
             bt_valid &= !ar.error();
-            n_args += 1;
-            if args.len() < 3 {
-                args.push(a);
+            if let Some(arg) = args.get_mut(n_args) {
+                *arg = a;
             }
+            n_args += 1;
         }
         let want = match k {
             key::ACTION_LED_SHOW => 3,

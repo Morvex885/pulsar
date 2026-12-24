@@ -32,7 +32,7 @@ use crate::frame::{
 use crate::key::{self, Key, SetKey, os_error_text};
 use crate::messages as m;
 use crate::proto::{Reader, WireType, Writer, zigzag32};
-use crate::types::{ApiConfig, ApiEvent, DeviceIdentity, WakeWordInfo};
+use crate::types::{AnnounceRoute, ApiConfig, ApiEvent, DeviceIdentity, WakeWordInfo};
 
 /// API version announced in HelloResponse. 1.15 = DeviceCapabilitiesRequest/Response supported.
 const API_MAJOR: u32 = 1;
@@ -105,12 +105,14 @@ mod msg {
     pub const VA_SET_CONFIG: u32 = 123;
     pub const NOISE_SET_KEY_REQ: u32 = 124;
     pub const NOISE_SET_KEY_RESP: u32 = 125;
+    pub const EXECUTE_SERVICE_RESP: u32 = 131;
     pub const DEVICE_CAPS_REQ: u32 = 149;
     pub const DEVICE_CAPS_RESP: u32 = 150;
 }
 
 mod commands;
 mod entities;
+mod speaker_rpc;
 
 pub(crate) use entities::Publish;
 use entities::{Cache, DIAG_PERIOD_MS};
@@ -198,11 +200,24 @@ pub(crate) enum Cmd {
     VoiceRequestStart {
         run: u64,
         phrase: String,
+        announce: Option<AnnounceRoute>,
     },
     VoiceRequestStop,
     VoiceSendAudio(Vec<i16>),
-    VoiceAnnounceFinished(bool),
+    VoiceAnnounceFinished {
+        route: AnnounceRoute,
+        success: bool,
+    },
     VoiceAnswerFinished(bool),
+    SpeakerQuestionInterrupted {
+        client: u64,
+        token: String,
+    },
+    SpeakerReply {
+        client: u64,
+        call_id: u32,
+        result: Result<Vec<u8>, String>,
+    },
     SetActiveWakeWords {
         request: Option<u64>,
         ids: Vec<String>,
@@ -255,6 +270,7 @@ fn new_server(id: DeviceIdentity, mut cfg: ApiConfig, listener: ApiListener) -> 
         rr: 0,
         key,
         voice_seq: 0,
+        voice_epoch: 0,
         run: 0,
         wake_request_seq: 0,
         pending_wake_request: None,
@@ -520,6 +536,8 @@ struct Client {
     voice: bool,
     /// Order of its SubscribeVoiceAssistant(true), 0 = not subscribed.
     voice_wanted: u64,
+    /// (call_id, поколение владельца) запросов, на которые ещё отвечает контроллер.
+    speaker_calls: Vec<(u32, u64)>,
     /// Close once `wbuf` is out; further input is ignored.
     close_after_flush: bool,
     connected_at: Instant,
@@ -549,7 +567,7 @@ impl Client {
     }
 
     fn subscribes_states(&self) -> bool {
-        self.hello && self.states && self.read_end.is_none()
+        self.hello && self.states && self.read_end.is_none() && !self.close_after_flush
     }
 
     fn backlog(&self) -> usize {
@@ -665,6 +683,8 @@ struct Server {
     key: Key,
     /// Orders voice subscriptions (`Client::voice_wanted`).
     voice_seq: u64,
+    /// Меняется даже если тот же сокет позже вновь получит Assist.
+    voice_epoch: u64,
     /// Run id of the last voice_request_start: the run the voice events belong to.
     run: u64,
     wake_request_seq: u64,
@@ -783,6 +803,9 @@ impl Server {
     /// The owner changed: what the controller still sends for the old run is dropped until it
     /// starts a new one.
     fn voice_owner_event(&mut self, owner: bool) {
+        if !owner {
+            self.voice_epoch += 1;
+        }
         self.voice_stale = true;
         self.emit(ApiEvent::VoiceSubscribed(owner));
     }
@@ -851,6 +874,7 @@ impl Server {
             read_end: None,
             voice: false,
             voice_wanted: 0,
+            speaker_calls: Vec::new(),
             close_after_flush: false,
             connected_at: now,
             last_rx: now,
@@ -1558,14 +1582,39 @@ impl Server {
 
     fn command(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::VoiceRequestStart { run, phrase } => self.voice_request_start(run, &phrase),
+            Cmd::VoiceRequestStart {
+                run,
+                phrase,
+                announce,
+            } => {
+                if let Some(route) = announce {
+                    let allowed = route.voice.is_some_and(|(epoch, expires)| {
+                        epoch == self.voice_epoch
+                            && Instant::now() < expires
+                            && self.voice_client() == Some(route.client)
+                    });
+                    self.voice_announce_finished(route.client, allowed);
+                    // send_msg может закрыть соединение уже после проверки.
+                    if !allowed || self.voice_client() != Some(route.client) {
+                        self.voice_stale = true;
+                        self.emit(ApiEvent::VoiceStartFailed { run });
+                        return;
+                    }
+                }
+                self.voice_request_start(run, &phrase);
+            }
             // Stale: meant for the run of the previous owner.
             Cmd::VoiceRequestStop | Cmd::VoiceSendAudio(_) | Cmd::VoiceAnswerFinished(_)
                 if self.voice_stale => {}
             Cmd::VoiceRequestStop => self.voice_request_stop(),
             Cmd::VoiceSendAudio(pcm) => self.voice_send_audio(&pcm),
-            Cmd::VoiceAnnounceFinished(success) | Cmd::VoiceAnswerFinished(success) => {
-                self.voice_announce_finished(success);
+            Cmd::VoiceAnnounceFinished { route, success } => {
+                self.voice_announce_finished(route.client, success);
+            }
+            Cmd::VoiceAnswerFinished(success) => {
+                if let Some(client) = self.voice_client() {
+                    self.voice_announce_finished(client, success);
+                }
             }
             Cmd::SetActiveWakeWords {
                 request,
@@ -1583,6 +1632,14 @@ impl Server {
                     self.finish_wake_config();
                 }
             }
+            Cmd::SpeakerQuestionInterrupted { client, token } => {
+                self.speaker_question_interrupted(client, &token);
+            }
+            Cmd::SpeakerReply {
+                client,
+                call_id,
+                result,
+            } => self.speaker_reply(client, call_id, result),
             Cmd::Publish(p) => self.publish(p),
         }
     }
@@ -1641,13 +1698,10 @@ impl Server {
         self.send_msg(vc, msg::VA_AUDIO, &w);
     }
 
-    fn voice_announce_finished(&mut self, success: bool) {
-        let Some(vc) = self.voice_client() else {
-            return;
-        };
+    fn voice_announce_finished(&mut self, client: u64, success: bool) {
         let mut w = Writer::new();
         w.boolean(1, success, false);
-        self.send_msg(vc, msg::VA_ANNOUNCE_FINISHED, &w);
+        self.send_msg(client, msg::VA_ANNOUNCE_FINISHED, &w);
     }
 
     // ------------------------------------------------------------ teardown

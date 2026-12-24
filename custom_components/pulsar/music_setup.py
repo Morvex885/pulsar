@@ -27,6 +27,7 @@ from .music import ASSIST, MA, MEDIA, Music
 from .music_mcp import loaded_servers
 from .ratings import RatingStation, Ratings
 from .sentences import register
+from .speaker_api import current_profile
 from .settings import (
     _esphome_service_index,
     _is_pulsar,
@@ -37,6 +38,10 @@ from .settings import (
     _satellite_available,
     is_group,
 )
+
+
+_MUSIC_SLOTS = ("wave", "favorites", "default")
+_PERSONAL_MUSIC_FIELDS = (*_MUSIC_SLOTS, "username")
 
 
 def _device_macs(device: dr.DeviceEntry | None) -> set[str]:
@@ -236,14 +241,14 @@ class _Inventory:
     def controls(self, device_id, satellites):
         pulsar = _pulsar_satellites(self.hass, satellites)
         if len(pulsar) != 1:
-            return bool(pulsar), None, {}
+            return bool(pulsar), None, None, {}
         (sat, runtime), = pulsar
         event = _rating_event(sat, self.events.get(device_id, ()))
         actions = (
             _satellite_actions(self.hass, sat, runtime, self.services)
             if _satellite_available(self.hass.states.get(sat.entity_id), runtime) else {}
         )
-        return True, event, actions
+        return True, sat.entity_id, event, actions
 
 
 def _like_update(hass, device_id, satellites):
@@ -277,7 +282,7 @@ def speakers(hass: HomeAssistant) -> list[dict]:
             counts[player] += 1
     speakers = []
     for device, satellites, area, result in rows:
-        pulsar, event, actions = inventory.controls(device.id, satellites)
+        pulsar, _, event, actions = inventory.controls(device.id, satellites)
         player = result["player"]
         if player and counts[player] != 1:
             event = None
@@ -307,6 +312,8 @@ class MusicSetup(Music):
         super().__init__(hass)
         self.entry = entry
         self.options = entry.options["music_setup"]
+        self.ratings = Ratings(self)
+        self._refresh_targets = None
 
     def current(self) -> bool:
         return (
@@ -318,7 +325,12 @@ class MusicSetup(Music):
     def subscribe(self, skills) -> None:
         self._subscribe_targets(skills)
         if self.options.get("like"):
-            Ratings(self).subscribe(self._rating_bindings)
+            self.ratings.subscribe(self._rating_bindings)
+
+    @callback
+    def refresh_profiles(self) -> None:
+        if self._refresh_targets:
+            self._refresh_targets()
 
     def _players(self):
         for item in er.async_get(self.hass).entities.values():
@@ -341,9 +353,8 @@ class MusicSetup(Music):
             if not fold_case(literal).startswith("the "):
                 yield f"the {literal}", kind, name
 
-    def _target_skills(self, targets):
+    def _target_skills(self, targets, shortcuts):
         # HA превращает списки в wildcard: неизвестная цель поглотила бы запрос к поиску.
-        shortcuts = self.shortcuts()
         for spelling in targets:
             target = _target_key(spelling)
             literal = re.sub(r"([\\()\[\]{}<>|;])", r"\\\1", spelling)
@@ -365,24 +376,25 @@ class MusicSetup(Music):
     def _subscribe_targets(self, skills) -> None:
         entry = self.entry
         hass = self.hass
-        names = None
+        registered = None
         remove = pending = None
 
         def refresh():
-            nonlocal names, remove, pending
+            nonlocal registered, remove, pending
             pending = None
-            current = {
+            names = {
                 spelling for item in self._players() if self._exposed(item.entity_id)
                 for spelling, _, _ in self._spellings(item)
             }
-            if current == names:
+            shortcuts = self.shortcuts()
+            if (names, shortcuts) == registered:
                 return
             if remove:
                 remove()
-            names = current
+            registered = names, shortcuts
             # Приоритет над «{q} в рублях» зависит от актуальных имён колонок.
             remove = register(hass, entry, chain(
-                [(self.shortcuts(), self.async_shortcut)], self._target_skills(names), skills
+                [(shortcuts, self.async_shortcut)], self._target_skills(names, shortcuts), skills
             ))
 
         @callback
@@ -395,6 +407,7 @@ class MusicSetup(Music):
                 pending = hass.loop.call_soon(refresh)
 
         def cleanup():
+            self._refresh_targets = None
             if pending:
                 pending.cancel()
             if remove:
@@ -409,6 +422,7 @@ class MusicSetup(Music):
             exposed_entities.async_listen_entity_updates(hass, conversation.DOMAIN, schedule)
         )
         entry.async_on_unload(cleanup)
+        self._refresh_targets = schedule
         refresh()
 
     def _named_player(self, target: str) -> dict:
@@ -464,40 +478,78 @@ class MusicSetup(Music):
             if event := _rating_event(pulsar[0][0], events):
                 yield event.id
 
+    def _profiles(self) -> dict:
+        registry = self.entry.runtime_data.get("speakers")
+        return registry.profiles if registry is not None else {}
+
     def shortcuts(self) -> dict[str, dict[str, list[str]]]:
+        slots = {"restart"}
+        profiles = self._profiles().values()
+        for key in _MUSIC_SLOTS:
+            if self.options.get(key) or any(
+                profile.get("music", {}).get(key) for profile in profiles
+            ):
+                slots.add(key)
+        if "default" in slots and self.options.get("everywhere"):
+            slots.add("everywhere")
         return {
             language: {
-                name: phrases for name, phrases in pack.MUSIC_PHRASES.items()
-                if name == "restart" or (
-                    self.options.get(name) and (name != "everywhere" or self.options.get("default"))
-                )
+                name: phrases for name, phrases in pack.MUSIC_PHRASES.items() if name in slots
             }
             for language, pack in PACKS.items()
         }
+
+    def _source(self, group: str, profile_id: str | None) -> tuple[
+        str | None, str | None, str | None, str | None
+    ]:
+        music = self._profiles().get(profile_id, {}).get("music", {}) if profile_id else {}
+        key = "default" if group == "everywhere" else group
+        if key == "default" and (default := music.get(key) or self.options.get(key)) in (
+            "wave", "favorites",
+        ):
+            key = default
+        settings = music if music.get(key) else self.options
+        return (
+            settings.get(key), settings.get(f"{key}_server"),
+            music.get("username"), music.get("server"),
+        )
+
+    def _playback_binding(self, trigger, destination):
+        status, player = destination
+        runtime = _runtime(self.hass, player) if player else None
+        satellite = entry_for(self.hass, trigger["satellite_id"])
+        return status, player, runtime, satellite
+
+    def _same_playback_binding(self, trigger, target, binding):
+        current = self._playback_binding(trigger, self._destination(trigger, target, resume=False))
+        return current[:2] == binding[:2] and current[2] is binding[2] and current[3] == binding[3]
 
     def rating_stations(self) -> list[RatingStation]:
         inventory = _Inventory(self.hass)
         sources = defaultdict(list)
         stations = []
         for device, satellites, _, result in inventory.sources():
-            _, event, actions = inventory.controls(device.id, satellites)
+            _, satellite, event, actions = inventory.controls(device.id, satellites)
+            event_id = event.entity_id if event else None
             if player := result["player"]:
-                sources[player].append((event, actions))
-            elif event:
+                sources[player].append((satellite, event_id, actions))
+            elif event_id or satellite:
                 # Известный источник отказа может дать отклик даже без плеера.
-                stations.append(RatingStation(None, None, None, None, event.entity_id, actions))
+                stations.append(RatingStation(
+                    None, None, None, None, event_id, actions, satellite_id=satellite,
+                ))
         for item, device in inventory.players.values():
             matches = sources.get(item.id, ())
             if len(matches) > 1:
-                # Событие не выбирает плеер, но известная станция может показать отказ.
+                # Не выбираем плеер при неоднозначной привязке, но сохраняем отклик станции.
                 stations.extend(
-                    RatingStation(None, None, None, None, event.entity_id, actions)
-                    for event, actions in matches if event
+                    RatingStation(None, None, None, None, event_id, actions, satellite_id=satellite)
+                    for satellite, event_id, actions in matches if event_id or satellite
                 )
-            event, actions = matches[0] if len(matches) == 1 else (None, {})
+            satellite, event_id, actions = matches[0] if len(matches) == 1 else (None, None, {})
             stations.append(RatingStation(
                 item.id, item.entity_id, item.config_entry_id, _player_id(item, device),
-                event.entity_id if event else None, actions,
+                event_id, actions, satellite_id=satellite,
             ))
         return stations
 
@@ -507,22 +559,45 @@ class MusicSetup(Music):
         phrase_language = language_code(trigger.get("phrase_language"), "ru")
         replies = PACKS[language_code(trigger.get("language"), phrase_language)].MUSIC_REPLIES
         group = trigger["id"]
-        key = "default" if group == "everywhere" else group
-        if key == "default" and self.options.get(key) in ("wave", "favorites"):
-            key = self.options[key]
-        source = self.options.get(key)
         restart = group == "restart"
+        profile_id = None
+        binding = None
+        satellite = trigger["satellite_id"]
+        device = trigger["user_input"].get("device_id") or trigger["device_id"]
+        if not restart and (satellite or device) and any(
+            any(profile.get("music", {}).get(key) for key in _PERSONAL_MUSIC_FIELDS)
+            for profile in self._profiles().values()
+        ):
+            binding = self._playback_binding(
+                trigger, self._destination(trigger, target, resume=False)
+            )
+            profile = await current_profile(self.hass, satellite, device, context)
+            if not self.current() or not self._same_playback_binding(trigger, target, binding):
+                return replies["unavailable"]
+            speakers = self.entry.runtime_data.get("speakers")
+            if profile and speakers and speakers.allows(profile["profile_id"], device, satellite):
+                profile_id = profile["profile_id"]
+
+        selection = self._source(group, profile_id)
+        source, source_server, username, account_server = selection
         if not restart and not source:
-            return replies["not_configured"]
+            return replies["not_configured" if profile_id in self._profiles() else "speaker_retry"]
 
         resume = source == "resume"
-        status, player = self._destination(trigger, target, resume=resume)
+        if binding is None:
+            status, player = self._destination(trigger, target, resume=resume)
+        elif resume:
+            status, player = self._destination(trigger, target, resume=True)
+        else:
+            status, player = binding[:2]
         if status != "ready":
             return replies[status]
         assert player is not None
 
         try:
             check_access = restart or target is not None
+            if not (restart or resume) and check_access and binding is None:
+                binding = self._playback_binding(trigger, (status, player))
             if check_access and not await self._can_access(player.entity_id, context):
                 return replies["unavailable"]
             if restart or resume:
@@ -539,6 +614,10 @@ class MusicSetup(Music):
                     or self._destination(trigger, target, resume=resume) != ("ready", player)
                     or _runtime(self.hass, player) is not runtime
                     or entry_for(self.hass, trigger["satellite_id"]) != satellite
+                    or (profile_id and (
+                        not speakers.allows(profile_id, device, trigger["satellite_id"])
+                        or self._source(group, profile_id)[0] != source
+                    ))
                 ):
                     return replies["unavailable"]
                 if restart:
@@ -547,12 +626,21 @@ class MusicSetup(Music):
                     return replies["empty_queue"]
                 await self.call(MEDIA, "media_play", context, entity_id=player.entity_id)
             else:
+                if check_access and (
+                    not self.current()
+                    or not self._same_playback_binding(trigger, target, binding)
+                    or (profile_id and not speakers.allows(profile_id, device, satellite))
+                    or self._source(group, profile_id) != selection
+                ):
+                    return replies["unavailable"]
                 servers = loaded_servers(self.hass)
                 if len(servers) != 1 or servers[0].entry_id != player.config_entry_id:
                     return replies["single_server"]
-                if self.options.get(f"{key}_server") != player.config_entry_id:
+                if source_server != player.config_entry_id or (
+                    username and account_server != player.config_entry_id
+                ):
                     return replies["reselect_playlist"]
-                await self.start(player.entity_id, source, context)
+                await self.start(player.entity_id, source, context, username=username)
         except (HomeAssistantError, TimeoutError):
             return replies["failed"]
         return replies["done"]

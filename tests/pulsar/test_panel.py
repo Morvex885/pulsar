@@ -1,5 +1,6 @@
 """Панель, разрешения и настройки через настоящий WebSocket Home Assistant."""
 
+import asyncio
 from datetime import datetime
 import json
 import logging
@@ -35,7 +36,9 @@ from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.pulsar import language
 from custom_components.pulsar.const import DOMAIN, NOTIFIED_VERSION, entity_id
+from custom_components.pulsar.music_panel import validate_profile_music
 from custom_components.pulsar.settings import music_setup_defaults
+from custom_components.pulsar.speaker_api import SpeakerError
 
 
 async def request(client, command, **values):
@@ -191,6 +194,16 @@ async def test_panel_is_only_accessible_to_admins(
         ("save", save_message(snapshot, "music_setup", music_setup_defaults())),
         ("voice_status", {"entry_id": entry.entry_id}),
         ("music_status", {"entry_id": entry.entry_id}),
+        ("speaker_status", {"entry_id": entry.entry_id}),
+        (
+            "speaker_change",
+            {"entry_id": entry.entry_id, "revision": 0, "action": "defaults",
+             "values": {"share_default": True, "llm_enabled": True}},
+        ),
+        (
+            "speaker_token",
+            {"entry_id": entry.entry_id, "revision": 0, "profile_id": "a" * 32, "token": "test-secret"},
+        ),
         ("agent_guide", {"entry_id": entry.entry_id, "skill": "weather", "language": "en"}),
         ("assistant_profile_preview", {"entry_id": entry.entry_id, "language": "ru", "voice": True}),
         (
@@ -214,6 +227,124 @@ async def test_panel_is_only_accessible_to_admins(
         )
     assert await get(admin) == snapshot
     assert entry.options == {}
+
+
+async def test_speaker_panel_rejects_stale_and_open_forms(panel, hass_ws_client):
+    entry, client = panel
+    other = await hass_ws_client()
+    entry_id = entry.entry_id
+    initial = await result(client, f"{DOMAIN}/speaker_status", entry_id=entry_id)
+    assert initial["share_default"] is True
+    assert initial["llm_enabled"] is False
+    assert initial["profiles"] == []
+
+    async def change(ws, revision, action="defaults", **values):
+        return await request(ws, f"{DOMAIN}/speaker_change", entry_id=entry_id,
+                             revision=revision, action=action, values=values)
+
+    for action, values in (
+        ("defaults", {"share_default": True, "llm_enabled": True, "embedding": [0.2]}),
+        ("begin", {"station": "speaker", "name": "Eva", "replace_id": "a" * 32}),
+        ("cancel", {"station": "speaker"}),
+        ("cancel", {"station": "speaker", "session": 1}),
+        ("delete", {"id": "a" * 32, "profile_revision": 2}),
+        ("delete_conflict", {"id": "a" * 32, "name": "Eva"}),
+        ("delete_conflict", {"id": "a" * 32, "name": "Eva", "profile_revision": True}),
+        ("music", {"id": "a" * 32, "music": {"token": "test-secret"}}),
+        ("sharing", {"id": "a" * 32, "sharing": "all"}),
+    ):
+        assert_ws_error(await change(client, initial["revision"], action, **values), "invalid_format")
+    assert_ws_error(
+        await change(client, True, share_default=True, llm_enabled=True), "invalid_format"
+    )
+    assert await result(client, f"{DOMAIN}/speaker_status", entry_id=entry_id) == initial
+
+    updated = await change(client, initial["revision"], share_default=False, llm_enabled=False)
+    assert updated["success"]
+    assert updated["result"]["share_default"] is False
+    assert updated["result"]["revision"] != initial["revision"]
+    assert_ws_error(
+        await change(other, initial["revision"], share_default=True, llm_enabled=True), "conflict"
+    )
+    assert await result(other, f"{DOMAIN}/speaker_status", entry_id=entry_id) == updated["result"]
+    assert entry.options == {}
+
+
+@pytest.mark.parametrize(("locale", "action", "code", "text"), [
+    ("en", "cancel", "already_saved", "The voice profile was already saved and could not be canceled."),
+    ("ru", "cancel", "already_saved", "Голосовой профиль уже сохранён. Отменить запись не удалось."),
+    ("en", "begin", "unsupported", "This speaker does not support voice profiles."),
+    ("ru", "begin", "unsupported", "Эта станция не поддерживает голосовые профили."),
+])
+async def test_speaker_panel_reports_enrollment_errors(hass, panel, locale, action, code, text):
+    entry, client = panel
+    hass.config.language = locale
+    registry = entry.runtime_data["speakers"]
+    values = {"station": "speaker"}
+    if action == "cancel":
+        values["session"] = "a" * 32
+    with patch.object(registry, "_station"), patch.object(
+        registry.dialog, action, side_effect=SpeakerError(code),
+    ):
+        response = await request(
+            client, f"{DOMAIN}/speaker_change", entry_id=entry.entry_id,
+            revision=registry.revision, action=action, values=values,
+        )
+    assert_ws_error(response, code)
+    assert response["error"]["message"] == text
+
+
+async def test_speaker_token_errors_and_voice_status_do_not_expose_private_data(
+    panel, hass_ws_client, caplog,
+):
+    entry, _ = panel
+    caplog.set_level(logging.DEBUG, logger="homeassistant.components.websocket_api.http.connection")
+    client = await hass_ws_client()
+    key = "a" * 32
+    speakers = entry.runtime_data["speakers"]
+    speakers.profiles[key] = {
+        "origin": "offline-device", "name": "Eva", "revision": 1,
+        "space": "b" * 64, "sharing": "always", "targets": [], "music": {},
+        "embedding": [1.0, *([0.0] * 511)],
+    }
+    initial = await result(client, f"{DOMAIN}/speaker_status", entry_id=entry.entry_id)
+    assert initial["profiles"][0]["name"] == "Eva"
+    logger = logging.getLogger("homeassistant.components.websocket_api.http.connection")
+    frame = json.dumps(initial, separators=(",", ":")).encode()
+    logger.error("%s queue full (%s): %s", "test", 42, frame)
+    logger.debug("Already closed: %s", frame)
+    assert "test queue full (42): [pulsar/speaker_status]" in caplog.text
+    assert "Already closed: [pulsar/speaker_status]" in caplog.text
+    assert "Eva" not in caplog.text
+    assert "embedding" not in json.dumps(initial)
+    assert initial["profiles"][0]["linked"] is False
+
+    token = "not-a-real-token-private-to-the-request"
+
+    async def send(revision=initial["revision"], **values):
+        return await request(client, f"{DOMAIN}/speaker_token", entry_id=entry.entry_id,
+                             revision=revision, profile_id=key, **values)
+
+    assert_ws_error(await send(), "invalid_format")  # Explicit null is required to unlink.
+    assert_ws_error(await send(token=""), "invalid_format")
+    failed = await send(token=token)
+    assert_ws_error(failed, "invalid")
+    assert token not in json.dumps(failed)
+    assert "pulsar/speaker_token" in caplog.text
+    assert token not in caplog.text
+    updated = await result(
+        client, f"{DOMAIN}/speaker_change", entry_id=entry.entry_id,
+        revision=initial["revision"], action="defaults",
+        values={"share_default": False, "llm_enabled": True},
+    )
+    stale = await send(token=token)
+    assert_ws_error(stale, "conflict")
+    assert token not in json.dumps(stale) and token not in caplog.text
+    removed = await send(revision=updated["revision"], token=None)
+    assert removed["success"]
+    assert removed["result"]["profiles"][0]["linked"] is False
+    assert "embedding" not in json.dumps(removed)
+    assert token not in json.dumps(removed)
 
 
 async def test_panel_rejects_missing_foreign_disabled_and_replaced_entries(
@@ -1399,11 +1530,22 @@ async def test_music_playlist_search_pages_and_validates_target(
     unloaded = MockConfigEntry(domain="music_assistant")
     unloaded.add_to_hass(hass)
     calls = []
+    started, finish = asyncio.Event(), asyncio.Event()
+    speakers = entry.runtime_data["speakers"]
+    key = "a" * 32
+    speakers.profiles[key] = {
+        "origin": "offline-device", "name": "Eva", "revision": 1,
+        "space": "b" * 64, "sharing": "inherit", "targets": [],
+        "music": {"server": second.entry_id, "username": "eva"},
+    }
 
     async def library(call):
         calls.append(call)
         if call.data.get("search") == "failure":
             raise TimeoutError("private MA URL")
+        if call.data.get("search") == "late":
+            started.set()
+            await finish.wait()
         if call.data["offset"] != 0:
             return {"items": []}
         items = [{
@@ -1447,5 +1589,54 @@ async def test_music_playlist_search_pages_and_validates_target(
         assert_ws_error(failed, "playlist_failed")
         assert "private MA URL" not in str(failed)
         assert len(calls) == 3
+
+        assert_ws_error(await search(account={"username": "eva"}), "invalid_format")
+        assert_ws_error(await search(profile_id="unknown"), "not_found")
+        assert_ws_error(await search(profile_id=key, server=music_panel_ma.entry_id), "invalid_format")
+        assert_ws_error(await search(profile_id=key, account={
+            "server": second.entry_id, "username": "eva", "token": "test-secret",
+        }), "invalid_format")
+        assert len(calls) == 3
+        assert (await search(profile_id=key))["success"]
+        assert calls[-1].data["username"] == "eva"
+        assert calls[-1].data["config_entry_id"] == second.entry_id
+        page = await search(profile_id=key, offset=25, account={
+            "server": second.entry_id, "username": None,
+        })
+        assert page["success"]
+        assert page["result"] == {"items": [], "next_offset": None}
+        assert "username" not in calls[-1].data
+
+        async with asyncio.timeout(3):
+            late = asyncio.create_task(search(profile_id=key, search="late"))
+            try:
+                await started.wait()
+                speakers.profiles[key] = {**speakers.profiles[key],
+                                          "music": {"server": second.entry_id, "username": "dan"}}
+            finally:
+                finish.set()
+            assert_ws_error(await late, "stale")
     finally:
+        speakers.profiles.pop(key, None)
         second.mock_state(hass, ConfigEntryState.NOT_LOADED)
+
+
+async def test_personal_music_library_binding_is_not_portable(hass, music_panel_ma):
+    server = music_panel_ma.entry_id
+    assert validate_profile_music(hass, {
+        "server": server, "username": "  eva ", "wave": " library://playlist/9 ",
+        "wave_server": server, "favorites": "", "favorites_server": "other", "default": "favorites",
+    }) == {
+        "server": server, "username": "eva", "wave": "library://playlist/9",
+        "wave_server": server, "default": "favorites",
+    }
+    for invalid in (
+        {"server": server, "wave": "library://playlist/9", "wave_server": "other"},
+        {"server": server, "wave": "https://example.invalid/playlist/9", "wave_server": server},
+        {"server": server, "wave": "library://playlist/9"},
+        {"username": "eva"},
+        {"server": server, "username": "eva\nother"},
+        {"server": server, "token": "test-secret"},
+    ):
+        with pytest.raises(SpeakerError, match="invalid"):
+            validate_profile_music(hass, invalid)

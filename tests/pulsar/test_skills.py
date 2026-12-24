@@ -59,7 +59,7 @@ def test_speech_pack_contract(language):
     query = pack.currency.parse({"id": "rate", "sentence": pack.EXAMPLES["currency"][0]})
     assert query is not None and query.base
     assert pack.currency.render(CurrencyReport("no_cbr", {})).strip()
-    for name in ("MUSIC_PHRASES", "MUSIC_REPLIES", "EXAMPLES", "PROMPTS"):
+    for name in ("MUSIC_PHRASES", "MUSIC_REPLIES", "SPEAKER_PHRASES", "SPEAKER_REPLIES", "EXAMPLES", "PROMPTS"):
         resource = getattr(pack, name)
         assert resource.keys() == getattr(english, name).keys()
         for value in resource.values():
@@ -73,6 +73,7 @@ def test_no_sentence_template_routes_conflict():
         for skill, groups in (
             ("weather", pack.weather.PHRASES), ("currency", pack.currency.PHRASES),
             ("music", pack.MUSIC_PHRASES),
+            ("speaker", pack.SPEAKER_PHRASES),
         ):
             for group, phrases in groups.items():
                 route = (language, skill, group)
@@ -931,7 +932,9 @@ async def _set_assist_profile(hass, entry, default_mode, agents, **options):
     assert await hass.config_entries.async_reload(entry.entry_id)
 
 
-async def test_assist_profile_modes_follow_agent_and_device(hass, music_context, hass_ws_client):
+async def test_assist_profile_modes_follow_agent_and_device(hass, music_context, hass_ws_client, monkeypatch):
+    # Проверяем Assist без приватного RPC синхронизации голосовых профилей.
+    monkeypatch.setattr("custom_components.pulsar.speakers.stations", lambda hass: {})
     first = music_context.agent
     second, _, _ = music_context.add_agent("ollama", [llm.LLM_API_ASSIST])
     entry = music_context.entry

@@ -553,7 +553,7 @@ async fn voice_owner_hands_over() {
             h.voice_send_audio(vec![1, -2]);
             let m = b.expect(msg::VA_AUDIO).await;
             assert_eq!(field(&m, 1).unwrap().data, [1, 0, 0xfe, 0xff]);
-            h.voice_announce_finished(true);
+            h.voice_answer_finished(true);
             let m = b.expect(msg::VA_ANNOUNCE_FINISHED).await;
             assert!(field(&m, 1).unwrap().boolean());
             h.voice_request_stop();
@@ -1066,6 +1066,43 @@ async fn accept_errors_pause_accepting_without_starving_clients() {
 }
 
 #[tokio::test]
+async fn announcement_autostart_requires_unexpired_route_and_acks_before_capture() {
+    local()
+        .run_until(async {
+            let (h, mut rx, port) = start(None);
+            let mut owner = Peer::connect(port).await;
+            owner.hello("HA").await;
+            event(&mut rx).await;
+            owner.subscribe_voice(true).await;
+            assert_eq!(event(&mut rx).await, ApiEvent::VoiceSubscribed(true));
+
+            for expired in [true, false] {
+                let mut message = Writer::new();
+                message.boolean(4, true, false);
+                owner.send(msg::VA_ANNOUNCE_REQ, &message).await;
+                let ApiEvent::Announce(mut request) = event(&mut rx).await else {
+                    panic!("expected announcement");
+                };
+                if expired {
+                    request.route.voice.as_mut().unwrap().1 = Instant::now();
+                }
+                let run = h.voice_request_start_after(request.route);
+                let ack = owner.expect(msg::VA_ANNOUNCE_FINISHED).await;
+                if expired {
+                    assert!(ack.is_empty());
+                    assert_eq!(event(&mut rx).await, ApiEvent::VoiceStartFailed { run });
+                    assert!(owner.sync().await.is_empty());
+                } else {
+                    assert!(field(&ack, 1).unwrap().boolean());
+                    let start = owner.expect(msg::VA_REQUEST).await;
+                    assert!(field(&start, 1).unwrap().boolean());
+                }
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn hand_over_drops_audio_stop_and_answer_report_of_the_old_run() {
     local()
         .run_until(async {
@@ -1081,22 +1118,31 @@ async fn hand_over_drops_audio_stop_and_answer_report_of_the_old_run() {
             h.voice_send_audio(vec![1]);
             a.expect(msg::VA_AUDIO).await;
 
+            let mut announcement = Writer::new();
+            announcement.boolean(4, true, false);
+            a.send(msg::VA_ANNOUNCE_REQ, &announcement).await;
+            let ApiEvent::Announce(announcement) = event(&mut rx).await else {
+                panic!("expected announcement");
+            };
+
             let mut b = Peer::connect(port).await;
             b.hello("HA again").await;
             event(&mut rx).await;
             b.subscribe_voice(true).await;
             b.sync().await;
-            // The controller has not seen the hand-over yet: audio, stop and answer report of the
-            // old run. An announcement's report still goes to the owner.
+            // Контроллер ещё не видел смену владельца. Ни старый ответ, ни
+            // автостарт и звук вопроса не должны попасть в новый Assist.
             h.voice_send_audio(vec![2]);
             h.voice_request_stop();
             h.voice_answer_finished(true);
-            h.voice_announce_finished(false);
-            assert!(b.expect(msg::VA_ANNOUNCE_FINISHED).await.is_empty()); // success=false
-            assert!(b.sync().await.is_empty());
+            let run = h.voice_request_start_after(announcement.route);
+            h.voice_send_audio(vec![3]);
+            assert!(a.expect(msg::VA_ANNOUNCE_FINISHED).await.is_empty());
             assert!(a.sync().await.is_empty());
+            assert!(b.sync().await.is_empty());
             assert_eq!(event(&mut rx).await, ApiEvent::VoiceSubscribed(false));
             assert_eq!(event(&mut rx).await, ApiEvent::VoiceSubscribed(true));
+            assert_eq!(event(&mut rx).await, ApiEvent::VoiceStartFailed { run });
 
             // A new run on the new owner gets everything again.
             h.voice_request_start("");
@@ -1146,3 +1192,4 @@ async fn amplified_replies_still_meet_the_backlog_limit() {
 }
 
 mod entities;
+mod speaker_rpc;

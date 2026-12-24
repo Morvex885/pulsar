@@ -64,6 +64,8 @@ pub(super) mod key {
     pub const SELECT_LANGUAGE: u32 = 45;
     pub const SELECT_THINKING_SOUND: u32 = 46;
     pub const NUMBER_ASSIST_GAIN: u32 = 47;
+    // 48..=53 и 55..=57 — бывшие сущности управления голосовыми профилями.
+    pub const TEXT_SPEAKER: u32 = 54;
 }
 
 /// aioesphomeapi VoiceAssistantFeature: voice assistant, API audio, timers, announce, start
@@ -160,6 +162,7 @@ pub(super) struct Cache {
     zigbee_mode: StrState,
     zigbee_status: StrState,
     bt_status: StrState,
+    speaker: StrState,
     music_viz: StrState,
     thinking_sound: StrState,
     case_color: StrState,
@@ -204,6 +207,7 @@ impl Cache {
             zigbee_mode: StrState::default(),
             zigbee_status: StrState::default(),
             bt_status: StrState::default(),
+            speaker: StrState::default(),
             music_viz: StrState::default(),
             thinking_sound: StrState::default(),
             case_color: StrState::default(),
@@ -718,6 +722,14 @@ impl Server {
             ));
             out.push(text("zigbee", key::TEXT_ZIGBEE, "Zigbee", "mdi:zigbee"));
         }
+        if self.cfg.has_speaker_id && self.key.has_key {
+            out.push(text(
+                "speaker",
+                key::TEXT_SPEAKER,
+                "Speaker",
+                "mdi:account-voice",
+            ));
+        }
         // User-defined actions (HA registers esphome.<device>_<name>; every argument is required).
         let action = |name, key, args: &[(&str, u32)]| {
             let mut w = Writer::new();
@@ -1056,6 +1068,14 @@ impl Server {
                 to,
             );
         }
+        if self.cfg.has_speaker_id && self.key.has_key {
+            self.send_cached_str(
+                msg::TEXT_SENSOR_STATE,
+                key::TEXT_SPEAKER,
+                |c| &c.speaker,
+                to,
+            );
+        }
     }
 
     /// Reads RSSI and the IP into the cache (once at start, then on the 60 s timer only: a
@@ -1264,6 +1284,14 @@ impl Server {
                         self.send_str(msg::TEXT_SENSOR_STATE, key::TEXT_BLUETOOTH, &v, true, None);
                     }
                     self.cache.bt_status = StrState { has: true, v };
+                }
+            }
+            Publish::TextSensor(TextSensorId::Speaker, v) => {
+                if self.cfg.has_speaker_id && self.key.has_key {
+                    if on {
+                        self.send_str(msg::TEXT_SENSOR_STATE, key::TEXT_SPEAKER, &v, true, None);
+                    }
+                    self.cache.speaker = StrState { has: true, v };
                 }
             }
             Publish::Light(st) => {

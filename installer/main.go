@@ -202,16 +202,25 @@ func run() int {
 		return 0
 	}
 
+	return installSelected(chosen, installOne)
+}
+
+func installSelected(chosen []station, install func(station) (bool, string, bool)) int {
 	failed := 0
+	firstInstall := false
 	var notes []string
 	for _, st := range chosen {
-		ok, note, lost := installOne(st)
+		firstInstall = firstInstall || st.firstInstall
+		ok, note, lost := install(st)
 		if !ok || lost {
 			failed = 1
 		}
 		if note != "" {
 			notes = append(notes, st.serial+": "+note)
 		}
+	}
+	if firstInstall && failed == 0 && !opts.noEnable {
+		fmt.Println(tr("integration_hint"))
 	}
 	if len(notes) > 0 {
 		fmt.Println(tr("autostart_summary"))

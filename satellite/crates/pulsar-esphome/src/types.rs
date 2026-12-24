@@ -6,6 +6,7 @@ use pulsar_core::model::LedLayout;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::time::Instant;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceIdentity {
@@ -79,6 +80,8 @@ pub struct ApiConfig {
     /// Раскладка модели (`Model::led_layout`): object_id и имя лампы — «ring»/«Ring» или
     /// «panel»/«Panel».
     pub led_layout: LedLayout,
+    /// Есть модель голосовой биометрии, а значит, её сущности и действия.
+    pub has_speaker_id: bool,
     /// File holding the Noise encryption key (base64 of 32 bytes, as ESPHome's `api: encryption:
     /// key`). Missing or empty file: plaintext (and provisioning with the all-zeros key). HA may
     /// set or rotate it with NoiseEncryptionSetKeyRequest. None: encryption unsupported.
@@ -104,6 +107,7 @@ impl Default for ApiConfig {
             has_lux: true,
             has_hw_mic_mute: true,
             has_buttons: true,
+            has_speaker_id: false,
             has_auto_brightness: true,
             led_layout: LedLayout::default(),
             key_path: None,
@@ -193,12 +197,28 @@ pub struct TimerInfo {
     pub is_active: bool,
 }
 
+/// Маршрут ответа и право на автостарт только в исходном сеансе Assist.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AnnounceRoute {
+    pub(crate) client: u64,
+    pub(crate) voice: Option<(u64, Instant)>,
+}
+
+impl AnnounceRoute {
+    pub fn client_id(self) -> u64 {
+        self.client
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AnnounceRequest {
     pub media_id: String,
     pub text: String,
+    /// Маркер частного вопроса знакомства передаётся отдельно от URL его звука.
+    pub question_token: Option<String>,
     pub preannounce_media_id: String,
     pub start_conversation: bool,
+    pub route: AnnounceRoute,
 }
 
 /// api.proto MediaPlayerState.
@@ -393,6 +413,7 @@ pub enum ButtonId {
 pub enum TextSensorId {
     Zigbee = 1,
     Bluetooth = 2,
+    Speaker = 3,
 }
 
 /// User-defined actions; arguments (text | face, seconds).
@@ -448,6 +469,13 @@ pub enum ApiEvent {
     /// subscribed to the voice assistant; when ownership moves between clients (a newer
     /// subscriber, or the owner leaving while an older subscriber remains), false precedes true.
     VoiceSubscribed(bool),
+    /// Внутренний запрос профилей от владельца Assist. Payload не предназначен для журналов.
+    SpeakerRequest {
+        client: u64,
+        call_id: u32,
+        encrypted: bool,
+        payload: String,
+    },
     VoiceEvent {
         event: VaEvent,
         data: HashMap<String, String>,
