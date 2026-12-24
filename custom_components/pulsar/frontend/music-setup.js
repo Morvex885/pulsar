@@ -352,7 +352,11 @@ export class MusicSetup extends MusicFields {
     }
     if (!current()) return;
     this.checking = false;
-    p.render();
+    const search = this.picker.search;
+    if (search && !search.server && this.servers.length === 1) {
+      search.server = this.servers[0].entry_id;
+      this.picker.fetch(0);
+    } else p.render();
   }
 
   set(key, value) {
@@ -766,7 +770,9 @@ export class MusicSetup extends MusicFields {
       const value = input.value.trim();
       // Правка пробелов или отмена ввода не переносит URI в другую библиотеку.
       const pasted = event.inputType === "insertFromPaste" && event.data?.trim() === value;
-      const server = !pasted && value === this.saved?.[key] ? this.saved[`${key}_server`] :
+      const server = !pasted && value === s.selection.value ? s.selection.server :
+        !pasted && value === this.draft[key] ? this.draft[`${key}_server`] :
+        !pasted && value === this.saved?.[key] ? this.saved[`${key}_server`] :
         this.servers.length === 1 ? this.servers[0].entry_id : null;
       s.selection = { value, server };
       apply.disabled = !value;
@@ -824,6 +830,10 @@ export class MusicSetup extends MusicFields {
   }
 
   test(root) {
+    if (!this.saved || this.panel.dirty) {
+      root.append(hint(this.t("music_test_save")));
+      return;
+    }
     root.append(this.text("voice_test"));
     const examples = el("div", "", "music-group");
     const status = this.status;
@@ -837,7 +847,9 @@ export class MusicSetup extends MusicFields {
     };
     example("microphone-outline", this.t("music_test_current"),
       this.t(this.draft.agent_context ? "music_test_here" : "music_test_clarify"));
-    example("music-note-outline", this.phrase("default"), this.commandValue("default"), false);
+    if (this.saved.default) {
+      example("music-note-outline", this.phrase("default"), this.commandValue("default"), false);
+    }
     example("microphone-outline", this.t("music_test_other", { area: area || this.t("music_test_area") }),
       this.t(area ? "music_test_other_result" : "music_player_missing", { area }));
     root.append(examples);
@@ -861,6 +873,13 @@ export class MusicSetup extends MusicFields {
     this.section = section;
     if (section === "commands") this.playlistNames();
     this.panel.render();
+  }
+
+  dialogState() {
+    if (!this.section) return null;
+    // Незавершённый поиск не меняет черновик. Вернёмся в диалог выбора команды.
+    return { section: this.section, before: this.before, cleared: this.cleared,
+      path: this.path.filter(({ key }) => key !== "picker") };
   }
 
   checkpoint() {
@@ -919,7 +938,7 @@ export class MusicSetup extends MusicFields {
     const cancel = () => this.finish(true);
     const close = () => this.finish(true, true);
     if (!dialog.open) {
-      this.before = this.checkpoint();
+      this.before ??= this.checkpoint();
       dialog.oncancel = (event) => {
         event.preventDefault();
         close();

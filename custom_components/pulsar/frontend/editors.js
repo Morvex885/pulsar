@@ -657,7 +657,7 @@ function disableSkill(panel) {
 
 function profileShell(panel, title, className = "") {
   const titleId = "pulsar-profile-dialog-title";
-  const dialog = el("dialog", { class: `ui-dialog ${className}`.trim(), "aria-labelledby": titleId });
+  const dialog = el("dialog", { class: `ui-dialog profile-dialog ${className}`.trim(), "aria-labelledby": titleId });
   const close = makeButton("", () => dialog.close(), "text");
   close.setAttribute("aria-label", panel.t("profile_close"));
   close.append(icon("close"));

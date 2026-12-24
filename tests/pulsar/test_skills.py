@@ -1195,6 +1195,7 @@ async def test_currency_pipeline_keeps_agents_separate(
 
         ordinary = [
             "Пересчитай сто в рублях",
+            "Сколько будет сто в евро?",
             "100 сколько евро?",
             "А в евро?",
             "сто тугриков в евро",

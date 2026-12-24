@@ -4,6 +4,8 @@ import re
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 
+from homeassistant.generated.currencies import ACTIVE_CURRENCIES
+
 from ..models import CurrencyQuery, CurrencyReport, InvalidAmount
 from .numbers import plural, words
 
@@ -85,12 +87,16 @@ _FORMS = [*_CURRENCIES.items(), *_ALIASES]
 _NAMES = {
     word: code for code, forms in _FORMS for word in (*forms[:4], *forms[5:])
 }
-_NAMES.update({code.lower(): code for code in _CURRENCIES})
+_ISO = {code.lower() for code in ACTIVE_CURRENCIES}
+_NAMES.update({code: code.upper() for code in _ISO})
+# Неоднозначную валюту передаём агенту только после разбора всей фразы.
+_PESO = "песо"
+_NAMES[_PESO] = _PESO
 _NAMES.update({
     "иену": "JPY", "йену": "JPY", "лиру": "TRY", "турецкую лиру": "TRY",
     "гривну": "UAH", "рупию": "INR", "вону": "KRW", "чешскую крону": "CZK",
 })
-_CURRENCY = re.compile(r"\b(?:" + "|".join(sorted(_NAMES, key=len, reverse=True)) + r")\b", re.I)
+_CURRENCY = re.compile(r"\b(?:" + "|".join(sorted(_NAMES, key=len, reverse=True)) + r")\b")
 _AMOUNT_QUALIFIER = {
     "американск": "USD", "японск": "JPY", "китайск": "CNY", "британск": "GBP",
     "английск": "GBP", "швейцарск": "CHF", "казахск": "KZT", "казахстанск": "KZT",
@@ -103,7 +109,7 @@ _QUALIFIER = re.compile(r"\b(" + "|".join(_AMOUNT_QUALIFIER) + r")[а-я]*$")
 
 
 def _options(names: set[str]) -> str:
-    return "(" + "|".join(sorted(names)) + ")"
+    return "(" + "|".join(sorted(names, key=lambda name: (-len(name), name))) + ")"
 
 
 def _boundary(names: set[str], *, after_slot: bool) -> str:
@@ -121,10 +127,10 @@ _BANK = "(цб|центробанка)"
 _SUFFIX = f"[по [(текущему|сегодняшнему|нынешнему)] курсу [{_BANK}]] [{_DATE}]"
 _QUESTION = "[это] сколько [это] [(будет|получится|выйдет|составит)]"
 _MINOR = {"цент", "цента", "центов", "центе", "центах", "копейка", "копейки", "копейку", "копеек", "копейке", "копейках"}
-_ISO = {code.lower() for code in _CURRENCIES}
-_UNITS = set(_NAMES) | {"песо"}
-_TARGET = _options({word for _, forms in _FORMS for word in forms[7:]} | _ISO | {"песо"})
-_COUNTED = _options({forms[2] for _, forms in _FORMS} | _ISO | {"песо"})
+_UNITS = set(_NAMES)
+_TARGET_NAMES = {word for _, forms in _FORMS for word in forms[7:]} | _ISO | {_PESO}
+_TARGET = _options(_TARGET_NAMES)
+_COUNTED = _options({forms[2] for _, forms in _FORMS} | _ISO | {_PESO})
 _END = _boundary(_UNITS | _MINOR, after_slot=True)
 _START = _boundary(_UNITS, after_slot=False)
 _SIGN = _options(set(_CURRENCY_SYMBOLS))
@@ -149,6 +155,18 @@ def _conversions(*, with_preposition: bool) -> list[str]:
     ]
 
 
+def _reverse_conversions() -> list[str]:
+    target = _boundary(_TARGET_NAMES, after_slot=False)
+    return [
+        f"{_INTRO} сколько {question} {source} {_SUFFIX}"
+        for question in (
+            f"[(будет|получится)] в {target}",
+            f"[(будет|получится|я получу|мне дадут)] {_COUNTED} (за|в)",
+        )
+        for source in (f"{{q}} {_END}", f"{_options(_ISO)} {{q}}", f"{_SIGN}{{q}}", f"{{q}}{_SIGN}")
+    ]
+
+
 _RATE_START = f"{_INTRO} [(какой|какие)] [{_DATE}] [будет] [официальный] (курс|курсы) [{_BANK}] [у]"
 _RATE_END = f"[по {_BANK}] [будет] [{_DATE}]"
 _RATE_NAMES = {word for _, forms in _FORMS for word in (forms[0], forms[3])} | _ISO | {"песо"}
@@ -161,8 +179,7 @@ _LAST = _boundary(_UNITS, after_slot=True)
 PHRASES: dict[str, list[str]] = {
     "convert": [
         *_conversions(with_preposition=True),
-        f"{_INTRO} сколько [(будет|получится)] в {_TARGET} {{q}} {_END} {_SUFFIX}",
-        f"{_INTRO} сколько [(будет|получится|я получу|мне дадут)] {_COUNTED} (за|в) {{q}} {_END} {_SUFFIX}",
+        *_reverse_conversions(),
     ],
     "convert_rub": _conversions(with_preposition=False),
     "rate": [
@@ -240,8 +257,8 @@ _SHORT_SCALES = {"млрд": 10**9, "млн": 10**6, "тыс": 10**3, "к": 10**
 
 
 def _find_currency(text: str, *, conversion: bool = False) -> tuple[str, int, int] | None:
-    if match := _CURRENCY.search(text):
-        return _NAMES[match[0].lower()], *match.span()
+    if match := _CURRENCY.search(text.lower()):
+        return _NAMES[match[0]], *match.span()
     if conversion and (match := re.match(r"([A-Z]{3})\s", text)):
         return match[1], *match.span(1)
     if match := _CODE.search(text):
@@ -343,26 +360,26 @@ def _split_conversion(sentence: str) -> tuple[str, str] | None:
             return None
         source, target = text[:link.start()], text[link.end():]
     if not (quote := _NAMES.get(target.lower())):
-        return None
+        raise InvalidAmount
     return _SOURCE_SUFFIX.sub("", source), quote
 
 
 def _rate(sentence: str, when: str, cbr_only: bool) -> CurrencyQuery | None:
     text = _SOURCE_SUFFIX.sub("", sentence.lower())
-    if re.search(r"\bпесо\b", text):
-        return None
     if not (first := _CURRENCY.search(text)):
-        return None
+        raise InvalidAmount
     base = _NAMES[first[0]]
     tail = re.sub(r"(?: по (?:цб|центробанка))?(?: будет)?$", "", text[first.end():]).strip()
-    if not tail or tail.endswith(("почем", "по сколько", "сколько стоит")):
-        return CurrencyQuery("rate", base, None, 1, when, cbr_only)
+    if not tail or re.fullmatch(rf"(?:{_DATE} )?(?:почем|по сколько|сколько стоит)", tail):
+        return None if base == _PESO else CurrencyQuery("rate", base, None, 1, when, cbr_only)
 
     link, _, target = tail.partition(" ")
     if link in ("к", "в", "стоит"):
         if target not in _NAMES or (link == "к" and target not in _DATIVE):
             raise InvalidAmount
         quote = _NAMES[target]
+        if _PESO in (base, quote):
+            return None
         if link == "стоит":
             base, quote = quote, base
         return CurrencyQuery("rate", base, quote, 1, when, cbr_only)
@@ -374,6 +391,8 @@ def _rate(sentence: str, when: str, cbr_only: bool) -> CurrencyQuery | None:
             raise InvalidAmount
         codes[_NAMES[match[0]]] = None
         tail = tail[match.end():].lstrip()
+    if _PESO in codes:
+        return None
     if len(codes) == 1:
         return CurrencyQuery("rate", base, None, 1, when, cbr_only)
     return CurrencyQuery("all", None, None, 1, when, cbr_only, tuple(codes))
@@ -395,7 +414,7 @@ def parse(trigger: dict) -> CurrencyQuery | None:
         return _rate(sentence, when, cbr_only)
 
     if not (parts := _split_conversion(sentence)):
-        return None
+        raise InvalidAmount
     text, quote = parts
     prefix = _AMOUNT_PREFIX.match(text)
     text = text[prefix.end():]
@@ -410,10 +429,8 @@ def parse(trigger: dict) -> CurrencyQuery | None:
             raise InvalidAmount
     elif symbol:
         base, start, end = symbol, 0, 0
-    elif text.rpartition(" ")[2].lower() in _MINOR:
-        raise InvalidAmount
     else:
-        return None
+        raise InvalidAmount
     before, after = text[:start].lower().strip(), text[end:].lower().strip()
     if qualifier := _QUALIFIER.search(before):
         if _AMOUNT_QUALIFIER[qualifier[1]] != base:
@@ -423,6 +440,8 @@ def parse(trigger: dict) -> CurrencyQuery | None:
     required = bool(prefix[1]) or (not before and not after and bool(_REVERSE.match(sentence)))
     if (amount := _conversion_amount(base, before, after, required)) is None:
         raise InvalidAmount
+    if _PESO in (base, quote):
+        return None
     return CurrencyQuery("convert", base, quote, float(amount), when, cbr_only)
 
 

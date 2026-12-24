@@ -357,7 +357,7 @@ For example, searching the general catalog is not enough to “Play a song from 
 
 Open **Pulsar → Commands and speech → Default mode** to choose a mode and see which voice devices currently match. Select **Pulsar speakers only** to limit the instructions to Pulsar. You can also enable command rules in all conversations and apply speech style on satellites only, everywhere or nowhere, or turn the instructions off.
 
-Select an agent to override the default. Choose **Use default mode** to follow the default again. In **Preview**, compare instructions for different agents and conversation sources. Select **Save** and start a new conversation.
+Select an agent to override the default. Choose **Use default mode** to follow the default again. Select **Apply** after choosing a default or individual mode. In **Preview**, compare instructions for different agents and conversation sources. Select **Save** and start a new conversation.
 
 </details>
 
@@ -384,6 +384,7 @@ Local likes require the ESPHome “Voice command” event and matching track URI
 **Weather → Measurement units.** By default, home forecasts use the selected entity's units and forecasts for other cities use HA system units. Set temperature, wind speed, pressure, and precipitation units separately for the entire home. Reply language does not affect units.
 
 **Exchange rates.** Select the built-in Central Bank of Russia source, a sensor with `Valute` and `Date` attributes, or your own rates-table sensor. For example, `base: EUR` and `rates: {USD: 1.25, GBP: 0.8}` mean one euro buys 1.25 dollars or 0.8 pounds. The `date` is optional. See “How to prepare a sensor” for an HA template. For AI, expose the resulting sensor to Assist. By default, the central bank source quotes rates in rubles and the table uses HA's currency. Override this in “Default currency”. In Russian, name one or more currencies: «Курс евро», «Курс доллара и юаня». For conversions, name both currencies: «Сто долларов сколько в рублях?». General Russian questions such as «Какие курсы сегодня?» and incomplete requests go to the Assist agent. For Extended OpenAI Conversation, open “Extended OpenAI → Functions” in the skill settings, select “Copy Functions”, and add the `pulsar__exchange_rate` block to the agent's Functions list.
+Then select “Copy prompt fragment” and add it to the agent's prompt. When updating, replace only the old exchange-rate fragment and keep all other instructions.
 
 In **Weather** or **Exchange rates**, expand **Voice response** to set text or a template. It is saved with the selected skill’s settings. A template changes replies to built-in phrases but not AI replies. Without `{{ answer }}`, the text replaces both the usual reply and any error. For example, `According to my data, {{ answer }}` prefixes the usual reply, and `{{ sentence }}` inserts the original phrase. To vary by language, use `{% if language == 'en' %}Listen: {% else %}Слушай: {% endif %}{{ answer }}`. The template runs without access to HA states. Clear the field to restore the normal reply. Use HA automations with a Sentence trigger for your own commands and actions, and disable an overlapping skill to avoid duplicate replies.
 

@@ -62,7 +62,7 @@ class PulsarPanel extends HTMLElement {
       drafts.set(this.hass.connection, {
         entry: this.entryId, revision: this.revision, user: this.hass.user.id,
         view: this.view, draft: this.draft,
-        musicSection: this.musicSetup?.section,
+        musicDialog: this.musicSetup?.dialogState(),
       });
     }
   }
@@ -241,6 +241,13 @@ class PulsarPanel extends HTMLElement {
       if (token !== this.epoch) return;
       this.failure = err.code || "connection";
     }
+    // Фоновое обновление при входе не должно закрывать уже открытый выбор режима.
+    if (this.dialog?.open && this.dialog.classList.contains("profile-dialog")) {
+      this.dialog.addEventListener("close", () => {
+        if (token === this.epoch && this.isConnected) this.render();
+      }, { once: true, signal: this.signal });
+      return;
+    }
     this.render();
   }
   async confirm(title, body, actionLabel, cancelLabel = this.t("keep_editing"), style = "danger") {
@@ -373,7 +380,7 @@ class PulsarPanel extends HTMLElement {
     if (saved.view !== this.view) return;
     drafts.delete(this.hass.connection);
     this.draft = saved.draft;
-    if (this.musicSetup) this.musicSetup.section = saved.musicSection;
+    if (this.musicSetup && saved.musicDialog) Object.assign(this.musicSetup, saved.musicDialog);
     this.changed();
   }
   profileAgents(agents) {
