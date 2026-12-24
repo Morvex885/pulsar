@@ -24,95 +24,162 @@ _ORDINALS = (
     "двадцать девятое", "тридцатое", "тридцать первое",
 )
 
+# Единственное число, формы для 2–4 и 5+, родительный ед., род,
+# дательный ед., предложный ед. и мн., винительный мн.
+_CURRENCIES = {
+    "USD": ("доллар", "доллара", "долларов", "доллара", "m", "доллару", "долларе", "долларах", "доллары"),
+    "EUR": ("евро", "евро", "евро", "евро", "m", "евро", "евро", "евро", "евро"),
+    "CNY": ("юань", "юаня", "юаней", "юаня", "m", "юаню", "юане", "юанях", "юани"),
+    "GBP": ("фунт", "фунта", "фунтов", "фунта", "m", "фунту", "фунте", "фунтах", "фунты"),
+    "JPY": ("иена", "иены", "иен", "иены", "f", "иене", "иене", "иенах", "иены"),
+    "CHF": ("франк", "франка", "франков", "франка", "m", "франку", "франке", "франках", "франки"),
+    "KZT": ("тенге", "тенге", "тенге", "тенге", "m", "тенге", "тенге", "тенге", "тенге"),
+    "TRY": ("лира", "лиры", "лир", "лиры", "f", "лире", "лире", "лирах", "лиры"),
+    "UAH": ("гривна", "гривны", "гривен", "гривны", "f", "гривне", "гривне", "гривнах", "гривны"),
+    "AED": ("дирхам", "дирхама", "дирхамов", "дирхама", "m", "дирхаму", "дирхаме", "дирхамах", "дирхамы"),
+    "GEL": ("лари", "лари", "лари", "лари", "m", "лари", "лари", "лари", "лари"),
+    "AMD": ("драм", "драма", "драмов", "драма", "m", "драму", "драме", "драмах", "драмы"),
+    "UZS": ("сум", "сума", "сумов", "сума", "m", "суму", "суме", "сумах", "сумы"),
+    "KGS": ("сом", "сома", "сомов", "сома", "m", "сому", "соме", "сомах", "сомы"),
+    "TJS": ("сомони", "сомони", "сомони", "сомони", "m", "сомони", "сомони", "сомони", "сомони"),
+    "INR": ("рупия", "рупии", "рупий", "рупии", "f", "рупии", "рупии", "рупиях", "рупии"),
+    "THB": ("бат", "бата", "батов", "бата", "m", "бату", "бате", "батах", "баты"),
+    "PLN": ("злотый", "злотых", "злотых", "злотого", "m", "злотому", "злотом", "злотых", "злотые"),
+    "KRW": ("вона", "воны", "вон", "воны", "f", "воне", "воне", "вонах", "воны"),
+    "AZN": ("манат", "маната", "манатов", "маната", "m", "манату", "манате", "манатах", "манаты"),
+    "VND": ("донг", "донга", "донгов", "донга", "m", "донгу", "донге", "донгах", "донги"),
+    "RUB": ("рубль", "рубля", "рублей", "рубля", "m", "рублю", "рубле", "рублях", "рубли"),
+}
+
+
+def _qualified(code: str, stem: str) -> tuple[str, ...]:
+    forms = _CURRENCIES[code]
+    endings = (
+        ("ая", "ие", "их", "ой", "", "ой", "ой", "их", "ие")
+        if forms[4] == "f" else
+        ("ий", "их", "их", "ого", "", "ому", "ом", "их", "ие")
+    )
+    return tuple(f"{stem}{end} {word}" if end else word for end, word in zip(endings, forms))
+
+
+_CURRENCIES.update({
+    "BYN": _qualified("RUB", "белорусск"),
+    "CAD": _qualified("USD", "канадск"),
+    "AUD": _qualified("USD", "австралийск"),
+    "EGP": _qualified("GBP", "египетск"),
+    "CZK": ("чешская крона", "чешские кроны", "чешских крон", "чешской кроны",
+            "f", "чешской кроне", "чешской кроне", "чешских кронах", "чешские кроны"),
+})
+_CURRENCY_SYMBOLS = {"$": "USD", "€": "EUR", "£": "GBP", "₽": "RUB"}
+_ALIASES = [
+    ("USD", tuple(word.replace("доллар", "бакс") for word in _CURRENCIES["USD"])),
+    ("JPY", tuple(word.replace("иен", "йен") for word in _CURRENCIES["JPY"])),
+    ("RUB", _qualified("RUB", "российск")),
+    ("TRY", _qualified("TRY", "турецк")),
+    *(
+        (code, tuple(f"{word} {suffix}" if i != 4 else word for i, word in enumerate(_CURRENCIES[code])))
+        for code, suffix in (("USD", "сша"), ("GBP", "стерлингов"))
+    ),
+]
+_FORMS = [*_CURRENCIES.items(), *_ALIASES]
+_NAMES = {
+    word: code for code, forms in _FORMS for word in (*forms[:4], *forms[5:])
+}
+_NAMES.update({code.lower(): code for code in _CURRENCIES})
+_NAMES.update({
+    "иену": "JPY", "йену": "JPY", "лиру": "TRY", "турецкую лиру": "TRY",
+    "гривну": "UAH", "рупию": "INR", "вону": "KRW", "чешскую крону": "CZK",
+})
+_CURRENCY = re.compile(r"\b(?:" + "|".join(sorted(_NAMES, key=len, reverse=True)) + r")\b", re.I)
+_AMOUNT_QUALIFIER = {
+    "американск": "USD", "японск": "JPY", "китайск": "CNY", "британск": "GBP",
+    "английск": "GBP", "швейцарск": "CHF", "казахск": "KZT", "казахстанск": "KZT",
+    "турецк": "TRY", "украинск": "UAH", "эмиратск": "AED", "грузинск": "GEL",
+    "армянск": "AMD", "узбекск": "UZS", "киргизск": "KGS", "таджикск": "TJS",
+    "индийск": "INR", "тайск": "THB", "польск": "PLN", "корейск": "KRW",
+    "южнокорейск": "KRW", "азербайджанск": "AZN", "вьетнамск": "VND", "российск": "RUB",
+}
+_QUALIFIER = re.compile(r"\b(" + "|".join(_AMOUNT_QUALIFIER) + r")[а-я]*$")
+
+
+def _options(names: set[str]) -> str:
+    return "(" + "|".join(sorted(names)) + ")"
+
+
+def _boundary(names: set[str], *, after_slot: bool) -> str:
+    # Hassil перебирает все границы слота. Из «канадского доллара» оставляем
+    # только «доллара» после слота, иначе HA пропустит соседнюю автоматизацию.
+    return _options({
+        name for name in names
+        if " " not in name or name.split()[int(after_slot)] not in names
+    })
+
+
+_INTRO = "[а] [пожалуйста] [(скажи|скажите|подскажи|подскажите|посчитай|посчитайте|пересчитай|пересчитайте)]"
+_DATE = "(сейчас|сегодня|на сегодня|завтра|на завтра|на данный момент|теперь)"
+_BANK = "(цб|центробанка)"
+_SUFFIX = f"[по [(текущему|сегодняшнему|нынешнему)] курсу [{_BANK}]] [{_DATE}]"
+_QUESTION = "[это] сколько [это] [(будет|получится|выйдет|составит)]"
+_MINOR = {"цент", "цента", "центов", "центе", "центах", "копейка", "копейки", "копейку", "копеек", "копейке", "копейках"}
+_ISO = {code.lower() for code in _CURRENCIES}
+_UNITS = set(_NAMES) | {"песо"}
+_TARGET = _options({word for _, forms in _FORMS for word in forms[7:]} | _ISO | {"песо"})
+_COUNTED = _options({forms[2] for _, forms in _FORMS} | _ISO | {"песо"})
+_END = _boundary(_UNITS | _MINOR, after_slot=True)
+_START = _boundary(_UNITS, after_slot=False)
+_SIGN = _options(set(_CURRENCY_SYMBOLS))
+
+
+def _conversions(*, with_preposition: bool) -> list[str]:
+    if with_preposition:
+        end = f"в {_TARGET} [([это] сколько [будет]|будет)] {_SUFFIX}"
+        link = f"[(это|{_QUESTION})] "
+    else:
+        end = f"{_QUESTION} {_COUNTED} {_SUFFIX}"
+        link = ""
+    # После кода может идти ещё одно число. Весь хвост до предлога
+    # разбирается один раз, включая дату и связку «это сколько».
+    words = _boundary((_UNITS - _ISO) | _MINOR, after_slot=True)
+    return [
+        f"{{q}} {words} [наличными] {_SUFFIX} {link}{end}",
+        f"{{q}} {_options(_ISO)} [{{tail}}] {end}",
+        f"{_START} [{{q}}] {end}",
+        f"{_INTRO} [(переведи|конвертируй)] [примерно] {_SIGN}{{q}} {end}",
+        f"{{q}}{_SIGN} {_SUFFIX} {link}{end}",
+    ]
+
+
+_RATE_START = f"{_INTRO} [(какой|какие)] [{_DATE}] [будет] [официальный] (курс|курсы) [{_BANK}] [у]"
+_RATE_END = f"[по {_BANK}] [будет] [{_DATE}]"
+_RATE_NAMES = {word for _, forms in _FORMS for word in (forms[0], forms[3])} | _ISO | {"песо"}
+_RATE_NAME = _options(_RATE_NAMES)
+_DATIVE = {forms[5] for _, forms in _FORMS} | _ISO | {"юани"}
+_FIRST = _boundary(_RATE_NAMES, after_slot=False)
+_LAST = _boundary(_UNITS, after_slot=True)
+
+
 PHRASES: dict[str, list[str]] = {
     "convert": [
-        (
-            "{q} в ([(белорусских|белорусские|канадских|канадские|австралийских|"
-            "австралийские|турецких|турецкие|египетских|египетские)] "
-            "(рубли|долларах|доллары|евро|юанях|юани|фунтах|фунты|иенах|иены|"
-            "йенах|йены|франках|франки|тенге|лирах|лиры|гривнах|гривны|дирхамах|дирхамы|"
-            "лари|драмах|драмы|сумах|сумы|сомах|сомы|сомони|рупиях|рупии|батах|баты|"
-            "злотых|вонах|воны|манатах|манаты|донгах|донги)|белорусских рублях|"
-            "чешских кронах|чешские кроны) "
-            "[по [(текущему|сегодняшнему|нынешнему)] курсу] [(сегодня|сейчас)]"
-        ),
-        # И курс, и перевод «в рублях» должны давать ровно одно совпадение.
-        (
-            "{q} в рублях [по [(текущему|сегодняшнему|нынешнему)] курсу] "
-            "[будет] [(сейчас|сегодня|на сегодня|на завтра|завтра)]"
-        ),
+        *_conversions(with_preposition=True),
+        f"{_INTRO} сколько [(будет|получится)] в {_TARGET} {{q}} {_END} {_SUFFIX}",
+        f"{_INTRO} сколько [(будет|получится|я получу|мне дадут)] {_COUNTED} (за|в) {{q}} {_END} {_SUFFIX}",
     ],
-    "convert_rub": [
-        (
-            "{q} сколько рублей [по "
-            "[(текущему|сегодняшнему|нынешнему)] курсу] [(сегодня|сейчас)]"
-        )
-    ],
+    "convert_rub": _conversions(with_preposition=False),
     "rate": [
-        (
-            "[а] [какой] [(сейчас|сегодня|теперь|завтра)] [будет] курс "
-            "[(цб|центробанка)] (доллара|бакса|евро|юаня|фунта|иены|йены|франка|"
-            "тенге|белорусского рубля|лиры|турецкой лиры|гривны|дирхама|лари|драма|"
-            "сума|сома|сомони|рупии|бата|злотого|чешской кроны|воны|маната|донга|"
-            "канадского доллара|австралийского доллара|египетского фунта) "
-            "[к рублю] [будет] [(сейчас|сегодня|на сегодня|на завтра|завтра)]"
-        ),
-        (
-            "[а] (почем|почём|сколько [сейчас] стоит|сколько будет стоить) "
-            "[(сейчас|сегодня|завтра)] (доллар|бакс|евро|юань|фунт|иена|йена|франк|"
-            "тенге|белорусский рубль|лира|турецкая лира|гривна|дирхам|лари|драм|сум|"
-            "сом|сомони|рупия|бат|злотый|чешская крона|вона|манат|донг|канадский доллар|"
-            "австралийский доллар|египетский фунт) [(сейчас|сегодня|завтра|на завтра)]"
-        ),
-        (
-            "а [(сейчас|сегодня|завтра)] (доллар|доллара|бакс|евро|юань|юаня|фунт|"
-            "фунта|иена|иены|йена|йены|франк|франка|тенге|белорусский рубль|"
-            "белорусского рубля|лира|лиры|гривна|гривны|дирхам|дирхама|лари|драм|"
-            "драма|сум|сума|сом|сома|сомони|рупия|рупии|бат|бата|злотый|злотого|"
-            "чешская крона|чешской кроны|вона|воны|манат|маната|донг|донга|"
-            "канадский доллар|канадского доллара|австралийский доллар|"
-            "австралийского доллара|египетский фунт|египетского фунта) "
-            "[(сейчас|сегодня|завтра|на завтра)]"
-        ),
+        f"{_RATE_START} {_RATE_NAME} {_RATE_END}",
+        f"{_INTRO} (почем|почём|по сколько|сколько [сейчас] стоит|сколько будет стоить) "
+        f"[{_DATE}] [(один|одна)] {_RATE_NAME} {_RATE_END}",
+        f"{_INTRO} сколько {_DATE} {_RATE_NAME} {_RATE_END}",
+        f"{_INTRO} {_RATE_NAME} [{_DATE}] (почем|почём|по сколько|сколько стоит) {_RATE_END}",
+        f"{_INTRO} сколько {_COUNTED} стоит {_RATE_NAME} {_RATE_END}",
+        f"а [{_DATE}] {_RATE_NAME} {_RATE_END}",
     ],
     "all": [
-        (
-            "[а] [(какой|какие)] [(сейчас|сегодня|завтра)] [будет] (курс|курсы) "
-            "[(валют|валюты|рубля)] [(цб|центробанка)] [будет] [(сейчас|сегодня|на сегодня|на завтра|завтра)]"
-        )
+        f"({_RATE_START}|{_INTRO} сколько стоят) {_FIRST} [{{q}}] {_LAST} {_RATE_END}",
     ],
 }
 
-# Единственное число, формы для 2–4 и 5+, родительный ед., род и шаблон поиска.
-_CURRENCIES = {
-    'BYN': ('белорусский рубль', 'белорусских рубля', 'белорусских рублей', 'белорусского рубля', 'm', r'белорус[а-я]*\s+рубл|\bbyn\b'),
-    'CAD': ('канадский доллар', 'канадских доллара', 'канадских долларов', 'канадского доллара', 'm', r'канадск[а-я]*\s+доллар|\bcad\b'),
-    'AUD': ('австралийский доллар', 'австралийских доллара', 'австралийских долларов', 'австралийского доллара', 'm', r'австралийск[а-я]*\s+доллар|\baud\b'),
-    'EGP': ('египетский фунт', 'египетских фунта', 'египетских фунтов', 'египетского фунта', 'm', r'египетск[а-я]*\s+фунт|\begp\b'),
-    'CZK': ('чешская крона', 'чешские кроны', 'чешских крон', 'чешской кроны', 'f', r'чешск[а-я]*\s+крон|\bczk\b'),
-    'TJS': ('сомони', 'сомони', 'сомони', 'сомони', 'm', 'сомони|\\btjs\\b'),
-    'USD': ('доллар', 'доллара', 'долларов', 'доллара', 'm', r'доллар[а-я]*(?:\s+сша\b)?|бакс|\$|\busd\b'),
-    'EUR': ('евро', 'евро', 'евро', 'евро', 'm', 'евро|€|\\beur\\b'),
-    'CNY': ('юань', 'юаня', 'юаней', 'юаня', 'm', 'юан|\\bcny\\b'),
-    'GBP': ('фунт', 'фунта', 'фунтов', 'фунта', 'm', r'фунт[а-я]*(?:\s+стерлингов\b)?|£|\bgbp\b'),
-    'JPY': ('иена', 'иены', 'иен', 'иены', 'f', '\\b[ий]ен|\\bjpy\\b'),
-    'CHF': ('франк', 'франка', 'франков', 'франка', 'm', 'франк|\\bchf\\b'),
-    'KZT': ('тенге', 'тенге', 'тенге', 'тенге', 'm', 'тенге|\\bkzt\\b'),
-    'TRY': ('лира', 'лиры', 'лир', 'лиры', 'f', '\\bлир(а|ы|у|ах)?\\b|\\btry\\b'),
-    'UAH': ('гривна', 'гривны', 'гривен', 'гривны', 'f', 'гривн|гривен|\\buah\\b'),
-    'AED': ('дирхам', 'дирхама', 'дирхамов', 'дирхама', 'm', 'дирхам|\\baed\\b'),
-    'GEL': ('лари', 'лари', 'лари', 'лари', 'm', '\\bлари\\b|\\bgel\\b'),
-    'AMD': ('драм', 'драма', 'драмов', 'драма', 'm', '\\bдрам(а|ов|ы|ах)?\\b|\\bamd\\b'),
-    'UZS': ('сум', 'сума', 'сумов', 'сума', 'm', '\\bсум(а|ов|ы|ах)?\\b|\\buzs\\b'),
-    'KGS': ('сом', 'сома', 'сомов', 'сома', 'm', '\\bсом(а|ов|ы|ах)?\\b|\\bkgs\\b'),
-    'INR': ('рупия', 'рупии', 'рупий', 'рупии', 'f', 'рупи|\\binr\\b'),
-    'THB': ('бат', 'бата', 'батов', 'бата', 'm', '\\bбат(а|ов|ы|ах)?\\b|\\bthb\\b'),
-    'PLN': ('злотый', 'злотых', 'злотых', 'злотого', 'm', 'злот|\\bpln\\b'),
-    'KRW': ('вона', 'воны', 'вон', 'воны', 'f', '\\bвон(а|ы|ах)?\\b|\\bkrw\\b'),
-    'AZN': ('манат', 'маната', 'манатов', 'маната', 'm', 'манат|\\bazn\\b'),
-    'VND': ('донг', 'донга', 'донгов', 'донга', 'm', 'донг|\\bvnd\\b'),
-    'RUB': ('рубль', 'рубля', 'рублей', 'рубля', 'm', 'рубл|\\brub\\b|₽'),
-}
+
 _NUMBER_WORDS = {
     'ноль': 0, 'нуль': 0, 'один': 1, 'одна': 1, 'одну': 1,
     'два': 2, 'две': 2, 'три': 3, 'четыре': 4, 'пять': 5,
@@ -123,52 +190,58 @@ _NUMBER_WORDS = {
     'восемьдесят': 80, 'девяносто': 90, 'сто': 100, 'сотню': 100, 'двести': 200,
     'триста': 300, 'четыреста': 400, 'пятьсот': 500, 'шестьсот': 600, 'семьсот': 700,
     'восемьсот': 800, 'девятьсот': 900, 'полтора': 1.5, 'полторы': 1.5,
+    "нуле": 0, "нуля": 0, "одном": 1, "одной": 1, "одного": 1,
+    "двух": 2, "трех": 3, "четырех": 4, "пяти": 5, "шести": 6, "семи": 7,
+    "восьми": 8, "девяти": 9, "десяти": 10, "одиннадцати": 11, "двенадцати": 12,
+    "тринадцати": 13, "четырнадцати": 14, "пятнадцати": 15, "шестнадцати": 16,
+    "семнадцати": 17, "восемнадцати": 18, "девятнадцати": 19, "двадцати": 20,
+    "тридцати": 30, "сорока": 40, "пятидесяти": 50, "шестидесяти": 60,
+    "семидесяти": 70, "восьмидесяти": 80, "девяноста": 90, "ста": 100,
+    "сотня": 100, "сотне": 100, "сотни": 100, "двухстах": 200, "трехстах": 300,
+    "четырехстах": 400, "пятистах": 500, "шестистах": 600, "семистах": 700,
+    "восьмистах": 800, "девятистах": 900, "двухсот": 200, "трехсот": 300,
+    "четырехсот": 400, "пятисот": 500, "шестисот": 600, "семисот": 700,
+    "восьмисот": 800, "девятисот": 900, "полутора": 1.5,
 }
 
 _CODE = re.compile(r"\b([A-Z]{3})(?:\s+(?i:сегодня|на завтра|завтра|сейчас))?[.?!]*\s*$")
 _EXPLICIT_CBR = re.compile(r"\b(?:цб|центробанк[ауеом]*)\b", re.IGNORECASE)
-_RUB_TARGET = re.compile(r"(?<!\s)\s+(?:к рублю|в рублях)\b", re.IGNORECASE)
-_RATE_PREFIX = re.compile(
-    r"^\s*(?:а\s+)?(?:какой\s+)?(?:(?:сейчас|сегодня|теперь|завтра)\s+)?(?:будет\s+)?курс\s+",
-    re.IGNORECASE,
+_INTRO_PREFIX = re.compile(
+    r"^(?:а )?(?:пожалуйста )?(?:(?:подскажи|скажи|посчитай|пересчитай)(?:те)? )?", re.I
 )
 _AMOUNT_PREFIX = re.compile(
-    r"^\s*(?:а\s+)?(?:пожалуйста\s*,?\s+)?"
     r"(?:(?:переведи(?:те)?|конвертируй(?:те)?|сколько"
     r"(?:\s+(?:сейчас|сегодня|завтра))?(?:\s+(?:будет(?:\s+стоить)?|стоит|получится))?)\s+)?"
     r"(?:(примерно|около|приблизительно|порядка)\s+)?",
     re.IGNORECASE,
 )
-_AMOUNT_QUALIFIER = re.compile(
-    r"\b(?:американск|японск|китайск|британск|английск|швейцарск|казах(?:стан)?ск|"
-    r"турецк|украинск|эмиратск|грузинск|армянск|узбекск|киргизск|таджикск|"
-    r"индийск|тайск|польск|(?:южно)?корейск|азербайджанск|вьетнамск|российск)[а-я]*\s+$"
-)
-_CURRENCY_PATTERNS = {
-    code: re.compile(rf"(?:{forms[-1]})(?:(?<=[а-я])[а-я]+)?")
-    for code, forms in _CURRENCIES.items()
-}
-_CURRENCY_SYMBOLS = {"$": "USD", "€": "EUR", "£": "GBP", "₽": "RUB"}
 _SOURCE_SUFFIX = re.compile(
-    r"(?<!\s)(?:\s+(?:наличными|сейчас|(?:на\s+)?(?:сегодня|завтра)|"
+    r"(?<!\s)(?:\s+(?:наличными|сейчас|теперь|на данный момент|(?:на\s+)?(?:сегодня|завтра)|"
     r"по\s+(?:(?:текущему|сегодняшнему|нынешнему)\s+)?"
     rf"курсу(?:\s+{_EXPLICIT_CBR.pattern})?)){{1,3}}$",
     re.IGNORECASE,
 )
-_MINOR_AMOUNT = re.compile(r"(?:и\s++)?(.+?)(?<!\s)\s+(цент(?:а|ов)?|копе(?:йк[аиу]|ек))")
+_MINOR_AMOUNT = re.compile(r"(?:и )?(.+) " + _options(_MINOR))
 _MINOR_CURRENCIES = {"USD", "EUR", "CAD", "AUD"}
 _AMOUNT_TOKENS = re.compile(
-    r"\d+(?:[ \u00a0\u202f]\d{3}(?!\d))*(?:[.,]\d+)?|[.,]\d+|[а-я]+\.?|\S"
+    r"\d+(?: \d{3}(?!\d))*(?:[.,]\d+)?|[.,]\d+|с половиной\b|[а-я]+\.?|\S"
 )
-_SCALES = (("миллиард", 10**9), ("миллион", 10**6), ("тысяч", 10**3), ("тыщ", 10**3))
+_SCALES = {
+    stem + ending: value
+    for stem, value, endings in (
+        ("тысяч", 10**3, ("а", "и", "", "у", "е", "ах")),
+        ("тыщ", 10**3, ("а", "и", "", "у", "е", "ах")),
+        ("миллион", 10**6, ("", "а", "ов", "е", "ах")),
+        ("миллиард", 10**9, ("", "а", "ов", "е", "ах")),
+    )
+    for ending in endings
+}
 _SHORT_SCALES = {"млрд": 10**9, "млн": 10**6, "тыс": 10**3, "к": 10**3}
 
 
 def _find_currency(text: str, *, conversion: bool = False) -> tuple[str, int, int] | None:
-    lowered = text.lower().replace("ё", "е")
-    for code, pattern in _CURRENCY_PATTERNS.items():
-        if match := pattern.search(lowered):
-            return code, *match.span()
+    if match := _CURRENCY.search(text):
+        return _NAMES[match[0].lower()], *match.span()
     if conversion and (match := re.match(r"([A-Z]{3})\s", text)):
         return match[1], *match.span(1)
     if match := _CODE.search(text):
@@ -176,8 +249,10 @@ def _find_currency(text: str, *, conversion: bool = False) -> tuple[str, int, in
     return None
 
 
-def _detect(text: str) -> str | None:
-    return found[0] if (found := _find_currency(text)) else None
+def _normalize(sentence: str) -> str:
+    text = " ".join(sentence.replace("ё", "е").replace("Ё", "Е").split()).rstrip("?!. ")
+    text = re.sub(r"(?<=[а-яА-Яa-zA-Z]), *|(?<=\d), *(?=[а-яА-Яa-zA-Z])", " ", text)
+    return re.sub(r" [—–-] (?=(?:это|сколько|в)\b)", " ", text, flags=re.I)
 
 
 def _amount(text: str) -> Decimal | None:
@@ -197,14 +272,22 @@ def _amount(text: str) -> Decimal | None:
                 return None
             current = Decimal("".join(token.split()).replace(",", "."))
             limit = 0
+        elif token == "с половиной":
+            if current is None or current != current.to_integral_value() or previous == "и":
+                return None
+            current += Decimal("0.5")
+            limit = 0
         elif token == "и":
-            if not previous or previous == "и":
+            if not previous or previous in ("и", "с половиной"):
                 return None
         else:
             word = token.removesuffix(".")
-            scale = _SHORT_SCALES.get(word) or next(
-                (value for stem, value in _SCALES if word.startswith(stem)), None
-            )
+            if word == "полмиллиона":
+                if current is not None:
+                    return None
+                current, scale = Decimal("0.5"), 10**6
+            else:
+                scale = _SHORT_SCALES.get(word) or _SCALES.get(word)
             if (scale is None or scale >= previous_scale or previous == "и"
                     or (word == "к" and current is None)):
                 return None
@@ -216,9 +299,9 @@ def _amount(text: str) -> Decimal | None:
     return (total or Decimal(0)) + (current or Decimal(0))
 
 
-def _conversion_amount(base: str, before: str, after: str, approximate: bool) -> Decimal | None:
+def _conversion_amount(base: str, before: str, after: str, required: bool) -> Decimal | None:
     if not before and not after:
-        return None if approximate else Decimal(1)
+        return None if required else Decimal(1)
     if not after:
         return _amount(before)
     if not before:
@@ -239,49 +322,106 @@ def _conversion_amount(base: str, before: str, after: str, approximate: bool) ->
     return major + units / 100
 
 
+_REVERSE = re.compile(
+    rf"^сколько (?:(?:будет|получится) )?(?:в {_TARGET} |"
+    rf"(?:(?:я получу|мне дадут) )?{_COUNTED} (?:за|в) )", re.I
+)
+_LINK = re.compile(
+    r" (?:(?:это )?сколько (?:это )?(?:(?:будет|получится|выйдет|составит) )?(?:в )?|(?:это )?в )",
+    re.I,
+)
+
+
+def _split_conversion(sentence: str) -> tuple[str, str] | None:
+    text = _SOURCE_SUFFIX.sub("", sentence)
+    if reverse := _REVERSE.match(text):
+        target = reverse[1] or reverse[2]
+        source = text[reverse.end():]
+    else:
+        text = re.sub(r" (?:это )?(?:сколько(?: будет)?|будет)$", "", text, flags=re.I)
+        if not (link := _LINK.search(text)):
+            return None
+        source, target = text[:link.start()], text[link.end():]
+    if not (quote := _NAMES.get(target.lower())):
+        return None
+    return _SOURCE_SUFFIX.sub("", source), quote
+
+
+def _rate(sentence: str, when: str, cbr_only: bool) -> CurrencyQuery | None:
+    text = _SOURCE_SUFFIX.sub("", sentence.lower())
+    if re.search(r"\bпесо\b", text):
+        return None
+    if not (first := _CURRENCY.search(text)):
+        return None
+    base = _NAMES[first[0]]
+    tail = re.sub(r"(?: по (?:цб|центробанка))?(?: будет)?$", "", text[first.end():]).strip()
+    if not tail or tail.endswith(("почем", "по сколько", "сколько стоит")):
+        return CurrencyQuery("rate", base, None, 1, when, cbr_only)
+
+    link, _, target = tail.partition(" ")
+    if link in ("к", "в", "стоит"):
+        if target not in _NAMES or (link == "к" and target not in _DATIVE):
+            raise InvalidAmount
+        quote = _NAMES[target]
+        if link == "стоит":
+            base, quote = quote, base
+        return CurrencyQuery("rate", base, quote, 1, when, cbr_only)
+
+    codes = {base: None}
+    while tail:
+        tail = tail.removeprefix("и ")
+        if not (match := _CURRENCY.match(tail)):
+            raise InvalidAmount
+        codes[_NAMES[match[0]]] = None
+        tail = tail[match.end():].lstrip()
+    if len(codes) == 1:
+        return CurrencyQuery("rate", base, None, 1, when, cbr_only)
+    return CurrencyQuery("all", None, None, 1, when, cbr_only, tuple(codes))
+
+
+_NON_REFERENCE = re.compile(
+    r"\b(?:через месяц|на бирже|в обменнике|с комиссией|покупк[аиу]|продаж[аиу])\b", re.I
+)
+
+
 def parse(trigger: dict) -> CurrencyQuery | None:
     kind = trigger["id"]
-    sentence = trigger["sentence"]
-    lowered = sentence.lower().replace("ё", "е")
-    when = "tomorrow" if "завтра" in lowered else "today"
+    sentence = _INTRO_PREFIX.sub("", _normalize(trigger["sentence"]))
+    if _NON_REFERENCE.search(sentence):
+        raise InvalidAmount
+    when = "tomorrow" if re.search(r"\bзавтра\b", sentence, re.I) else "today"
     cbr_only = bool(_EXPLICIT_CBR.search(sentence))
-    if kind == "all":
-        rubles = re.search(r"\bкурс(?:ы)?\s+рубля\b", lowered) or _RUB_TARGET.search(sentence)
-        return CurrencyQuery(kind, None, "RUB" if rubles else None, 1, when, cbr_only)
-    if kind == "rate":
-        text, *target = _RUB_TARGET.split(sentence, maxsplit=1)
-        base = _detect(text)
-        return CurrencyQuery(kind, base, "RUB" if target else None, 1, when, cbr_only) if base else None
+    if kind in ("rate", "all"):
+        return _rate(sentence, when, cbr_only)
 
-    if kind == "convert_rub":
-        quote = "RUB"
-        text = re.split(r"(?<!\s)\s+(?:это\s+)?сколько\s+рублей\b", sentence, maxsplit=1, flags=re.IGNORECASE)[0]
-    else:
-        parts = re.split(r"(?<!\s)\s+в\s+", sentence, flags=re.IGNORECASE)
-        if len(parts) < 2 or not (quote := _detect(parts[-1])):
-            return None
-        text = " в ".join(parts[:-1])
-        if quote == "RUB" and _RATE_PREFIX.match(text) and _RUB_TARGET.search(sentence):
-            base = _detect(text)
-            return CurrencyQuery("rate", base, "RUB", 1, when, cbr_only) if base else None
+    if not (parts := _split_conversion(sentence)):
+        return None
+    text, quote = parts
     prefix = _AMOUNT_PREFIX.match(text)
-    text = _SOURCE_SUFFIX.sub("", text[prefix.end():].rstrip(".?! \t\r\n"))
+    text = text[prefix.end():]
     symbol = _CURRENCY_SYMBOLS.get(text[:1])
     if symbol:
         text = text[1:].lstrip()
+    elif symbol := _CURRENCY_SYMBOLS.get(text[-1:]):
+        text = text[:-1].rstrip()
     if found := _find_currency(text, conversion=True):
         base, start, end = found
         if symbol and symbol != base:
             raise InvalidAmount
     elif symbol:
-        # Знак валюты может заменять её название: «$200».
         base, start, end = symbol, 0, 0
+    elif text.rpartition(" ")[2].lower() in _MINOR:
+        raise InvalidAmount
     else:
         return None
-    text = text.lower().replace("ё", "е")
-    before = _AMOUNT_QUALIFIER.sub("", text[:start]).strip()
-    after = text[end:].strip()
-    if (amount := _conversion_amount(base, before, after, bool(prefix[1]))) is None:
+    before, after = text[:start].lower().strip(), text[end:].lower().strip()
+    if qualifier := _QUALIFIER.search(before):
+        if _AMOUNT_QUALIFIER[qualifier[1]] != base:
+            raise InvalidAmount
+        before = before[:qualifier.start()].rstrip()
+    # В отличие от «доллар в рублях», в обратном вопросе нужна явная сумма.
+    required = bool(prefix[1]) or (not before and not after and bool(_REVERSE.match(sentence)))
+    if (amount := _conversion_amount(base, before, after, required)) is None:
         raise InvalidAmount
     return CurrencyQuery("convert", base, quote, float(amount), when, cbr_only)
 
@@ -393,6 +533,12 @@ def render(report: CurrencyReport) -> str:
         return "Это одна и та же валюта."
     if kind == "all":
         rows = v["rows"]
+        missing = ""
+        if v.get("missing"):
+            missing = "Нет данных: " + ", ".join(map(_name, v["missing"])) + "."
+            if not rows:
+                return missing
+            missing = " " + missing
         first = rows[0]
         if first["source"] == "cbr" and first["quote"] == "RUB":
             head = (
@@ -400,10 +546,13 @@ def render(report: CurrencyReport) -> str:
                 else f"{_NO_TOMORROW} Сейчас " if first.get("tomorrow_available") is False
                 else "По курсу ЦБ "
             )
-            return head + ", ".join(f"{_cbr_base(row)} — {_rub(row['rub_per_nominal'])}" for row in rows) + "."
+            rates = ", ".join(f"{_cbr_base(row)} — {_rub(row['rub_per_nominal'])}" for row in rows)
+            return f"{head}{rates}.{missing}"
         rates = ", ".join(f"{_name(row['base'])} — {_precise(row['unit_rate'], row['quote'])}" for row in rows)
         head = _title(_attribution(first))
-        return f"{_prefix(first)}{head}: {rates}."
+        if "missing" in v and first["when"] == "tomorrow":
+            head += " на завтра"
+        return f"{_prefix(first)}{head}: {rates}.{missing}"
     if kind == "rate":
         if "nominal" in v and v["quote"] == "RUB":
             return _cbr_rate(v)

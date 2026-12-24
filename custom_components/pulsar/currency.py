@@ -325,6 +325,19 @@ def _report(rates: _Rates | _Table, query: CurrencyQuery, quote: str) -> Currenc
     if query.cbr_only and isinstance(rates, _Table):
         return CurrencyReport("no_cbr", {})
     if query.kind == "all":
+        if query.codes:
+            rows, missing = [], []
+            for code in dict.fromkeys(query.codes):
+                row = exchange(rates, code, quote, 1, query.when)
+                if "error" in row:
+                    missing.append(code)
+                else:
+                    rows.append(row)
+            if not rows and (
+                quote in missing or "error" in exchange(rates, quote, quote, 1, query.when)
+            ):
+                return CurrencyReport("unavailable", {})
+            return CurrencyReport("all", {"rows": rows, "missing": missing})
         available = set(rates.codes) - {quote}
         if isinstance(rates, _Rates) and quote == "RUB":
             codes = [code for code in ("USD", "EUR", "CNY") if code in available]

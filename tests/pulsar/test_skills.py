@@ -1,4 +1,4 @@
-"""Независимое включение навыков в штатном Assist."""
+"""Навыки и правила для агентов штатного Assist."""
 
 import asyncio
 from datetime import UTC, datetime
@@ -199,8 +199,8 @@ async def test_custom_response_and_reset(hass, hass_ws_client):
                 "type": f"{DOMAIN}/save",
                 "entry_id": entry.entry_id,
                 "revision": snapshot["revision"],
-                "action": "response",
-                "values": {"skill": "weather", "source": source},
+                "action": "weather",
+                "values": {"weather_entity": weather, "source": source},
             }
         )
         saved = await client.receive_json()
@@ -365,6 +365,28 @@ async def test_assist_skill_metadata_and_queries(hass, hass_owner_user, skill_so
     assert set(_skill_tools(russian)) == set(_skill_tools(english)) == {_HOME, _CITY, _RATES}
     assert "Передавай quote только" in russian.api_prompt and "not retail quotes" not in russian.api_prompt
     assert "not retail quotes" in english.api_prompt and "Omit quote" in english.api_prompt
+    currency_instructions = (
+        (russian, "ru-RU", (
+            "Для пересчёта суммы нужны обе валюты",
+            "Если одной не хватает, не вызывай инструмент",
+            "В какую валюту перевести?",
+            "Из какой валюты перевести?",
+            "Для курса без суммы достаточно одной валюты",
+        )),
+        (english, "en-GB", (
+            "A conversion needs both currencies",
+            "ask which currency to convert to or from before calling the tool",
+            "A rate lookup needs only one currency",
+        )),
+    )
+    for api, _, rules in currency_instructions:
+        assert all(rule in api.api_prompt for rule in rules)
+    async_expose_entity(hass, conversation.DOMAIN, skill_sources.sensor, False)
+    for _, language, rules in currency_instructions:
+        hidden = await _assist(hass, voice_context, language=language)
+        assert _RATES not in _skill_tools(hidden)
+        assert all(rule not in hidden.api_prompt for rule in rules)
+    async_expose_entity(hass, conversation.DOMAIN, skill_sources.sensor, True)
     assert skill_sources.house not in english.api_prompt
     assert skill_sources.sensor not in english.api_prompt
     assert skill_sources.calls == []
@@ -626,6 +648,49 @@ async def test_local_response_is_discarded_after_unload(hass, skill_sources, cha
         assert await ask() == "Старый прогноз"
 
 
+async def _ws_result(client, command, **values):
+    await client.send_json_auto_id({"type": command, **values})
+    reply = await client.receive_json()
+    assert reply["success"], reply
+    return reply["result"]
+
+
+async def _text_pipeline(client, agent_id, language, *, prefer_local_intents):
+    pipeline = await _ws_result(
+        client, "assist_pipeline/pipeline/create", name="Pulsar text test",
+        language=language, conversation_language=language, conversation_engine=agent_id,
+        prefer_local_intents=prefer_local_intents, stt_engine=None, stt_language=None,
+        tts_engine=None, tts_language=None, tts_voice=None, wake_word_entity=None,
+        wake_word_id=None,
+    )
+    assert pipeline["prefer_local_intents"] is prefer_local_intents
+    return pipeline["id"]
+
+
+async def _text_intent(client, pipeline, text, *, conversation_id=None):
+    session = {} if conversation_id is None else {"conversation_id": conversation_id}
+    await _ws_result(
+        client, "assist_pipeline/run", pipeline=pipeline,
+        start_stage="intent", end_stage="intent", input={"text": text}, **session,
+    )
+    events = {}
+    async with asyncio.timeout(5):
+        while "run-end" not in events:
+            event = (await client.receive_json())["event"]
+            assert event["type"] != "error", event
+            events[event["type"]] = event.get("data", {})
+    return events["intent-end"]
+
+
+def _intent_speech(result):
+    return result["intent_output"]["response"]["speech"]["plain"]["speech"]
+
+
+async def _run_text_pipeline(client, pipeline, text):
+    result = await _text_intent(client, pipeline, text)
+    return result["processed_locally"], _intent_speech(result)
+
+
 class _PipelineAgent(conversation.AbstractConversationAgent):
     supported_languages = ["ru", "en"]
 
@@ -671,38 +736,12 @@ async def test_skills_through_text_assist_pipeline(
     conversation.async_set_agent(hass, agent_entry, agent)
     try:
         client = await hass_ws_client()
-        await client.send_json_auto_id(
-            {"type": "assist_pipeline/pipeline/create", "name": "Pulsar text test",
-             "language": language, "conversation_language": language,
-             "conversation_engine": agent_entry.entry_id,
-             "prefer_local_intents": prefer_local_intents,
-             "stt_engine": None, "stt_language": None, "tts_engine": None,
-             "tts_language": None, "tts_voice": None, "wake_word_entity": None,
-             "wake_word_id": None}
+        pipeline = await _text_pipeline(
+            client, agent_entry.entry_id, language, prefer_local_intents=prefer_local_intents,
         )
-        reply = await client.receive_json()
-        assert reply["success"], reply
-        pipeline = reply["result"]
-        assert pipeline["prefer_local_intents"] is prefer_local_intents
 
         async def run(text):
-            await client.send_json_auto_id(
-                {"type": "assist_pipeline/run", "pipeline": pipeline["id"],
-                 "start_stage": "intent", "end_stage": "intent", "input": {"text": text}}
-            )
-            reply = await client.receive_json()
-            assert reply["success"], reply
-            events = {}
-            async with asyncio.timeout(5):
-                while "run-end" not in events:
-                    event = (await client.receive_json())["event"]
-                    assert event["type"] != "error", event
-                    events[event["type"]] = event.get("data", {})
-            result = events["intent-end"]
-            return (
-                result["processed_locally"],
-                result["intent_output"]["response"]["speech"]["plain"]["speech"],
-            )
+            return await _run_text_pipeline(client, pipeline, text)
 
         if language == "en":
             local, answer = await run(PACKS["en"].EXAMPLES["currency"][0])
@@ -864,18 +903,398 @@ def _assert_no_music_target(api, music, *, ask=False):
     assert all(player.unique_id not in api.api_prompt for _, _, player in music.speakers)
 
 
+def _assert_assist_profile(text, mode, language="ru", *, weather=False, currency=False):
+    expected = {
+        "profile_rules": mode is not None,
+        "profile_home": mode is not None,
+        "profile_music": mode is not None,
+        "profile_information": mode is not None,
+        "profile_weather": weather,
+        "profile_currency": currency,
+        "profile_voice": mode == "voice",
+        "profile_voice_weather": mode == "voice" and weather,
+        "profile_voice_currency": mode == "voice" and currency,
+    }
+    prompts = PACKS[language].PROMPTS
+    for key, included in expected.items():
+        assert text.count(prompts[key]) == int(included), key
+        for code, pack in PACKS.items():
+            if code != language and pack.PROMPTS[key] != prompts[key]:
+                assert pack.PROMPTS[key] not in text, (code, key)
+
+
+async def _set_assist_profile(hass, entry, default_mode, agents, **options):
+    hass.config_entries.async_update_entry(entry, options={
+        **entry.options, **options,
+        "assistant_profile": {"default_mode": default_mode, "agents": agents},
+    })
+    assert await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def test_assist_profile_modes_follow_agent_and_device(hass, music_context, hass_ws_client):
+    first = music_context.agent
+    second, _, _ = music_context.add_agent("ollama", [llm.LLM_API_ASSIST])
+    entry = music_context.entry
+    (station, mic, player), (offline, inactive, _), (kiosk, echo, _) = music_context.speakers
+    esphome = music_context.config("esphome", {})
+    esphome.runtime_data = SimpleNamespace(
+        device_info=SimpleNamespace(project_name="pulsar.satellite"),
+        main_device_entry_id=station.id, available=True, client=SimpleNamespace(is_connected=True),
+    )
+    registry = er.async_get(hass)
+    registry.async_remove(mic.entity_id)
+    mic = registry.async_get_or_create(
+        "assist_satellite", "esphome", "pulsar", device_id=station.id, config_entry=esphome,
+    )
+    hass.states.async_set(mic.entity_id, "processing")
+    hass.states.async_set(inactive.entity_id, "unavailable")
+    devices = (station.id, kiosk.id, offline.id, player.device_id, None)
+
+    async def check(agent, expected):
+        for device_id, mode in zip(devices, expected, strict=True):
+            api = await _assist(
+                hass, device_id=device_id, platform=agent.platform, agent_id=agent.entity_id,
+            )
+            _assert_assist_profile(api.api_prompt, mode)
+            assert not _skill_tools(api)
+
+    client = await hass_ws_client()
+    snapshot = await _ws_result(client, f"{DOMAIN}/get", entry_id=entry.entry_id)
+    assert snapshot["choices"]["profile_devices"] == [
+        {"name": station.name, "source": "pulsar"},
+        {"name": kiosk.name, "source": "satellite"},
+    ]
+    expected = {
+        "satellites": ("voice", "voice", None, None, None),
+        "pulsar": ("voice", None, None, None, None),
+        "rules": ("rules",) * 5,
+        "voice": ("voice", "voice", "rules", "rules", "rules"),
+        "voice_all": ("voice",) * 5,
+        "off": (None,) * 5,
+    }
+    await check(first, expected["satellites"])
+    for default, modes in expected.items():
+        override = "off" if default == "satellites" else "satellites"
+        await _set_assist_profile(hass, entry, default, {second.id: override})
+        await check(first, modes)
+        await check(second, expected[override])
+
+    await _set_assist_profile(hass, entry, "satellites", {})
+    await check(second, expected["satellites"])
+    for state, attrs in (("idle", {"restored": True}), ("unknown", {})):
+        hass.states.async_set(echo.entity_id, state, attrs)
+        await check(second, expected["pulsar"])
+    hass.states.async_set(echo.entity_id, "idle")
+    registry.async_update_entity(echo.entity_id, disabled_by=er.RegistryEntryDisabler.USER)
+    await check(second, expected["pulsar"])
+    wyoming = registry.async_get_or_create(
+        "assist_satellite", "wyoming", "other-mic", device_id=kiosk.id,
+    )
+    hass.states.async_set(wyoming.entity_id, "listening")
+    await check(second, expected["satellites"])
+    registry.async_update_entity(echo.entity_id, disabled_by=None)
+    hass.states.async_set(echo.entity_id, "idle")
+    snapshot = await _ws_result(client, f"{DOMAIN}/get", entry_id=entry.entry_id)
+    assert len(snapshot["choices"]["profile_devices"]) == 2
+
+
+async def test_assist_profile_follows_registry_identity(hass, music_context):
+    entry, agent = music_context.entry, music_context.agent
+    station = music_context.speakers[0][0].id
+    registry = er.async_get(hass)
+    same_platform = registry.async_get_or_create(
+        conversation.DOMAIN, agent.platform, "second-agent",
+        config_entry=hass.config_entries.async_get_entry(agent.config_entry_id),
+        config_subentry_id=agent.config_subentry_id,
+    )
+    ai_task = registry.async_get_or_create("ai_task", agent.platform, "test-task")
+    await _set_assist_profile(hass, entry, "satellites", {agent.id: "voice_all"})
+
+    async def check(agent_id, mode, *, platform=agent.platform, **context):
+        api = await _assist(hass, platform=platform, agent_id=agent_id, **context)
+        _assert_assist_profile(api.api_prompt, mode)
+
+    await check(agent.entity_id, "voice")
+    await check(same_platform.entity_id, None)
+    await check(same_platform.entity_id, "voice", device_id=station)
+    for missing in (None, "conversation.not_registered", ai_task.entity_id):
+        await check(missing, None, device_id=station)
+    await check(
+        conversation.HOME_ASSISTANT_AGENT, None, platform=conversation.DOMAIN, device_id=station,
+    )
+    await check(agent.entity_id, None, platform="ollama", device_id=station)
+    await check(agent.entity_id, None, assistant="cloud.alexa", device_id=station)
+
+    renamed = registry.async_update_entity(agent.entity_id, new_entity_id="conversation.renamed")
+    await check(renamed.entity_id, "voice")
+    await check(agent.entity_id, None, device_id=station)
+    registry.async_update_entity(renamed.entity_id, disabled_by=er.RegistryEntryDisabler.USER)
+    await check(renamed.entity_id, None, device_id=station)
+    registry.async_remove(renamed.entity_id)
+    await check(renamed.entity_id, None, device_id=station)
+
+    hass.states.async_remove(agent.entity_id)
+    replacement = registry.async_get_or_create(
+        conversation.DOMAIN, agent.platform, "replacement-agent",
+        suggested_object_id=agent.entity_id.partition(".")[2],
+    )
+    assert replacement.entity_id == agent.entity_id
+    await check(agent.entity_id, None)
+    await check(agent.entity_id, "voice", device_id=station)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await check(agent.entity_id, None, device_id=station)
+
+
+@pytest.mark.parametrize(
+    ("language", "pack", "setting", "mode"),
+    [("ru-RU", "ru", "voice_all", "voice"), ("en-GB", "en", "rules", "rules"),
+     ("qaa", "en", "voice_all", "voice")],
+)
+async def test_assist_profile_optional_blocks_follow_available_tools(
+    hass, music_context, skill_sources, language, pack, setting, mode,
+):
+    entry, agent = music_context.entry, music_context.agent
+    agents = {agent.id: setting}
+    await _set_assist_profile(hass, entry, "off", agents, **skill_sources.options)
+
+    async def check(*operations):
+        api = await _assist(hass, platform=agent.platform, agent_id=agent.entity_id, language=language)
+        assert set(_skill_tools(api)) == set(operations)
+        _assert_assist_profile(
+            api.api_prompt, mode, pack,
+            weather=_HOME in operations or _CITY in operations, currency=_RATES in operations,
+        )
+
+    await check(_HOME, _RATES)
+    async_expose_entity(hass, conversation.DOMAIN, skill_sources.house, False)
+    await check(_RATES)
+    async_expose_entity(hass, conversation.DOMAIN, skill_sources.sensor, False)
+    await check()
+    async_expose_entity(hass, conversation.DOMAIN, skill_sources.house, True)
+    await check(_HOME)
+    async_expose_entity(hass, conversation.DOMAIN, skill_sources.house, False)
+    await _set_assist_profile(hass, entry, "off", agents, weather_cities=True)
+    await check(_CITY)
+    assert not skill_sources.calls
+
+
+class _ProfileAgent(conversation.ConversationEntity):
+    _attr_name = "Pulsar profile test agent"
+    _attr_unique_id = "pulsar-profile-test"
+    _attr_supported_features = conversation.ConversationEntityFeature.CONTROL
+    supported_languages = ["ru"]
+    _reply = "Ответ агента."
+
+    def __init__(self, *, clarify=None):
+        self.calls = []
+        self.texts = []
+        self.clarify = clarify
+
+    async def async_process(self, user_input):
+        api = await llm.async_get_api(
+            self.hass, llm.LLM_API_ASSIST, user_input.as_llm_context(self.platform.platform_name)
+        )
+        self.calls.append((api.api_prompt, set(_skill_tools(api))))
+        self.texts.append(user_input.text)
+        follow_up = user_input.text == self.clarify
+        response = intent.IntentResponse(user_input.language)
+        response.async_set_speech("В какую валюту перевести?" if follow_up else self._reply)
+        return conversation.ConversationResult(
+            response, user_input.conversation_id, continue_conversation=follow_up,
+        )
+
+
+class _CurrencyFallbackAgent(_ProfileAgent):
+    _attr_name = "Pulsar currency fallback test agent"
+    _attr_unique_id = "pulsar-currency-fallback-test"
+    _reply = "Какой именно песо?"
+
+
+async def test_currency_phrases_through_text_pipeline(hass, hass_ws_client, skill_sources):
+    assert await async_setup_component(hass, "assist_pipeline", {})
+    incomplete = "Сто долларов это сколько?"
+    agent = _ProfileAgent(clarify=incomplete)
+    await hass.data[conversation.DATA_COMPONENT].async_add_entities([agent])
+    try:
+        hass.states.async_set(skill_sources.sensor, "ok", {
+            **skill_sources.rates,
+            "Valute": {
+                **skill_sources.rates["Valute"],
+                "EUR": {"Value": 100.50, "Previous": 100.50, "Nominal": 1},
+            },
+        })
+        await _load_skills(hass, skill_sources)
+        client = await hass_ws_client()
+        pipeline = await _text_pipeline(client, agent.entity_id, "ru", prefer_local_intents=True)
+        ordinary = [
+            "Какие курсы сегодня?",
+            "Курсы валют ЦБ",
+            "Сто долларов",
+            "Стоит ли покупать доллары?",
+            "Сколько стоит доллар в обменнике?",
+            "Каким будет курс доллара через месяц?",
+            "Переведи сто долларов Маше",
+        ]
+        for text in ordinary:
+            assert await _run_text_pipeline(client, pipeline, text) == (False, "Ответ агента."), text
+        assert agent.texts == ordinary
+
+        converted = await _text_intent(client, pipeline, "100 долларов сколько в рублях")
+        assert converted["processed_locally"] is True
+        assert _intent_speech(converted) == (
+            "Сто долларов — это девять тысяч триста пятьдесят два рубля по курсу ЦБ."
+        )
+        assert agent.texts == ordinary
+        session = converted["intent_output"]["conversation_id"]
+        assert session
+
+        incomplete_target = await _text_intent(client, pipeline, "А в евро?", conversation_id=session)
+        assert incomplete_target["processed_locally"] is False
+        assert _intent_speech(incomplete_target) == "Ответ агента."
+        assert incomplete_target["intent_output"]["conversation_id"] == session
+
+        euro_rate = await _text_intent(client, pipeline, "А евро?", conversation_id=session)
+        assert euro_rate["processed_locally"] is True
+        assert _intent_speech(euro_rate) == (
+            "Евро по курсу ЦБ — сто рублей пятьдесят копеек, как и накануне."
+        )
+        assert euro_rate["intent_output"]["conversation_id"] == session
+        assert agent.texts == [*ordinary, "А в евро?"]
+
+        question = await _text_intent(client, pipeline, incomplete)
+        assert question["processed_locally"] is False
+        assert _intent_speech(question) == "В какую валюту перевести?"
+        assert question["intent_output"]["continue_conversation"] is True
+        clarification_session = question["intent_output"]["conversation_id"]
+        assert clarification_session and clarification_session != session
+
+        follow_up = await _text_intent(client, pipeline, "В евро", conversation_id=clarification_session)
+        assert follow_up["processed_locally"] is False
+        assert _intent_speech(follow_up) == "Ответ агента."
+        assert follow_up["intent_output"]["conversation_id"] == clarification_session
+        assert follow_up["intent_output"]["continue_conversation"] is False
+        assert agent.texts == [*ordinary, "А в евро?", incomplete, "В евро"]
+    finally:
+        await agent.async_remove()
+
+
+@pytest.mark.parametrize("fallback_enabled", [False, True])
+async def test_currency_pipeline_keeps_agents_separate(
+    hass, hass_ws_client, skill_sources, fallback_enabled,
+):
+    assert await async_setup_component(hass, "assist_pipeline", {})
+    agent, fallback = _ProfileAgent(), _CurrencyFallbackAgent()
+    await hass.data[conversation.DATA_COMPONENT].async_add_entities([agent, fallback])
+    try:
+        options = {}
+        if fallback_enabled:
+            options["llm_agent"] = er.async_get(hass).async_get(fallback.entity_id).id
+        await _load_skills(hass, skill_sources, **options)
+        client = await hass_ws_client()
+        pipeline = await _text_pipeline(client, agent.entity_id, "ru", prefer_local_intents=True)
+
+        ordinary = [
+            "Пересчитай сто в рублях",
+            "100 сколько евро?",
+            "А в евро?",
+            "сто тугриков в евро",
+            "Сколько я получу рублей за сто долларов в обменнике?",
+        ]
+        for text in ordinary:
+            assert await _run_text_pipeline(client, pipeline, text) == (False, "Ответ агента."), text
+        assert agent.texts == ordinary
+        assert fallback.texts == []
+
+        unknown = PACKS["ru"].currency.UNKNOWN
+        for text in (
+            "50 USD 100 сколько в рублях",
+            "минус пять долларов сколько в евро",
+            "два с половиной с половиной доллара в евро",
+        ):
+            assert await _run_text_pipeline(client, pipeline, text) == (True, unknown), text
+        assert agent.texts == ordinary
+        assert fallback.texts == []
+
+        ambiguous = "Двести песо это сколько рублей"
+        assert await _run_text_pipeline(client, pipeline, ambiguous) == (
+            True, "Какой именно песо?" if fallback_enabled else unknown,
+        )
+        assert agent.texts == ordinary
+        assert fallback.texts == ([ambiguous] if fallback_enabled else [])
+    finally:
+        await agent.async_remove()
+        await fallback.async_remove()
+
+
+async def test_saved_assist_profile_through_text_pipeline(hass, hass_ws_client, skill_sources):
+    assert await async_setup_component(hass, "assist_pipeline", {})
+    entry = MockConfigEntry(domain=DOMAIN)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    agent = _ProfileAgent()
+    await hass.data[conversation.DATA_COMPONENT].async_add_entities([agent])
+    try:
+        binding = er.async_get(hass).async_get(agent.entity_id).id
+        client = await hass_ws_client()
+        pipeline = await _text_pipeline(client, agent.entity_id, "ru", prefer_local_intents=True)
+        snapshot = await _ws_result(client, f"{DOMAIN}/get", entry_id=entry.entry_id)
+
+        async def save(action, **values):
+            nonlocal snapshot
+            saved = await _ws_result(
+                client, f"{DOMAIN}/save", entry_id=entry.entry_id,
+                revision=snapshot["revision"], action=action, values=values,
+            )
+            assert saved["applied"] is True, saved
+            snapshot = saved["snapshot"]
+
+        await save("assistant_profile", default_mode="satellites", agents={binding: "rules"})
+        assert await _run_text_pipeline(client, pipeline, _PURCHASE) == (False, "Ответ агента.")
+        [(prompt, tools)] = agent.calls
+        assert not tools
+        _assert_assist_profile(prompt, "rules")
+
+        await save("weather", weather_entity=skill_sources.options["weather_entity"])
+        assert await _run_text_pipeline(client, pipeline, "Какая влажность на улице?") == (
+            True, "Влажность на улице шестьдесят четыре процента."
+        )
+        assert len(agent.calls) == 1
+        assert not skill_sources.calls
+
+        await save("assistant_profile", default_mode="satellites", agents={binding: "off"})
+        # Каждый запуск без conversation_id начинает новую беседу.
+        assert await _run_text_pipeline(client, pipeline, _PURCHASE) == (False, "Ответ агента.")
+        [(prompt, tools)] = agent.calls[1:]
+        _assert_assist_profile(prompt, None)
+        assert tools == {_HOME}
+    finally:
+        await agent.async_remove()
+
+
 async def test_music_and_skill_contexts_keep_separate_access(hass, music_context, skill_sources):
     entry = music_context.entry
     device, _, player = music_context.speakers[0]
-    hass.config_entries.async_update_entry(entry, options={**entry.options, **skill_sources.options})
-    assert await hass.config_entries.async_reload(entry.entry_id)
+    await _set_assist_profile(
+        hass, entry, "off", {music_context.agent.id: "rules"}, **skill_sources.options,
+    )
 
     async_expose_entity(hass, conversation.DOMAIN, skill_sources.house, False)
     api = await _music_api(hass, music_context, device.id, "en-GB")
     assert set(_skill_tools(api)) == {_RATES}
     assert "not retail quotes" in api.api_prompt
     assert player.unique_id in api.api_prompt
+    _assert_assist_profile(api.api_prompt, "rules", "en", currency=True)
+    rules = PACKS["en"].PROMPTS["profile_rules"]
+    assert api.api_prompt.index(player.unique_id) < api.api_prompt.index(rules)
+    assert _PlayerList.name in {tool.name for tool in api.tools}
     assert (await _tool(api, _RATES, base="USD")).data["converted"] == 93.52
+
+    user = MockUser().add_to_hass(hass)
+    user.mock_policy({})
+    restricted = await _music_api(hass, music_context, device.id, context=Context(user_id=user.id))
+    _assert_no_music_target(restricted, music_context, ask=True)
+    _assert_assist_profile(restricted.api_prompt, "rules", currency=True)
+    await _error(restricted, _RATES, "not_available", base="USD")
 
     async_expose_entity(hass, conversation.DOMAIN, skill_sources.house, True)
     api = await _music_api(hass, music_context, device.id)
@@ -893,11 +1312,13 @@ async def test_music_and_skill_contexts_keep_separate_access(hass, music_context
     outside = await _music_api(hass, music_context, device.id, api_id=music_context.api_id)
     assert not _skill_tools(outside)
     _assert_no_music_target(outside, music_context)
+    _assert_assist_profile(outside.api_prompt, None)
 
     music_context.select(llm.LLM_API_ASSIST)
     assist_only = await _music_api(hass, music_context, device.id)
     assert set(_skill_tools(assist_only)) == {_RATES}
     _assert_no_music_target(assist_only, music_context)
+    _assert_assist_profile(assist_only.api_prompt, "rules", currency=True)
 
     music_context.select(music_context.api_id)
     stale = await _music_api(

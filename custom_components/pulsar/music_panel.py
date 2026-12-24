@@ -30,6 +30,7 @@ async def _agent_status(
         "platform": None,
         "control": False,
         "assist": None,
+        "ma_selected": None,
         "ma_tools": None,
         "ambiguous": music_mcp_ambiguous(hass, apis),
     }
@@ -57,7 +58,10 @@ async def _agent_status(
     if (selected := agent_apis(hass, item)) is None:
         return result
     result["assist"] = llm.LLM_API_ASSIST in selected
+    result["ma_selected"] = any(api.api_id in selected for api in apis)
     result["ma_tools"] = False
+    if not result["ma_selected"]:
+        return result
     llm_context = llm.LLMContext(
         platform=item.platform,
         context=context,
@@ -71,7 +75,7 @@ async def _agent_status(
             continue
         try:
             instance = await llm.async_get_api(hass, api.api_id, llm_context)
-        except HomeAssistantError:
+        except (HomeAssistantError, TimeoutError):
             continue
         if has_music_tools(instance):
             result["ma_tools"] = True

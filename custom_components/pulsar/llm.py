@@ -1,4 +1,4 @@
-"""Инструменты навыков и музыкальная подсказка для штатного Assist."""
+"""Инструменты и инструкции Pulsar для штатного Assist."""
 
 import json
 
@@ -16,7 +16,8 @@ from .language import PACKS, language_code
 from .music_mcp import agent_apis, matching_music_mcp, music_mcp_apis
 from .music_setup import resolve_player
 from .sentences import async_can_read
-from .skill_tools import available_tools, instructions
+from .settings import assistant_profile_defaults, profile_device
+from .skill_tools import _loaded, available_tools, instructions
 
 
 def music_prompt(
@@ -91,6 +92,53 @@ def _music_context(
     return LLMTools(tools=[], prompt=music_prompt(language))
 
 
+def _profile_mode(hass: HomeAssistant, llm_context: llm.LLMContext) -> str | None:
+    if (
+        llm_context.assistant != conversation.DOMAIN
+        or not (entry := _loaded(hass))
+        or not (item := entry_for(hass, llm_context.agent_id))
+        or item.domain != conversation.DOMAIN
+        or item.entity_id == conversation.HOME_ASSISTANT_AGENT
+        or item.disabled
+        or item.platform != llm_context.platform
+    ):
+        return None
+
+    profile = entry.options.get("assistant_profile") or assistant_profile_defaults()
+    mode = profile["agents"].get(item.id, profile["default_mode"])
+    if mode == "off":
+        return None
+    if mode == "rules":
+        return "rules"
+    if mode == "voice_all":
+        return "voice"
+
+    # Один агент может отвечать и станции, и чату в разных беседах.
+    if llm_context.device_id:
+        source = profile_device(hass, llm_context.device_id)
+        if source and (mode != "pulsar" or source == "pulsar"):
+            return "voice"
+    return "rules" if mode == "voice" else None
+
+
+def _profile_text(language: str, *, voice: bool, operations: set[str]) -> str:
+    prompts = PACKS[language_code(language)].PROMPTS
+    keys = ["profile_rules", "profile_home", "profile_music", "profile_information"]
+    weather = "home_weather" in operations or "city_weather" in operations
+    currency = "exchange_rate" in operations
+    if weather:
+        keys.append("profile_weather")
+    if currency:
+        keys.append("profile_currency")
+    if voice:
+        keys.append("profile_voice")
+        if weather:
+            keys.append("profile_voice_weather")
+        if currency:
+            keys.append("profile_voice_currency")
+    return "\n\n".join(prompts[key] for key in keys)
+
+
 @callback
 def async_get_tools(
     hass: HomeAssistant, llm_context: llm.LLMContext, api_id: str
@@ -99,8 +147,12 @@ def async_get_tools(
         return None
     language = language_code(llm_context.language)
     music = _music_context(hass, llm_context, language)
-    tools = available_tools(hass, llm_context.assistant)
-    if not tools:
-        return music
-    prompts = (music.prompt if music else None, instructions(tools, language))
-    return LLMTools(tools=tools, prompt="\n".join(filter(None, prompts)))
+    skills = available_tools(hass, llm_context.assistant)
+    tools: list[llm.Tool] = list(skills)
+    prompts = [music.prompt if music else None, instructions(skills, language)]
+    if mode := _profile_mode(hass, llm_context):
+        prompts.append(_profile_text(
+            language, voice=mode == "voice", operations={tool.operation for tool in skills}
+        ))
+    prompt = "\n".join(filter(None, prompts))
+    return LLMTools(tools=tools, prompt=prompt) if tools or prompt else None

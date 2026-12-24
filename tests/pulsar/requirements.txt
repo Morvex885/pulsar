@@ -12,3 +12,16 @@ ha-ffmpeg==3.2.2
 wyoming==1.11.0
 pymicro-vad==1.0.1
 pyspeex-noise==1.0.2
+# Штатные ESPHome, Bluetooth и USB для локального ESPHome/Assist.
+aioesphomeapi==46.30.0
+esphome-dashboard-api==1.4.0
+bleak-esphome==4.0.0
+bleak==3.0.2
+bleak-retry-connector==4.7.1
+bluetooth-adapters==2.4.0
+bluetooth-auto-recovery==1.6.4
+bluetooth-data-tools==1.29.24
+dbus-fast==5.2.0
+habluetooth==7.2.1
+aiousbwatcher==1.1.2
+serialx==1.15.1

@@ -6,16 +6,19 @@ import re
 from urllib.parse import unquote
 
 import probatio as p
+from homeassistant.components import conversation
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
-from homeassistant.const import ATTR_FRIENDLY_NAME, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.const import ATTR_FRIENDLY_NAME, ATTR_RESTORED, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import llm
 from homeassistant.helpers import selector as s
 
 from .const import entity_id, entry_for
 from .currency import _CURRENCY_CODE, _Rates, _Table, sensor_rates
+from .music_mcp import agent_apis
 from .skills import SKILLS
 from .weather_units import UNIT_OPTIONS
 
@@ -35,6 +38,11 @@ class SettingsError(ValueError):
 
 _NULLABLE_TEXT = p.Any(None, str)
 _SKILL = p.Any(*SKILLS)
+_PROFILE_MODE = p.In(("satellites", "pulsar", "rules", "voice", "voice_all", "off"))
+
+
+def assistant_profile_defaults() -> dict:
+    return {"default_mode": "satellites", "agents": {}}
 
 
 def music_setup_defaults() -> dict:
@@ -54,6 +62,10 @@ def music_setup_defaults() -> dict:
 
 
 _SCHEMAS = {
+    "assistant_profile": p.Schema({
+        p.Required("default_mode"): _PROFILE_MODE,
+        p.Required("agents"): {str: _PROFILE_MODE},
+    }),
     "music_setup": p.Schema(
         {
             p.Required(key): _NULLABLE_TEXT if value is None else bool
@@ -63,6 +75,7 @@ _SCHEMAS = {
     "weather": p.Schema(
         {
             p.Required("weather_entity"): str,
+            p.Optional("source"): str,
             p.Optional("weather_cities"): bool,
             **{p.Optional(key): p.Any(None, p.In(units)) for key, units in UNIT_OPTIONS.items()},
         }
@@ -70,13 +83,13 @@ _SCHEMAS = {
     "currency": p.Schema(
         {
             p.Required("rates_source"): p.Any("builtin", "sensor"),
+            p.Optional("source"): str,
             p.Optional("rates_sensor"): _NULLABLE_TEXT,
             p.Optional("rates_quote"): _NULLABLE_TEXT,
             p.Optional("llm_agent"): _NULLABLE_TEXT,
         }
     ),
     "enabled": p.Schema({p.Required("skill"): _SKILL, p.Required("enabled"): bool}),
-    "response": p.Schema({p.Required("skill"): _SKILL, p.Required("source"): str}),
 }
 
 
@@ -160,6 +173,33 @@ def _satellite_available(state: State | None, runtime) -> bool:
     )
 
 
+def profile_device(hass: HomeAssistant, device_id: str) -> str | None:
+    """Источник для правил Assist, не для приватных команд станциям."""
+    device = dr.async_get(hass).async_get(device_id)
+    if not device or device.disabled:
+        return None
+    # В LLMContext нет satellite_id. Достаточно одного доступного спутника устройства.
+    source = None
+    for item in er.async_entries_for_device(er.async_get(hass), device_id, include_disabled_entities=False):
+        if item.domain != "assist_satellite":
+            continue
+        state = hass.states.get(item.entity_id)
+        if (
+            not state or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+            or state.attributes.get(ATTR_RESTORED)
+        ):
+            continue
+        if item.platform == "esphome" and _is_pulsar(runtime := _runtime(hass, item)):
+            if (
+                runtime.main_device_entry_id == device_id
+                and runtime.available and runtime.client.is_connected
+            ):
+                return "pulsar"
+            continue
+        source = "satellite"
+    return source
+
+
 def _satellite_actions(
     hass: HomeAssistant,
     item: er.RegistryEntry,
@@ -206,8 +246,11 @@ def _choices(hass: HomeAssistant, options: dict) -> dict:
     devices = dr.async_get(hass)
     areas = ar.async_get(hass)
     choices = {key: [] for key in _STATE_FIELDS.values()}
+    satellite_ids = set()
     saved_sensor = entity_id(hass, options.get("rates_sensor"))
     for item in registry.entities.values():
+        if item.domain == "assist_satellite" and item.device_id:
+            satellite_ids.add(item.device_id)
         if item.disabled or not (field := _STATE_FIELDS.get(item.domain)):
             continue
         state = hass.states.get(item.entity_id)
@@ -216,6 +259,12 @@ def _choices(hass: HomeAssistant, options: dict) -> dict:
             metadata = _sensor_choice(state, item.entity_id == saved_sensor)
             if metadata is None:
                 continue
+        elif field == "llm_agent" and item.entity_id != conversation.HOME_ASSISTANT_AGENT:
+            selected = agent_apis(hass, item)
+            metadata = {
+                "platform": item.platform,
+                "assist": llm.LLM_API_ASSIST in selected if selected is not None else None,
+            }
         device = devices.async_get(item.device_id) if item.device_id else None
         area_id = item.area_id or (device.area_id if device else None)
         area = areas.async_get_area(area_id) if area_id else None
@@ -260,6 +309,12 @@ def _choices(hass: HomeAssistant, options: dict) -> dict:
                 "suggested": False,
             }
         )
+    satellites = []
+    for device_id in satellite_ids:
+        if source := profile_device(hass, device_id):
+            device = devices.async_get(device_id)
+            satellites.append({"name": device.name_by_user or device.name or "", "source": source})
+    choices["profile_devices"] = sorted(satellites, key=lambda row: (row["name"], row["source"]))
     choices["weather_units"] = UNIT_OPTIONS
     return choices
 
@@ -268,6 +323,7 @@ def snapshot(hass: HomeAssistant, entry: ConfigEntry) -> dict:
     options = entry.options
     settings = {skill: options.get(skill, False) for skill in SKILLS}
     settings.update(
+        assistant_profile=options.get("assistant_profile") or assistant_profile_defaults(),
         weather_cities=options.get("weather_cities", False),
         responses={
             key: value
@@ -431,7 +487,24 @@ def apply_change(
         ) from err
 
     options = dict(entry.options)
-    if action == "music_setup":
+    if action == "assistant_profile":
+        previous = options.get(action, {}).get("agents", {})
+        for key, mode in values["agents"].items():
+            # Исчезнувшее назначение можно сохранить без изменений или снять.
+            if previous.get(key) == mode:
+                continue
+            item = entry_for(hass, key)
+            if (
+                item is None or item.id != key or item.disabled
+                or item.domain != conversation.DOMAIN
+                or item.entity_id == conversation.HOME_ASSISTANT_AGENT
+            ):
+                raise SettingsError({"agents": "invalid_entity"})
+        if values == assistant_profile_defaults():
+            options.pop(action, None)
+        else:
+            options[action] = values
+    elif action == "music_setup":
         options["music_setup"] = _music_setup(
             hass, values, options.get("music_setup", {})
         )
@@ -463,15 +536,13 @@ def apply_change(
         if values["enabled"]:
             _check_enabled(hass, options, skill)
         options[skill] = values["enabled"]
-    else:
-        skill = values["skill"]
-        if not options.get(skill):
-            raise SettingsError({"skill": "invalid_choice"})
+
+    if action in SKILLS and "source" in values:
         responses = options.get("responses", {})
         if source := validate_template(values["source"]):
-            options["responses"] = {**responses, skill: source}
-        elif skill in responses:
+            options["responses"] = {**responses, action: source}
+        elif action in responses:
             options["responses"] = {
-                key: value for key, value in responses.items() if key != skill
+                key: value for key, value in responses.items() if key != action
             }
     return options

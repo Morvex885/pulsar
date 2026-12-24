@@ -32,6 +32,7 @@ class CurrencyQuery:
     amount: int | float
     when: str
     cbr_only: bool
+    codes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

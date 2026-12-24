@@ -23,6 +23,7 @@ from homeassistant.components.script.config import SCRIPT_ENTITY_SCHEMA
 from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState, ConfigSubentry
 from homeassistant.const import CONF_LLM_HASS_API, STATE_UNAVAILABLE
 from homeassistant.core import Context, SupportsResponse
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -180,7 +181,7 @@ async def test_panel_is_only_accessible_to_admins(
     assert {
         "music", "music_llm", "stations", "presets", "default_preset", "visual_feedback",
     }.isdisjoint(snapshot["settings"])
-    assert set(snapshot["choices"]) == {"weather_entity", "rates_sensor", "llm_agent", "weather_units"}
+    assert snapshot["choices"]["profile_devices"] == []
     assert await get(admin) == snapshot
 
     viewer = await hass_ws_client(access_token=hass_read_only_access_token)
@@ -191,6 +192,7 @@ async def test_panel_is_only_accessible_to_admins(
         ("voice_status", {"entry_id": entry.entry_id}),
         ("music_status", {"entry_id": entry.entry_id}),
         ("agent_guide", {"entry_id": entry.entry_id, "skill": "weather", "language": "en"}),
+        ("assistant_profile_preview", {"entry_id": entry.entry_id, "language": "ru", "voice": True}),
         (
             "music_playlists",
             {"entry_id": entry.entry_id, "server": "unknown", "search": "", "offset": 0},
@@ -304,6 +306,75 @@ async def test_revision_and_reload_contract(hass, panel, hass_ws_client):
     assert await get(other) == saved["snapshot"]
 
 
+@pytest.mark.parametrize("upgrade", [False, True])
+async def test_assistant_profile_defaults_and_overrides(hass, hass_ws_client, upgrade):
+    registry = er.async_get(hass)
+    cloud = registry.async_get_or_create("conversation", "open_router", "cloud")
+    local = registry.async_get_or_create("conversation", "ollama", "local")
+    legacy = {"music_setup": music_setup_defaults(), "llm_agent": cloud.id} if upgrade else {}
+    entry = MockConfigEntry(domain=DOMAIN, options=legacy)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    client, other = await hass_ws_client(), await hass_ws_client()
+    action = "assistant_profile"
+    original = await get(client)
+    defaults = {"default_mode": "satellites", "agents": {}}
+    assert original["settings"][action] == defaults
+    assert entry.options == legacy
+    choices = {row["id"]: row for row in original["choices"]["llm_agent"]}
+    assert choices[local.id]["platform"] == "ollama"
+    assert choices[cloud.id]["assist"] is None
+    stale = save_message(await get(other), action, defaults)
+    current = await applied(client, original, action, default_mode="off", agents={})
+    assert_ws_error(await request(other, f"{DOMAIN}/save", **stale), "conflict")
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert (await get(other))["settings"][action] == {"default_mode": "off", "agents": {}}
+    overrides = {cloud.id: "off", local.id: "rules"}
+    for mode in ("satellites", "pulsar", "rules", "voice", "voice_all", "off"):
+        current = await applied(client, current, action, default_mode=mode, agents=overrides)
+        assert current["settings"][action] == {"default_mode": mode, "agents": overrides}
+    current = await applied(client, current, action, default_mode="satellites", agents={local.id: "rules"})
+    assert entry.options[action]["agents"] == {local.id: "rules"}
+    current = await applied(client, current, action, **defaults)
+    assert entry.options == legacy
+    with patch.object(hass.config_entries, "async_reload") as reload_entry:
+        assert await applied(client, current, action, **defaults) == current
+        reload_entry.assert_not_called()
+
+
+async def test_assistant_profile_registry_only(hass, hass_ws_client):
+    registry = er.async_get(hass)
+    agent = registry.async_get_or_create("conversation", "other", "custom")
+    sensor = registry.async_get_or_create("sensor", "other", "state")
+    builtin = registry.async_get_or_create(
+        "conversation", "conversation", "builtin",
+        suggested_object_id=conversation.HOME_ASSISTANT_AGENT.split(".")[1],
+    )
+    entry = MockConfigEntry(domain=DOMAIN)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    client = await hass_ws_client()
+    hass.states.async_set("conversation.unregistered", "ok")
+    current = await get(client)
+    action = "assistant_profile"
+    assert {row["id"] for row in current["choices"]["llm_agent"] if "platform" in row} == {agent.id}
+    for key in ("missing", sensor.id, builtin.id, agent.entity_id, "conversation.unregistered"):
+        response = await save(client, current, action, default_mode="satellites", agents={key: "off"})
+        assert response["errors"] == {"agents": "invalid_entity"}
+    current = await applied(client, current, action, default_mode="satellites", agents={agent.id: "voice"})
+    registry.async_update_entity(agent.entity_id, disabled_by=er.RegistryEntryDisabler.USER)
+    for mode in ("off", "pulsar"):
+        current = await applied(client, current, action, default_mode=mode, agents={agent.id: "voice"})
+        assert current["settings"][action]["agents"] == {agent.id: "voice"}
+        invalid = await save(client, current, action, default_mode=mode, agents={agent.id: "voice_all"})
+        assert invalid["errors"] == {"agents": "invalid_entity"}
+        if mode == "off":
+            registry.async_remove(agent.entity_id)
+    current = await applied(client, current, action, default_mode="satellites", agents={})
+    assert action not in entry.options
+    assert (await save(client, current, action, default_mode="rules", agents={agent.id: "voice"}))["errors"]
+
+
 async def test_save_values_have_closed_schemas(hass, panel):
     entry, client = panel
     snapshot = await get(client)
@@ -312,6 +383,10 @@ async def test_save_values_have_closed_schemas(hass, panel):
         hass.config_entries, "async_reload", wraps=hass.config_entries.async_reload
     ) as reload_entry:
         for action, values, field, error in (
+            ("assistant_profile", {"default_mode": "off"}, "agents", "required"),
+            ("assistant_profile", {"default_mode": "inherit", "agents": {}}, "default_mode", "invalid_choice"),
+            ("assistant_profile", {"default_mode": "rules", "agents": {"id": "inherit"}}, "agents", "invalid_choice"),
+            ("assistant_profile", {"default_mode": "pulsar", "agents": {}, "extra": 1}, "extra", "invalid_choice"),
             ("music_setup", {**setup, "enabled": "true"}, "enabled", "invalid_choice"),
             ("music_setup", {**setup, "step": 2}, "step", "invalid_choice"),
             (
@@ -329,10 +404,7 @@ async def test_save_values_have_closed_schemas(hass, panel):
             ("enabled", {"skill": "music", "enabled": True}, "skill", "invalid_choice"),
             ("agent", {"music_llm": True}, "base", "invalid_choice"),
             ("currency", {"rates_source": "automatic"}, "rates_source", "invalid_choice"),
-            (
-                "response", {"skill": "weather", "source": "No forecast"},
-                "skill", "invalid_choice",
-            ),
+            ("weather", {"weather_entity": "weather.home", "source": 1}, "source", "invalid_choice"),
         ):
             assert await save(client, snapshot, action, **values) == {
                 "errors": {field: error}
@@ -363,6 +435,8 @@ async def five_speakers(hass):
             identifiers={("esphome", key)},
         )
         esphome.runtime_data = SimpleNamespace(
+            main_device_entry_id=device.id, available=False,
+            client=SimpleNamespace(is_connected=False, noise_psk=None),
             device_info=SimpleNamespace(
                 project_name="pulsar.satellite", project_version=version
             ),
@@ -423,8 +497,9 @@ async def test_missing_music_group_does_not_block_editing_weather(hass, panel):
     snapshot = await get(client)
     snapshot = await applied(client, snapshot, "weather", weather_entity=weather.id)
     assert snapshot["settings"]["weather_entity"] == weather.id
-    rejected = await save(client, snapshot, "response", skill="weather", source="{{")
+    rejected = await save(client, snapshot, "weather", weather_entity="weather.new", source="{{")
     assert rejected == {"errors": {"source": "invalid_template"}}
+    assert entry.options["weather_entity"] == weather.id
     renamed = registry.async_update_entity(
         weather.entity_id, new_entity_id="weather.renamed"
     )
@@ -446,6 +521,25 @@ async def test_missing_music_group_does_not_block_editing_weather(hass, panel):
     assert snapshot["settings"]["weather"] is False
     assert snapshot["settings"]["weather_entity"] == "weather.new"
     assert snapshot["settings"]["music_setup"] == music
+
+
+async def test_skill_response_saved_with_settings(hass, panel):
+    entry, client = panel
+    hass.states.async_set("weather.home", "cloudy")
+    weather = {"weather_entity": "weather.home", "source": "Погода: {{ answer }}"}
+    rates = {"rates_source": "builtin", "source": "Курс: {{ answer }}"}
+    snapshot = await applied(client, await get(client), "weather", **weather)
+    snapshot = await applied(client, snapshot, "currency", **rates)
+    expected = {"weather": weather["source"], "currency": rates["source"]}
+    assert snapshot["settings"]["responses"] == expected
+    rejected = await save(client, snapshot, "currency", rates_source="builtin", rates_quote="USD", source="{{")
+    assert rejected == {"errors": {"source": "invalid_template"}}
+    assert await get(client) == snapshot
+    snapshot = await applied(client, snapshot, "weather", weather_entity="weather.home", weather_cities=True)
+    assert snapshot["settings"]["responses"] == expected
+    snapshot = await applied(client, snapshot, "currency", rates_source="builtin", source="")
+    assert entry.options["responses"] == {"weather": weather["source"]}
+    assert snapshot["settings"]["weather_cities"] is True
 
 
 async def test_weather_unit_overrides_are_independent(hass, panel):
@@ -842,11 +936,31 @@ async def test_copied_extended_functions_match_assist_and_respect_disable(
         client, snapshot, "currency", rates_source="sensor", rates_sensor=sensor.id,
     )
     exposed_entities.async_expose_entity(hass, conversation.DOMAIN, sensor.entity_id, False)
-    assert await agent_guide(client, entry, "currency") == {
-        "status": "not_exposed", "operations": [], "functions": "", "prompt": "",
-    }
+    for locale in ("en", "ru"):
+        assert await agent_guide(client, entry, "currency", locale) == {
+            "status": "not_exposed", "operations": [], "functions": "", "prompt": "",
+        }
     for item in (weather, sensor):
         exposed_entities.async_expose_entity(hass, conversation.DOMAIN, item.entity_id, True)
+    for locale, rules in (
+        ("en", (
+            "A conversion needs both currencies",
+            "ask which currency to convert to or from before calling the tool",
+            "A rate lookup needs only one currency",
+            "Omit quote unless the target currency was explicitly named",
+        )),
+        ("ru", (
+            "Для пересчёта суммы нужны обе валюты",
+            "Если одной не хватает, не вызывай инструмент",
+            "В какую валюту перевести?",
+            "Из какой валюты перевести?",
+            "Для курса без суммы достаточно одной валюты",
+            "Передавай quote только при явно названной целевой валюте",
+        )),
+    ):
+        guide = await agent_guide(client, entry, "currency", locale)
+        assert guide["status"] == "ready"
+        assert all(rule in guide["prompt"] for rule in rules)
     scripts = {}
     for skill, operations in (
         ("weather", {"home_weather", "city_weather"}),
@@ -962,6 +1076,37 @@ async def test_copied_extended_functions_match_assist_and_respect_disable(
     assert aioclient_mock.call_count == 0
 
 
+@pytest.mark.parametrize(("locale", "voice"), [("ru", True), ("en", False)])
+async def test_assistant_profile_preview(hass, panel, locale, voice, aioclient_mock):
+    entry, client = panel
+    agent = er.async_get(hass).async_get_or_create("conversation", "test", "private-agent")
+    before = await applied(
+        client, await get(client), "assistant_profile", default_mode="off",
+        agents={agent.id: "voice_all" if voice else "rules"},
+    )
+    for currency in (False, True):
+        if currency:
+            before = await applied(client, before, "currency", rates_source="builtin")
+        preview = await result(
+            client, f"{DOMAIN}/assistant_profile_preview", entry_id=entry.entry_id,
+            language=locale, voice=voice,
+        )
+        api = await llm.async_get_api(hass, llm.LLM_API_ASSIST, llm.LLMContext(
+            agent.platform, Context(), locale, conversation.DOMAIN, None, agent.entity_id
+        ))
+        prompts = language.PACKS[locale].PROMPTS
+        text = preview["text"]
+        assert prompts["profile_rules"] in text
+        assert (prompts["profile_voice"] in text) is voice
+        assert (prompts["profile_currency"] in text) is currency
+        assert (prompts["profile_voice_currency"] in text) is (currency and voice)
+        assert prompts["profile_weather"] not in text
+        assert agent.entity_id not in text and agent.id not in text
+        assert api.api_prompt.endswith(text)
+        assert await get(client) == before
+    assert aioclient_mock.call_count == 0
+
+
 async def test_preview_uses_localized_examples_not_house_state(hass, panel):
     entry, client = panel
     hass.states.async_set("sensor.private", "do not show")
@@ -1023,7 +1168,7 @@ async def test_music_status_without_pipeline(panel):
         "pipeline_id": None,
         "agent": {
             "name": None, "platform": None, "control": False,
-            "assist": None, "ma_tools": None, "ambiguous": False,
+            "assist": None, "ma_selected": None, "ma_tools": None, "ambiguous": False,
         },
         "mcp": [],
     }
@@ -1183,12 +1328,12 @@ async def test_music_status_pipeline_and_agent_tools_are_independent(hass, panel
         assert {p["id"] for p in fallback["pipelines"]} == {preferred.id, pipeline.id, extended.id}
         assert (await status(pipeline_id=extended.id))["agent"] == {
             "name": "Extended", "platform": "extended_openai_conversation", "control": False,
-            "assist": None, "ma_tools": None, "ambiguous": False,
+            "assist": None, "ma_selected": None, "ma_tools": None, "ambiguous": False,
         }
         diagnostics = await status(pipeline_id=pipeline.id)
         assert diagnostics["agent"] == {
             "name": "Agent", "platform": "llama_cpp", "control": True,
-            "assist": True, "ma_tools": False, "ambiguous": False,
+            "assist": True, "ma_selected": True, "ma_tools": False, "ambiguous": False,
         }
         assert len(diagnostics["mcp"]) == 1
         assert diagnostics["mcp"][0]["available"] is False
@@ -1200,13 +1345,38 @@ async def test_music_status_pipeline_and_agent_tools_are_independent(hass, panel
         try:
             diagnostics = await status(pipeline_id=pipeline.id)
             assert diagnostics["mcp"] == [{"name": "Built-in MA", "available": True}]
+            assert diagnostics["agent"]["ma_selected"] is True
             assert diagnostics["agent"]["ma_tools"] is False
             real_api.tools.append(_DiagnosticTool(tool_names[-1]))
+
+            def select(*ids):
+                hass.config_entries.async_update_subentry(
+                    agent_entry, agent_entry.subentries[subentry.subentry_id],
+                    data={CONF_LLM_HASS_API: [llm.LLM_API_ASSIST, *ids]},
+                )
+
+            for ids in ((), ("mcp-external",)):
+                select(*ids)
+                diagnostics = await status(pipeline_id=pipeline.id)
+                assert diagnostics["agent"]["ma_selected"] is False
+                assert diagnostics["agent"]["ma_tools"] is False
+                assert diagnostics["agent"]["assist"] is True
+            select("mcp-ma")
+            with patch.object(real_api, "async_get_api_instance", side_effect=HomeAssistantError("private error")):
+                diagnostics = await status(pipeline_id=pipeline.id)
+                assert diagnostics["agent"]["ma_selected"] is True
+                assert diagnostics["agent"]["ma_tools"] is False
+                assert "private error" not in json.dumps(diagnostics)
             diagnostics = await status(pipeline_id=pipeline.id)
+            assert diagnostics["agent"]["ma_selected"] is True
             assert diagnostics["agent"]["ma_tools"] is True
             assert not diagnostics["agent"]["ambiguous"]
             assert "192.168." not in json.dumps(diagnostics)
             assert "private MCP prompt" not in json.dumps(diagnostics)
+            original = mcp.data
+            hass.config_entries.async_update_entry(mcp, data={**original, "url": "http://other.invalid/mcp"})
+            assert (await status(pipeline_id=pipeline.id))["agent"]["ambiguous"] is True
+            hass.config_entries.async_update_entry(mcp, data=original)
             second = MockConfigEntry(domain="music_assistant")
             second.add_to_hass(hass)
             assert (await status(pipeline_id=pipeline.id))["agent"]["ambiguous"] is True
