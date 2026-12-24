@@ -247,16 +247,6 @@ nav .ui-caption { font-size: 14px; }
 .ui-body :is(.editor-preview, pre) { margin: 0; white-space: pre-wrap; background: var(--primary-background-color); }
 .ui-body .editor-preview { font: 14px/1.5 ui-monospace, monospace; }
 .ui-body p:empty { display: none; }
-  display: flex;
-  align-items: center;
-}
-  display: grid;
-  place-items: center;
-  width: 50px;
-  height: 50px;
-  background: color-mix(in srgb, currentColor 12%, transparent);
-  border-radius: 50%;
-}
 .ui-kv {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);

@@ -44,6 +44,7 @@ class PulsarPanel extends HTMLElement {
     }
     this.attachShadow({ mode: "open" }).append(link, this.page, this.voiceLive, this.musicLive);
     this.collapsed = new Set();
+    this.skillBindings = [];
     this.epoch = 0;
     this.localeEpoch = 0;
   }
@@ -89,6 +90,7 @@ class PulsarPanel extends HTMLElement {
       this.start();
     } else if (this.settings && this.resources) {
       updateEditorStates(this);
+      this.updateSkillSummary();
     }
   }
   async translate(language) {
@@ -489,6 +491,49 @@ class PulsarPanel extends HTMLElement {
     const status = this.t(`profile_mode_${default_mode}`);
     return count ? `${status} · ${this.t("profile_exceptions").replace("{count}", count)}` : status;
   }
+  sourceUnavailable(entityId) {
+    const state = this.hass.states[entityId]?.state;
+    return !state || state === "unavailable" || state === "unknown";
+  }
+  updateSkillSummary() {
+    // Обновление состояния HA не должно сбивать фокус и черновик редактора.
+    let sections;
+    for (const binding of this.skillBindings) {
+      const unavailable = this.sourceUnavailable(binding.entityId);
+      if (binding.unavailable === unavailable) continue;
+      binding.unavailable = unavailable;
+      if (binding.key === "currency" && !unavailable) this.refreshRatesChoice(binding);
+      sections ??= this.sections();
+      this.updateSkillLink(binding, sections);
+    }
+    if (sections && this.view === "home") this.updateOverview(sections);
+  }
+  updateSkillLink({ link, key }, sections) {
+    const { text, issue } = sections[key];
+    link.classList.toggle("warning", !!issue);
+    link.querySelector("small").textContent = issue ? this.t("home_attention") : text;
+  }
+  async refreshRatesChoice(binding) {
+    // Только сервер проверяет формат таблицы. Пока сенсор недоступен, формат неизвестен.
+    const token = binding.request = Symbol();
+    let data;
+    try {
+      data = await this.request("get");
+    } catch {
+      return; // При обрыве связи остаётся ручное обновление списка.
+    }
+    if (!this.isConnected || !this.resources || token !== binding.request || binding.unavailable ||
+        !this.skillBindings.includes(binding) || data.revision !== this.revision) return;
+    const choice = this.choices.rates_sensor.find(item => item.entity_id === binding.entityId);
+    const fresh = data.choices.rates_sensor.find(item => item.id === choice.id);
+    if (!fresh) return;
+    choice.format = fresh.format;
+    choice.codes = fresh.codes;
+    updateEditorStates(this);
+    const sections = this.sections();
+    this.updateSkillLink(binding, sections);
+    if (this.view === "home") this.updateOverview(sections);
+  }
   sections() {
     const s = this.settings;
     const profile = s.assistant_profile;
@@ -503,12 +548,14 @@ class PulsarPanel extends HTMLElement {
     for (const key of skills) {
       const field = key === "weather" ? "weather_entity" : "rates_sensor";
       const choice = this.choices[field].find(item => item.id === s[field]);
-      const state = choice && this.hass.states[choice.entity_id]?.state;
       const builtin = key === "currency" && s.rates_builtin;
+      const entityId = s[key] && !builtin && choice?.entity_id;
+      const unavailable = entityId && this.sourceUnavailable(entityId);
       const issue = !s[key] || builtin ? null : !choice ? "editor_binding_missing" :
-        ["unavailable", "unknown"].includes(state) ? "editor_binding_unavailable" :
+        unavailable ? "editor_binding_unavailable" :
         key === "currency" && !choice.format ? "error_invalid_rates" : null;
       result[key] = {
+        entityId, unavailable,
         text: !s[key] ? this.t("off") : builtin ? this.t("currency_builtin") : choice?.label || this.t("on"),
         issue: issue && this.t(issue),
       };
@@ -537,6 +584,8 @@ class PulsarPanel extends HTMLElement {
         const { text, issue } = sections[key];
         const link = this.link(key, issue ? this.t("home_attention") : text);
         link.dataset.section = key;
+        const { entityId, unavailable } = sections[key];
+        if (entityId) this.skillBindings.push({ key, entityId, unavailable, link });
         if (issue) link.classList.add("warning");
         if (key === this.view) link.setAttribute("aria-current", "page");
         list.append(link);
@@ -559,10 +608,20 @@ class PulsarPanel extends HTMLElement {
     root.append(title, status);
     if (issues.length) {
       const list = el("div", "", "ui-rows");
-      for (const key of issues) list.append(this.link(key, sections[key].issue));
+      for (const key of issues) {
+        const link = this.link(key, sections[key].issue);
+        link.dataset.issue = key;
+        list.append(link);
+      }
       root.append(list);
     }
     return root;
+  }
+  updateOverview(sections) {
+    const focused = this.shadowRoot.activeElement?.dataset.issue;
+    const next = this.overview(sections);
+    this.page.querySelector(".detail").replaceWith(next);
+    if (focused) (next.querySelector(`[data-issue="${focused}"]`) || next.querySelector("h1")).focus({ preventScroll: true });
   }
   updateVoiceSummary() {
     if (!this.settings || !this.resources) return;
@@ -571,7 +630,7 @@ class PulsarPanel extends HTMLElement {
     const { text, tone } = this.voice.summary;
     link.classList.toggle("warning", tone === "warn");
     link.querySelector("small").textContent = tone === "warn" ? this.t("home_attention") : text;
-    if (this.view === "home") this.page.querySelector(".detail").replaceWith(this.overview(this.sections()));
+    if (this.view === "home") this.updateOverview(this.sections());
   }
   problem() {
     const box = el("div", "", "problem");
@@ -611,6 +670,7 @@ class PulsarPanel extends HTMLElement {
     const restore = focused?.id && (this.page.contains(focused) || this.musicSetup?.dialog?.contains(focused));
     const selection =
       restore && focused.selectionStart != null ? [focused.selectionStart, focused.selectionEnd] : null;
+    this.skillBindings.length = 0;
     this.page.replaceChildren(header);
     if (this.failure) this.page.append(this.problem());
     if (!this.settings || ["not_found", "not_applied"].includes(this.failure)) return;

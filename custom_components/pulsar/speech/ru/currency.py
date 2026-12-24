@@ -106,6 +106,10 @@ _AMOUNT_QUALIFIER = {
     "южнокорейск": "KRW", "азербайджанск": "AZN", "вьетнамск": "VND", "российск": "RUB",
 }
 _QUALIFIER = re.compile(r"\b(" + "|".join(_AMOUNT_QUALIFIER) + r")[а-я]*$")
+_PESO_QUALIFIER = re.compile(
+    r"\b(?:мексиканск|аргентинск|чилийск|колумбийск|кубинск|доминиканск|"
+    r"филиппинск|уругвайск)(?:ий|их|ого|ом|ие|им|ими)$"
+)
 
 
 def _options(names: set[str]) -> str:
@@ -156,14 +160,21 @@ def _conversions(*, with_preposition: bool) -> list[str]:
 
 
 def _reverse_conversions() -> list[str]:
-    target = _boundary(_TARGET_NAMES, after_slot=False)
+    # Перед свободным слотом оставляем одну границу, перед кодом — полное имя.
+    # Конечный слот включает дату, иначе у Hassil две границы одной суммы.
+    short_target = _boundary(_TARGET_NAMES, after_slot=False)
     return [
-        f"{_INTRO} сколько {question} {source} {_SUFFIX}"
+        f"{_INTRO} сколько {question} {source}"
+        for source, target in (
+            (f"{{q}} {_END} {_SUFFIX}", short_target),
+            (f"{_options(_ISO)} {{tail}}", _TARGET),
+            (f"{_SIGN}{{tail}}", _TARGET),
+            (f"{{q}}{_SIGN} {_SUFFIX}", short_target),
+        )
         for question in (
             f"[(будет|получится)] в {target}",
             f"[(будет|получится|я получу|мне дадут)] {_COUNTED} (за|в)",
         )
-        for source in (f"{{q}} {_END}", f"{_options(_ISO)} {{q}}", f"{_SIGN}{{q}}", f"{{q}}{_SIGN}")
     ]
 
 
@@ -171,7 +182,7 @@ _RATE_START = f"{_INTRO} [(какой|какие)] [{_DATE}] [будет] [оф�
 _RATE_END = f"[по {_BANK}] [будет] [{_DATE}]"
 _RATE_NAMES = {word for _, forms in _FORMS for word in (forms[0], forms[3])} | _ISO | {"песо"}
 _RATE_NAME = _options(_RATE_NAMES)
-_DATIVE = {forms[5] for _, forms in _FORMS} | _ISO | {"юани"}
+_DATIVE = {forms[5] for _, forms in _FORMS} | _ISO | {"юани", _PESO}
 _FIRST = _boundary(_RATE_NAMES, after_slot=False)
 _LAST = _boundary(_UNITS, after_slot=True)
 
@@ -406,7 +417,7 @@ _NON_REFERENCE = re.compile(
 def parse(trigger: dict) -> CurrencyQuery | None:
     kind = trigger["id"]
     sentence = _INTRO_PREFIX.sub("", _normalize(trigger["sentence"]))
-    if _NON_REFERENCE.search(sentence):
+    if _NON_REFERENCE.search(sentence) or re.search(r"[İıſK]", sentence):
         raise InvalidAmount
     when = "tomorrow" if re.search(r"\bзавтра\b", sentence, re.I) else "today"
     cbr_only = bool(_EXPLICIT_CBR.search(sentence))
@@ -432,7 +443,9 @@ def parse(trigger: dict) -> CurrencyQuery | None:
     else:
         raise InvalidAmount
     before, after = text[:start].lower().strip(), text[end:].lower().strip()
-    if qualifier := _QUALIFIER.search(before):
+    if base == _PESO:
+        before = _PESO_QUALIFIER.sub("", before).rstrip()
+    elif qualifier := _QUALIFIER.search(before):
         if _AMOUNT_QUALIFIER[qualifier[1]] != base:
             raise InvalidAmount
         before = before[:qualifier.start()].rstrip()

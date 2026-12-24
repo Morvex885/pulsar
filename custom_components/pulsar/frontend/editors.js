@@ -480,7 +480,7 @@ function currency(panel) {
   control.value = draft.rates_quote ?? "";
   control.addEventListener("input", () => set(panel, "rates_quote", control.value || null));
 
-  let format;
+  let format, selected, codes;
   function updatePlaceholder() {
     control.placeholder = format === "table" ? panel.hass.config.currency : format === "cbr" ? "RUB" : "";
   }
@@ -488,19 +488,22 @@ function currency(panel) {
   function updateSource() {
     const builtin = draft.rates_source === "builtin";
     const ownSensor = draft.rates_source === "sensor";
-    const selected = ownSensor ? choices.rates_sensor.find(({ id }) => id === draft.rates_sensor) : null;
+    selected = ownSensor ? choices.rates_sensor.find(({ id }) => id === draft.rates_sensor) : null;
     format = builtin ? "cbr" : selected?.format;
     sensor.hidden = setup.hidden = !ownSensor;
     formatHint.hidden = !selected;
     formatHint.textContent = selected?.format ? panel.t(`currency_sensor_format_${selected.format}`) :
       selected ? errorText(panel, "invalid_rates") : "";
-    const codes = builtin ? CBR_CODES : selected?.codes ?? [];
+    codes = builtin ? CBR_CODES : selected?.codes ?? [];
     suggestions.replaceChildren(...codes.map((code) => option(code, code)));
     updatePlaceholder();
   }
 
   sensor.addEventListener("change", updateSource);
-  updatesByPanel.get(panel).states.push(updatePlaceholder);
+  updatesByPanel.get(panel).states.push(() => {
+    if (selected && (selected.format !== format || selected.codes !== codes)) updateSource();
+    else updatePlaceholder();
+  });
   updateSource();
   const sources = ["builtin", "sensor"].map((key) => [key, panel.t(`currency_${key}`)]);
   const source = liveFold(panel, "source", "currency-usd", "currency_source_title", () => {

@@ -500,7 +500,7 @@
     "weather_met_terms": "MET Norway terms",
     "weather_met_data": "Data: MET Norway",
     "weather_cc_license": "CC BY 4.0",
-    "currency_agent_help": "If the skill recognizes a request but can’t identify the currency, it sends the full text to the selected agent and reads out the answer. Without an agent you’ll hear “I couldn't identify the currency”. Amount and calculation errors are not forwarded. Unmatched phrases stay with the regular Assist agent.",
+    "currency_agent_help": "If the skill recognizes a request but can’t identify the currency, it may send the full text to the selected agent before checking the amount. The voice response template also applies to this agent’s answer. Without an agent the skill reports an unidentified currency. Unmatched phrases stay with the regular Assist agent.",
     "agent_guide": "AI agent",
     "agent_guide_help": "Known phrases still work locally. For open-ended questions, the skill's tools are available through Assist to agents with Control devices enabled. Your selected AI provider receives the data returned by the tools it calls.",
     "agent_check": "Check again",
@@ -558,6 +558,6 @@
     "response_preview_help": "Uses only a sample question and answer. No commands run, no audio plays, and no home state is read.",
     "response_preview_loading": "Updating preview…",
     "response_reset": "Reset to the default response",
-    "response_source_help": "Text or a Jinja template for this skill’s built-in commands. AI replies are unaffected. Leave blank to use the standard reply."
+    "response_source_help": "Text or a Jinja template for this skill’s built-in commands. It does not change replies when Assist handles a phrase without this skill. Leave blank to use the standard reply."
   }
 }

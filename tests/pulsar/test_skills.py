@@ -1216,12 +1216,13 @@ async def test_currency_pipeline_keeps_agents_separate(
         assert agent.texts == ordinary
         assert fallback.texts == []
 
-        ambiguous = "Двести песо это сколько рублей"
-        assert await _run_text_pipeline(client, pipeline, ambiguous) == (
-            True, "Какой именно песо?" if fallback_enabled else unknown,
-        )
+        ambiguous = ["Двести песо это сколько рублей", "Курс евро к песо", "Сто мексиканских песо в рублях"]
+        for text in ambiguous:
+            assert await _run_text_pipeline(client, pipeline, text) == (
+                True, "Какой именно песо?" if fallback_enabled else unknown,
+            )
         assert agent.texts == ordinary
-        assert fallback.texts == ([ambiguous] if fallback_enabled else [])
+        assert fallback.texts == (ambiguous if fallback_enabled else [])
     finally:
         await agent.async_remove()
         await fallback.async_remove()

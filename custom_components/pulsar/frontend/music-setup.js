@@ -276,7 +276,7 @@ export class MusicSetup extends MusicFields {
     this.statusToken = 0;
     this.path = [];
     this.playlists = new Map();
-    this.picker = new PlaylistPicker(this, { servers: () => this.servers });
+    this.picker = new PlaylistPicker(this, { servers: () => this.checking ? [] : this.servers });
   }
 
   get errors() { return this.panel.errors; }
@@ -432,8 +432,9 @@ export class MusicSetup extends MusicFields {
         const ok = speaker.status === "ready";
         const tile = icon("speaker");
         if (!ok) tile.className = "music-attention";
+        const status = this.t(ok ? "music_connected" : "music_attention");
         const row = line(tile, speaker.area || this.t("music_no_area_label"),
-          `${speaker.name} → ${this.playerName(speaker)}`, () => this.enter("inspect", speaker), indicator(ok));
+          `${speaker.name} → ${this.playerName(speaker)} · ${status}`, () => this.enter("inspect", speaker), indicator(ok));
         row.id = `${this.prefix}-speaker-${index}`;
         list.append(row);
       }
@@ -763,6 +764,7 @@ export class MusicSetup extends MusicFields {
     input.autocomplete = "off";
     input.spellcheck = false;
     input.placeholder = "library://playlist/…";
+    input.disabled = this.checking;
     input.value = s.selection.name ? "" : s.selection.value || "";
     const chosen = el("span", s.selection.name, "voice-live");
     chosen.setAttribute("role", "status");
@@ -877,9 +879,9 @@ export class MusicSetup extends MusicFields {
 
   dialogState() {
     if (!this.section) return null;
-    // Незавершённый поиск не меняет черновик. Вернёмся в диалог выбора команды.
+    // Результаты поиска и карточка колонки привязаны к прежней диагностике.
     return { section: this.section, before: this.before, cleared: this.cleared,
-      path: this.path.filter(({ key }) => key !== "picker") };
+      path: this.path.filter(({ key }) => key !== "picker" && key !== "inspect") };
   }
 
   checkpoint() {

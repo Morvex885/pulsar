@@ -73,8 +73,12 @@ def register(
     # такие фразы отдельно и отвечаем на них только при отсутствии более точной команды.
     specific = []
     wildcard = []
+    def is_wildcard(phrase: str) -> bool:
+        # «Сколько в рублях $100 долларов» совпадает также с «$» и произвольным хвостом.
+        return phrase.startswith("{q}") or phrase.endswith("{tail}")
+
     for phrase in routes:
-        (wildcard if phrase.startswith("{q}") else specific).append(phrase)
+        (wildcard if is_wildcard(phrase) else specific).append(phrase)
     preferred = None
     if specific and wildcard:
         preferred = Intents.from_dict({
@@ -92,7 +96,7 @@ def register(
 
     async def trigger(user_input, result):
         phrase = result.intent_sentence.text
-        if preferred and phrase.startswith("{q}") and recognize(user_input.text, preferred):
+        if preferred and is_wildcard(phrase) and recognize(user_input.text, preferred):
             return None
         phrase_language, group, handler = routes[phrase]
         language = language_code(user_input.language, phrase_language)
