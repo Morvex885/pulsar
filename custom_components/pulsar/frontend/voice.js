@@ -1,7 +1,13 @@
-import { button, el, icon } from "./elements.js";
+import { badge, button, el, fold, group, heading, icon } from "./elements.js";
 
 const assistants = "/config/voice-assistants/assistants?historyBack=1";
-const steps = ["installing", "starting", "connecting", "testing"];
+const steps = ["repository", "installing", "starting", "connecting", "testing"];
+
+function valueRow(label, value) {
+  const row = el("div", "", "ui-kv");
+  row.append(el("span", label), el("b", value));
+  return row;
+}
 
 export class VoiceSetup {
   constructor(panel) {
@@ -27,17 +33,28 @@ export class VoiceSetup {
     if (!document.hidden && !this.loading && !this.panel.dialog) this.load();
   };
 
-  async load(action, target) {
-    if (this.busy) return;
+  update() {
+    if (this.panel.view === "voice" && !this.panel.dialog) this.panel.render();
+    else this.panel.updateVoiceSummary();
+  }
+
+  async load(action, target, checkUsage = false) {
+    if (this.busy || (!action && this.loading)) return;
     clearTimeout(this.timer);
     const token = ++this.sequence;
+    const previousStage = this.stage;
+    const previousFailure = this.failure;
     this.loading = true;
     this.failure = null;
     if (action) {
       this.stopAudio();
       this.audioError = false;
+      this.usageCheck = null;
       this.busy = action;
-      this.panel.render();
+      this.update();
+    } else if (checkUsage) {
+      this.usageCheck = "checking";
+      this.update();
     }
     let next;
     try {
@@ -58,32 +75,33 @@ export class VoiceSetup {
     if (token !== this.sequence) return;
     this.busy = null;
     this.loading = false;
-    if (next && !["idle", "unavailable"].includes(next.stage)) {
-      this.failure = null;
-      this.timer = setTimeout(() => this.load(), 2000);
-      if (!action && this.status?.stage === next.stage) return;
-    }
-    if (!next?.ready || next.target !== this.status?.target) {
+    if (checkUsage) this.usageCheck = next?.stage === "idle" ? "checked" : null;
+    if (!next?.ready || next.target !== this.status?.target || next.entity_id !== this.status?.entity_id) {
       this.stopAudio();
       this.audioError = false;
     }
     this.status = next;
-    // Обновление меню не должно пересоздавать форму другого навыка под курсором.
-    if (this.panel.view === "voice") this.panel.render();
-    else if (this.panel.voiceBadge) this.panel.voiceBadge.hidden = this.state !== "active";
+    if (this.stage) {
+      this.failure = null;
+      this.timer = setTimeout(() => this.load(), 2000);
+      if (!action && !checkUsage && !previousFailure && this.stage === previousStage) return;
+    }
+    this.update();
   }
 
   async remove() {
-    const { target, engine_users: names } = this.status;
-    const blocked = names.length > 0;
+    const { target } = this.status;
+    if (this.stage || !target || this.status.engine_users.length) return;
     const confirmed = await this.panel.confirm(
-      this.t(blocked ? "blocked_title" : "remove_title"),
-      blocked ? this.t("in_use", { names: names.join(", ") }) : this.t("remove_body"),
-      this.t(blocked ? "settings" : "remove"), this.t("cancel"), blocked ? "primary" : "danger",
+      this.t("remove_title"), this.t("remove_body"),
+      this.t("remove"), this.t("cancel"), "danger",
     );
-    if (!confirmed || this.panel.voice !== this || this.panel.view !== "voice") return;
-    if (blocked) this.panel.host.navigate(assistants);
-    else this.load("remove", target);
+    if (this.panel.voice !== this || this.panel.view !== "voice") return;
+    if (confirmed && !this.stage && this.status?.target === target && !this.status.engine_users.length) {
+      this.load("remove", target);
+    } else {
+      this.update();
+    }
   }
 
   stopAudio() {
@@ -97,9 +115,10 @@ export class VoiceSetup {
   async listen() {
     if (this.audio) {
       this.stopAudio();
-      this.panel.render();
+      this.update();
       return;
     }
+    if (!this.ready || this.panel.view !== "voice") return;
     this.audioError = false;
     const status = this.status;
     const controller = new AbortController();
@@ -109,11 +128,11 @@ export class VoiceSetup {
       const timer = setTimeout(() => {
         this.stopAudio();
         this.audioError = true;
-        this.panel.render();
+        this.update();
       }, 60000);
       this.audio = { context, controller, timer, playing: false };
       const resumed = context.resume();
-      this.panel.render();
+      this.update();
       await resumed;
       if (controller.signal.aborted) return;
       const post = await this.panel.hass.callApiRaw("POST", "tts_get_url", {
@@ -132,7 +151,7 @@ export class VoiceSetup {
       source.onended = () => {
         if (controller.signal.aborted) return;
         this.stopAudio();
-        this.panel.render();
+        this.update();
       };
       source.start();
       clearTimeout(timer);
@@ -142,7 +161,7 @@ export class VoiceSetup {
       this.stopAudio();
       this.audioError = true;
     }
-    this.panel.render();
+    this.update();
   }
 
   settingsLink(label, cls) {
@@ -157,21 +176,9 @@ export class VoiceSetup {
     return link;
   }
 
-  header(root, state) {
-    const head = el("div", "", "voice-head");
-    const name = el("div");
-    name.append(el("h2", this.t("name")), el("small", this.t("local")));
-    head.append(icon("waveform"), name);
-    if (state) head.append(el("span", this.t(state), `voice-badge ${state}`));
-    root.append(head);
-  }
-
-  progress(root, stage) {
-    const message = this.t(`stage_${stage}`);
-    this.panel.voiceLive.textContent = message;
-    root.append(el("strong", message));
-    if (stage === "removing") return;
-    const current = stage === "repository" ? 0 : steps.indexOf(stage);
+  progress(stage) {
+    if (stage === "removing") return null;
+    const current = steps.indexOf(stage);
     const list = el("ol", "", "voice-steps");
     for (const [i, step] of steps.entries()) {
       const item = el("li", this.t(`step_${step}`), i < current ? "complete" : "");
@@ -179,60 +186,107 @@ export class VoiceSetup {
       item.prepend(i < current ? icon("check") : el("span", String(i + 1)));
       list.append(item);
     }
-    root.append(list);
+    return list;
   }
 
-  player(root) {
+  sampleAction(cls) {
     const label = this.audio ? (this.audio.playing ? "stop" : "preparing") : "listen";
-    const play = button(this.t(label), () => this.listen(), "voice-play");
-    play.id = "voice-listen";
+    const play = button(this.t(label), () => this.listen(), cls);
     play.prepend(icon(this.audio ? "stop" : "play"));
-    const block = el("div", "", "voice-player");
-    block.append(play, el("small", this.t("browser")));
-    if (this.audioError) block.append(el("p", this.t("error_audio"), "editor-error"));
-    root.append(block);
+    return play;
   }
 
-  usage(root, ready) {
-    const { in_use: names, model, entity_id: id } = this.status;
-    const section = el("div", "", "voice-usage");
-    if (names.length) {
-      section.append(el("h3", this.t("assistants")));
-      for (const name of names) {
-        const row = el("details", "", "voice-assistant");
-        const summary = el("summary");
-        summary.append(icon("account-voice"), el("span", name), el("span", this.t("configure")), icon("chevron-down"));
-        row.append(summary, el("p", this.t("edit_help", { name })), this.settingsLink("settings"));
-        section.append(row);
-      }
-      section.append(this.settingsLink("all"));
-    } else if (ready) {
-      const engine = this.panel.hass.states[id]?.attributes.friendly_name || id;
-      section.append(el("h3", this.t("last_step")), el("p", this.t("unassigned")),
-        el("p", this.t("choose_help", { engine, model })), this.settingsLink("setup", "voice-primary"));
-    } else return;
-    root.append(section);
-  }
-
-  footer(root) {
-    const { version, model, entity_id: id } = this.status;
-    const footer = el("div", "", "voice-footer");
-    const details = el("details");
-    details.open = !!this.expanded;
-    details.ontoggle = () => { this.expanded = details.open; };
-    const list = el("dl");
-    for (const [key, value] of [["app", version ? `Pulsar Alisa ${version}` : "Pulsar Alisa"],
-      ["model", model], ["engine", "Piper · Wyoming"], ["entity", id]]) {
-      if (value) list.append(el("dt", this.t(key)), el("dd", value));
+  mainAction() {
+    let action;
+    switch (this.state) {
+      case "absent":
+        action = button(this.t("install"), () => this.load("install"), "primary");
+        break;
+      case "offline":
+        action = button(this.t("repair"), () => this.load("install"), "primary");
+        break;
+      case "installed":
+        action = this.settingsLink("setup", "primary");
+        break;
+      case "active":
+        action = this.sampleAction("primary");
+        break;
+      default:
+        if (!this.stage && (this.failure || this.status?.error)) {
+          action = button(this.panel.t("retry"), () => this.load(), "primary");
+        }
     }
+    if (action) action.id = "voice-action";
+    return action ?? null;
+  }
+
+  assignments(status) {
+    const section = el("div", "", "ui-stack");
+    if (!status?.target) {
+      section.append(el("p", this.t(status ? "install_first" : "assignments_unknown"), "ui-hint"));
+      return section;
+    }
+    const { in_use: names, model, entity_id: id } = status;
+    const engine = this.panel.hass.states[id]?.attributes.friendly_name || id || "Pulsar Alisa";
+    if (names.length) {
+      for (const name of names) {
+        section.append(valueRow(name, engine), el("p", this.t("edit_help", { name }), "ui-hint"));
+      }
+    } else {
+      if (this.ready) section.append(el("strong", this.t("last_step")));
+      section.append(el("p", this.t("unassigned"), "ui-hint"));
+      if (this.ready) section.append(el("p", this.t("choose_help", { engine, model }), "ui-hint"));
+    }
+
+    const actions = el("div", "", "ui-actions");
+    const check = button(this.t("usage_refresh"), () => this.load(null, null, true));
+    check.id = "voice-usage-check";
+    if (this.usageCheck === "checking") check.setAttribute("aria-disabled", "true");
+    actions.append(this.settingsLink("settings"), check);
+    section.append(actions);
+    if (this.usageCheck) section.append(el("p", this.t(`usage_${this.usageCheck}`), "ui-hint"));
+    return section;
+  }
+
+  technical(status) {
+    const section = el("div", "", "ui-stack");
+    if (status?.target) {
+      const { version, model, entity_id: id, engine_users: users } = status;
+      section.append(
+        valueRow(this.t("app"), version ? `Pulsar Alisa ${version}` : "Pulsar Alisa"),
+        valueRow(this.t("model"), model),
+        valueRow(this.t("engine"), this.ready ? "Piper · Wyoming" : `Piper · Wyoming · ${this.t("offline")}`),
+      );
+      if (id) section.append(valueRow(this.t("entity"), id));
+      if (users.length) {
+        section.append(
+          el("strong", this.t("blocked_title")),
+          el("p", this.t("in_use", { names: users.join(", ") }), "ui-hint"),
+        );
+      }
+      const actions = el("div", "", "ui-actions");
+      if (users.length) actions.append(this.settingsLink("settings"));
+      else {
+        const remove = button(this.t("remove"), () => this.remove(), "danger");
+        remove.id = "voice-remove";
+        actions.append(remove);
+      }
+      section.append(actions);
+    }
+    section.append(valueRow(this.t("language_label"), this.t("russian")));
     const github = el("a", "Pulsar Voices · GitHub");
     github.href = "https://github.com/Morvex885/pulsar-voices";
     github.target = "_blank";
     github.rel = "noopener";
     github.append(icon("open-in-new"));
-    details.append(el("summary", this.t("details")), list, github);
-    footer.append(details, button(this.t("remove"), () => this.remove(), "danger"));
-    root.append(footer);
+    section.append(github);
+    return section;
+  }
+
+  get stage() {
+    if (this.busy) return this.busy === "remove" ? "removing" : "repository";
+    const stage = this.status?.stage;
+    return stage === "idle" || stage === "unavailable" ? null : stage;
   }
 
   get state() {
@@ -245,35 +299,86 @@ export class VoiceSetup {
     return s.in_use.length ? "active" : "installed";
   }
 
-  render(root) {
-    root.classList.add("voice-setup");
-    const s = this.status;
-    const error = this.failure || s?.error;
+  get ready() {
     const state = this.state;
-    const ready = state === "active" || state === "installed";
-    const stage = this.busy ? (this.busy === "remove" ? "removing" : "repository") : s?.stage;
-    this.header(root, state);
-    if (stage && !["idle", "unavailable"].includes(stage)) {
-      this.progress(root, stage);
-      return;
+    return state === "active" || state === "installed";
+  }
+
+  get summary() {
+    if (this.stage) return { text: this.t(`stage_${this.stage}`), tone: "muted" };
+    switch (this.state) {
+      case "active":
+        return { text: this.t("active"), tone: "" };
+      case "installed":
+        return { text: this.t("installed"), tone: "" };
+      case "offline":
+        return { text: this.t("offline"), tone: "warn" };
+      case "absent":
+        return { text: this.t("absent"), tone: "muted" };
+      default:
+        return this.failure || this.status?.error
+          ? { text: this.panel.t("offline"), tone: "warn" }
+          : { text: this.t("loading"), tone: "muted" };
     }
-    let message = state ? this.t(state) : this.t("loading");
-    if (error) {
-      const key = `error_${error}`;
-      message = this.t(key) === `voice_${key}` ? this.t("error_connection") : this.t(key);
-      root.append(el("p", message, "editor-error"));
-    } else if (this.audioError) message = this.t("error_audio");
-    if (this.panel.voiceLive.textContent !== message) this.panel.voiceLive.textContent = message;
-    if (!s || stage === "unavailable") {
-      root.append(error ? button(this.panel.t("retry"), () => this.load()) : el("p", message));
-    } else if (!s.target) {
-      root.append(el("div", this.t("description")), el("p", this.t("scope")),
-        button(this.t("install"), () => this.load("install"), "primary"));
+  }
+
+  render(root) {
+    const stage = this.stage;
+    const state = this.state;
+    const status = state ? this.status : null;
+    const error = this.failure || this.status?.error;
+    const { text, tone } = this.summary;
+    const box = el("div", "", "ui-box ui-stack");
+    const indicator = el("div");
+    indicator.append(badge(text, tone));
+    box.append(indicator);
+    let message = text;
+    if (stage) {
+      const progress = this.progress(stage);
+      if (progress) box.append(progress);
     } else {
-      if (ready) this.player(root);
-      else root.append(button(this.t("repair"), () => this.load("install"), "primary"));
-      this.usage(root, ready);
-      this.footer(root);
+      if (error) {
+        const key = `error_${error}`;
+        message = this.t(key);
+        if (message === `voice_${key}`) message = this.t("error_connection");
+        box.append(el("p", message, "editor-error"));
+      }
+      if (state === "absent") {
+        box.append(el("p", this.t("description")), el("p", this.t("scope"), "ui-hint"));
+      } else if (state === "offline" && !error) {
+        box.append(el("p", this.t("offline_help"), "ui-hint"));
+      } else if (this.ready) {
+        box.append(el("p", this.t("browser"), "ui-hint"));
+        if (state === "installed") {
+          const actions = el("div", "", "ui-actions");
+          const play = this.sampleAction();
+          play.id = "voice-listen";
+          actions.append(play);
+          box.append(actions);
+        }
+        if (this.audioError) {
+          message = this.t("error_audio");
+          box.append(el("p", message, "editor-error"));
+        } else if (this.audio) {
+          message = this.t(this.audio.playing ? "playing" : "preparing");
+        }
+      }
     }
+    const assignments = this.assignments(status);
+    if (status?.target && this.usageCheck && this.panel.expanded === "voice-assignments" && message === text) {
+      message = this.t(`usage_${this.usageCheck}`);
+    }
+    if (this.panel.voiceLive.textContent !== message) this.panel.voiceLive.textContent = message;
+    root.classList.add("ui-stack");
+    root.append(
+      heading("waveform", this.panel.t("title_voice"), this.t("local"), this.mainAction()),
+      box,
+      group(this.t("group"),
+        fold(this.panel, "voice-assignments", "account-voice", this.t("assistants"),
+          status?.target ? status.in_use.join(", ") || this.t("assignment_empty") : text, assignments),
+        fold(this.panel, "voice-technical", "cog-outline", this.t("details"),
+          status?.target ? "Piper · Wyoming" : text, this.technical(status)),
+      ),
+    );
   }
 }

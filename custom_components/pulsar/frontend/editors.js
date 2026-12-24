@@ -1,7 +1,9 @@
+import { badge, button as makeButton, fold, group, heading, icon, row, toggle } from "./elements.js";
+
 const openDetails = new WeakMap();
 const searches = new WeakMap();
 const previews = new WeakMap();
-const stateUpdates = new WeakMap();
+const updatesByPanel = new WeakMap();
 
 const WEATHER_UNIT_LABELS = {
   "°C": "celsius", "°F": "fahrenheit",
@@ -33,30 +35,52 @@ function text(panel, key, values = {}) {
   return panel.t(key).replace(/\{(\w+)\}/g, (match, name) => values[name] ?? match);
 }
 
-function paragraph(panel, key, className = "editor-help", values) {
-  return el("p", { class: className }, text(panel, key, values));
+function paragraph(panel, key, className = "ui-hint") {
+  return el("p", { class: className }, panel.t(key));
 }
 
 function button(panel, key, action, className) {
-  const node = el("button", { type: "button", class: className }, panel.t(key));
-  node.addEventListener("click", action);
-  return node;
+  return makeButton(panel.t(key), action, className);
 }
 
-function summary(panel, key, open = false) {
-  return el("details", { open: open ? "" : null }, el("summary", {}, panel.t(key)));
+function actions(...nodes) {
+  return el("div", { class: "ui-actions" }, ...nodes);
 }
 
-function advancedDetails(panel, key, fields) {
+function advancedDetails(panel, key, ...nodes) {
   const { signal, draft } = panel;
   const open = openDetails.get(draft) ?? new Set();
   openDetails.set(draft, open);
-  const details = summary(panel, key, open.has(key) || fields.some((field) => panel.errors?.[field]));
+  const details = el("details", { class: "editor-inset ui-box", open: open.has(key) ? "" : null },
+    el("summary", {}, panel.t(key)), el("div", { class: "ui-stack" }, ...nodes));
   details.addEventListener("toggle", () => {
-    if (signal.aborted) return;
     if (details.open) open.add(key);
     else open.delete(key);
-  });
+  }, { signal });
+  return details;
+}
+
+function watchFold(panel, details, open, close) {
+  let wasOpen = details.open;
+  details.addEventListener("toggle", () => {
+    if (details.open === wasOpen) return;
+    wasOpen = details.open;
+    if (wasOpen) open();
+    else close();
+  }, { signal: panel.signal });
+  if (wasOpen) open();
+}
+
+function liveFold(panel, id, iconName, title, subtitle, nodes, liveEntity = false) {
+  const details = fold(panel, id, iconName, panel.t(title), subtitle(), ...nodes);
+  const caption = details.querySelector("summary small");
+  const update = () => {
+    const value = subtitle();
+    if (caption.textContent !== value) caption.textContent = value;
+  };
+  const { states, draft } = updatesByPanel.get(panel);
+  if (liveEntity) states.push(update);
+  draft.push(update);
   return details;
 }
 
@@ -92,6 +116,7 @@ function field(panel, key, control, help) {
 function set(panel, key, value) {
   panel.draft[key] = value;
   panel.changed();
+  updatesByPanel.get(panel).draft.forEach((update) => update());
 }
 
 function option(value, label) {
@@ -114,21 +139,32 @@ function selectField(panel, key, items, help, onChange, emptyLabel = "editor_cho
   return field(panel, key, control, help).wrapper;
 }
 
-function trackStates(panel) {
-  const updates = [];
-  stateUpdates.set(panel, updates);
+function trackEditor(panel) {
+  const updates = { states: [], draft: [] };
+  updatesByPanel.set(panel, updates);
   panel.signal.addEventListener(
     "abort",
     () => {
-      if (stateUpdates.get(panel) === updates) stateUpdates.delete(panel);
+      if (updatesByPanel.get(panel) === updates) updatesByPanel.delete(panel);
     },
     { once: true },
   );
-  return updates;
 }
 
 export function updateEditorStates(panel) {
-  stateUpdates.get(panel)?.forEach((update) => update());
+  updatesByPanel.get(panel)?.states.forEach((update) => update());
+}
+
+function choiceSummary(panel, key) {
+  const id = panel.draft[key];
+  if (!id) return panel.t("editor_choose");
+  const choice = panel.choices[key].find((item) => item.id === id);
+  if (!choice) return text(panel, "editor_not_found", { id });
+  const state = panel.hass.states[choice.entity_id];
+  const friendly = state?.attributes?.friendly_name;
+  const name = friendly && friendly !== choice.entity_id ? friendly : choice.label || choice.entity_id;
+  const unavailable = !state || state.state === "unavailable" || state.state === "unknown";
+  return unavailable ? `${name} · ${panel.t("offline")}` : name;
 }
 
 function entityField(panel, key, help, optional = false) {
@@ -144,8 +180,8 @@ function entityField(panel, key, help, optional = false) {
   const terms = searches.get(panel.draft) ?? {};
   searches.set(panel.draft, terms);
   search.value = terms[key] ?? "";
-  const details = el("p", { class: "editor-help", hidden: "" });
-  const status = el("p", { class: "editor-help", "aria-live": "polite", hidden: "" });
+  const details = el("p", { class: "ui-hint", hidden: "" });
+  const status = el("p", { class: "ui-hint", "aria-live": "polite", hidden: "" });
   const { wrapper, describe } = field(panel, key, control, help);
   wrapper.insertBefore(search, control);
   describe("entity", details);
@@ -236,7 +272,7 @@ function entityField(panel, key, help, optional = false) {
     set(panel, key, control.value || null);
     populate();
   });
-  stateUpdates.get(panel).push(updateStatus);
+  updatesByPanel.get(panel).states.push(updateStatus);
   populate();
   return wrapper;
 }
@@ -254,18 +290,24 @@ function editorLink(panel, key, href) {
     link.addEventListener("click", async (event) => {
       if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
+      const dialog = link.closest("dialog");
+      if (dialog) {
+        dialog.close();
+        if (panel.dialog === dialog) panel.dialog = null;
+      }
       if (await panel.leave()) panel.host.navigate(href);
     });
   }
   return link;
 }
 
-function guideSnippet(panel, key, value) {
+function copySnippet(panel, fieldKey, copyKey, value, id) {
   const control = el("textarea", { rows: "5", readonly: "", spellcheck: "false" });
   control.value = value;
-  const { wrapper } = field(panel, `agent_${key}`, control);
-  const status = el("p", { class: "editor-help", role: "status" });
-  const copy = button(panel, `agent_copy_${key}`, async () => {
+  const { wrapper } = field(panel, fieldKey, control);
+  wrapper.classList.add("editor-snippet");
+  const status = el("p", { class: "ui-hint", role: "status" });
+  const copy = button(panel, copyKey, async () => {
     try {
       await navigator.clipboard.writeText(control.value);
       status.textContent = panel.t("agent_copied");
@@ -276,14 +318,14 @@ function guideSnippet(panel, key, value) {
       status.textContent = panel.t("agent_copy_manually");
     }
   });
-  copy.id = `pulsar-agent-copy-${key}`;
-  wrapper.append(el("div", { class: "editor-links" }, copy, status));
+  copy.id = id;
+  wrapper.append(actions(copy, status));
   return wrapper;
 }
 
 function guideOutput(panel, skill, result, output) {
   const { status, operations, functions, prompt } = result;
-  const links = el("div", { class: "editor-links" });
+  const links = actions();
   if (status === "not_exposed") {
     links.append(editorLink(panel, "agent_open_exposure", "/config/voice-assistants/expose"));
   }
@@ -301,33 +343,33 @@ function guideOutput(panel, skill, result, output) {
   if (links.childElementCount) output.append(links);
   if (!functions && !prompt) return;
 
-  const extended = advancedDetails(panel, "agent_extended", []);
-  extended.id = "pulsar-agent-extended";
-  extended.append(
+  const nodes = [
     paragraph(panel, "agent_extended_help"),
     paragraph(panel, `agent_extended_${skill}`),
-  );
+  ];
   if (skill === "weather") {
-    extended.append(paragraph(panel, operations.includes("city_weather")
+    nodes.push(paragraph(panel, operations.includes("city_weather")
       ? "agent_extended_city_replace" : "agent_extended_city_keep"));
   }
-  extended.append(paragraph(panel, "agent_extended_disabled"));
-  if (functions) extended.append(guideSnippet(panel, "functions", functions));
-  if (prompt) extended.append(guideSnippet(panel, "prompt", prompt));
+  nodes.push(paragraph(panel, "agent_extended_disabled"));
+  if (functions) nodes.push(copySnippet(panel, "agent_functions", "agent_copy_functions", functions, "pulsar-agent-copy-functions"));
+  if (prompt) nodes.push(copySnippet(panel, "agent_prompt", "agent_copy_prompt", prompt, "pulsar-agent-copy-prompt"));
+  const extended = advancedDetails(panel, "agent_extended", ...nodes);
+  extended.id = "pulsar-agent-extended";
   output.append(extended);
 }
 
-function agentGuide(panel, content) {
+function agentGuide(panel) {
   const { draft, speechLanguage, localeEpoch, signal, view } = panel;
-  const details = advancedDetails(panel, "agent_guide", []);
-  details.id = "pulsar-agent-guide";
-  const status = el("p", { id: "pulsar-agent-status", class: "editor-help", role: "status" });
-  const output = el("div", { class: "agent-guide-output" });
+  const status = el("p", { id: "pulsar-agent-status", class: "ui-hint", role: "status" });
+  const output = el("div", { class: "agent-guide-output ui-stack" });
   const check = button(panel, "agent_check", load);
   check.id = "pulsar-agent-check";
+  const details = fold(panel, "assist", "creation-outline", panel.t("weather_currency_assist_title"),
+    panel.t("weather_currency_assist_subtitle"), paragraph(panel, "agent_guide_help"), status, actions(check), output);
+  details.id = "pulsar-agent-guide";
   let request = 0;
   let dirty = panel.dirty;
-  let wasOpen = details.open;
 
   function reset() {
     request++;
@@ -337,7 +379,7 @@ function agentGuide(panel, content) {
   }
 
   async function load() {
-    if (signal.aborted || panel.localeEpoch !== localeEpoch || dirty) return;
+    if (signal.aborted || panel.localeEpoch !== localeEpoch || dirty || !details.open) return;
     const token = ++request;
     const current = () => !signal.aborted && request === token &&
       details.open && panel.draft === draft && panel.localeEpoch === localeEpoch;
@@ -358,46 +400,32 @@ function agentGuide(panel, content) {
     if (next === dirty) return;
     dirty = next;
     reset();
+    if (!dirty && details.open) void load();
   }
-  content.addEventListener("change", updateDirty);
-  content.addEventListener("input", updateDirty);
-  details.addEventListener("toggle", () => {
-    if (signal.aborted || details.open === wasOpen) return;
-    wasOpen = details.open;
-    if (wasOpen) void load();
-    else reset();
-  });
-  details.append(
-    paragraph(panel, "agent_guide_help"),
-    status,
-    el("div", { class: "editor-links" }, check),
-    output,
-  );
-  content.append(details);
+  updatesByPanel.get(panel).draft.push(updateDirty);
   reset();
-  if (wasOpen) void load();
+  watchFold(panel, details, load, reset);
+  return details;
 }
 
-function weather(panel, content) {
-  const cities = el("input", { type: "checkbox" });
-  cities.checked = panel.draft.weather_cities;
-  cities.addEventListener("change", () => set(panel, "weather_cities", cities.checked));
-  const { wrapper } = field(panel, "weather_cities", cities, "weather_cities_help");
-  wrapper.classList.add("editor-checkbox");
-  content.append(entityField(panel, "weather_entity", "weather_source_help"), refreshButton(panel));
-  agentGuide(panel, content);
+function weather(panel) {
+  const source = liveFold(panel, "source", "home-outline", "weather_home_source",
+    () => choiceSummary(panel, "weather_entity"),
+    [entityField(panel, "weather_entity", "weather_source_help"), actions(refreshButton(panel))], true);
   const choices = panel.choices.weather_units;
-  const units = advancedDetails(panel, "weather_units", Object.keys(choices));
-  units.append(paragraph(panel, "weather_units_help"));
-  for (const [key, values] of Object.entries(choices)) {
-    const items = values.map((value) => [value, panel.t(`weather_unit_${WEATHER_UNIT_LABELS[value]}`)]);
-    units.append(selectField(panel, key, items, undefined, undefined, "weather_units_auto"));
-  }
-  units.append(paragraph(panel, "weather_precipitation_unit_help"));
-  content.append(units);
-  const credits = advancedDetails(panel, "weather_credits", []);
-  credits.append(
-    el("div", { class: "editor-links" },
+  const keys = Object.keys(choices);
+  const unitFields = keys.map((key) => {
+    const items = choices[key].map((value) => [value, panel.t(`weather_unit_${WEATHER_UNIT_LABELS[value]}`)]);
+    return selectField(panel, key, items, undefined, undefined, "weather_units_auto");
+  });
+  const units = liveFold(panel, "units", "cog-outline", "weather_units", () => {
+    let count = 0;
+    for (const key of keys) if (panel.draft[key]) count++;
+    return count ? text(panel, "weather_units_summary", { count, total: keys.length }) : panel.t("weather_units_auto");
+  }, [paragraph(panel, "weather_units_help"), ...unitFields, paragraph(panel, "weather_precipitation_unit_help")]);
+  const credits = el("div", { class: "ui-box ui-stack" },
+    el("h3", {}, panel.t("weather_credits")),
+    actions(
       editorLink(panel, "weather_open_meteo_terms", "https://open-meteo.com/en/terms"),
       editorLink(panel, "weather_open_meteo_data", "https://open-meteo.com/"),
       editorLink(panel, "weather_geonames_data", "https://www.geonames.org/"),
@@ -406,21 +434,36 @@ function weather(panel, content) {
       editorLink(panel, "weather_cc_license", "https://creativecommons.org/licenses/by/4.0/"),
     ),
   );
-  content.append(wrapper, credits);
+  const citySwitch = toggle(panel.t("weather_cities_enable"), "", panel.draft.weather_cities,
+    (checked) => set(panel, "weather_cities", checked));
+  const cityButton = citySwitch.querySelector("button");
+  cityButton.id = "pulsar-field-weather_cities";
+  const cityError = panel.errors?.weather_cities;
+  if (cityError) {
+    cityButton.setAttribute("aria-invalid", "true");
+    cityButton.setAttribute("aria-describedby", "pulsar-field-weather_cities-error");
+  }
+  const cityFields = [paragraph(panel, "weather_cities_help"), credits, citySwitch];
+  if (cityError) {
+    cityFields.push(el("p", { id: "pulsar-field-weather_cities-error", class: "editor-error" }, errorText(panel, cityError)));
+  }
+  const cities = liveFold(panel, "cities", "earth", "field_weather_cities",
+    () => panel.t(panel.draft.weather_cities ? "on" : "off"), cityFields);
+  return [
+    group(panel.t("weather_currency_main_group"), source, cities, units),
+    group(panel.t("weather_currency_ai_group"), agentGuide(panel), response(panel)),
+  ];
 }
 
-function currency(panel, content) {
+function currency(panel) {
   const { draft, choices } = panel;
   const sensor = entityField(panel, "rates_sensor", "currency_sensor_help");
-  const formatHint = el("p", { class: "editor-help", role: "status" });
+  const formatHint = el("p", { class: "ui-hint", role: "status" });
   sensor.append(formatHint);
-  const setup = advancedDetails(panel, "currency_sensor_setup", []);
-  const example = el("pre", { class: "currency-sensor-example" });
-  example.textContent = RATES_SENSOR_EXAMPLE;
-  setup.append(
+  const setup = advancedDetails(panel, "currency_sensor_setup",
     paragraph(panel, "currency_sensor_formats"),
     paragraph(panel, "currency_sensor_example_help"),
-    example,
+    copySnippet(panel, "currency_sensor_example", "currency_sensor_copy", RATES_SENSOR_EXAMPLE, "pulsar-currency-sensor-copy"),
     paragraph(panel, "currency_sensor_exposure"),
   );
 
@@ -437,7 +480,7 @@ function currency(panel, content) {
   control.value = draft.rates_quote ?? "";
   control.addEventListener("input", () => set(panel, "rates_quote", control.value || null));
 
-  let format;
+  let format, selected, codes;
   function updatePlaceholder() {
     control.placeholder = format === "table" ? panel.hass.config.currency : format === "cbr" ? "RUB" : "";
   }
@@ -445,31 +488,44 @@ function currency(panel, content) {
   function updateSource() {
     const builtin = draft.rates_source === "builtin";
     const ownSensor = draft.rates_source === "sensor";
-    const selected = ownSensor ? choices.rates_sensor.find(({ id }) => id === draft.rates_sensor) : null;
+    selected = ownSensor ? choices.rates_sensor.find(({ id }) => id === draft.rates_sensor) : null;
     format = builtin ? "cbr" : selected?.format;
     sensor.hidden = setup.hidden = !ownSensor;
-    formatHint.hidden = !selected?.format;
-    formatHint.textContent = selected?.format ? panel.t(`currency_sensor_format_${selected.format}`) : "";
-    const codes = builtin ? CBR_CODES : selected?.codes ?? [];
+    formatHint.hidden = !selected;
+    formatHint.textContent = selected?.format ? panel.t(`currency_sensor_format_${selected.format}`) :
+      selected ? errorText(panel, "invalid_rates") : "";
+    codes = builtin ? CBR_CODES : selected?.codes ?? [];
     suggestions.replaceChildren(...codes.map((code) => option(code, code)));
     updatePlaceholder();
   }
 
   sensor.addEventListener("change", updateSource);
-  stateUpdates.get(panel).push(updatePlaceholder);
+  updatesByPanel.get(panel).states.push(() => {
+    if (selected && (selected.format !== format || selected.codes !== codes)) updateSource();
+    else updatePlaceholder();
+  });
   updateSource();
   const sources = ["builtin", "sensor"].map((key) => [key, panel.t(`currency_${key}`)]);
-  content.append(
+  const source = liveFold(panel, "source", "currency-usd", "currency_source_title", () => {
+    const chosen = draft.rates_source === "builtin" ? panel.t("currency_builtin") :
+      draft.rates_source === "sensor" ? choiceSummary(panel, "rates_sensor") : panel.t("editor_choose");
+    return draft.rates_quote ? `${chosen} · ${draft.rates_quote.toUpperCase()}` : chosen;
+  }, [
     selectField(panel, "rates_source", sources, "currency_source_help", updateSource),
     quote,
     sensor,
     setup,
-    refreshButton(panel),
-  );
-  agentGuide(panel, content);
-  const advanced = advancedDetails(panel, "editor_advanced", ["llm_agent"]);
-  advanced.append(entityField(panel, "llm_agent", "currency_agent_help", true));
-  content.append(advanced);
+    actions(refreshButton(panel)),
+  ], true);
+  const fallback = liveFold(panel, "fallback", "account-outline", "currency_fallback_title",
+    () => draft.llm_agent ? choiceSummary(panel, "llm_agent") : panel.t("editor_none"), [
+      entityField(panel, "llm_agent", "currency_agent_help", true),
+      actions(refreshButton(panel), editorLink(panel, "agent_open_assist", "/config/voice-assistants/assistants")),
+    ], true);
+  return [
+    group(panel.t("weather_currency_main_group"), source),
+    group(panel.t("weather_currency_ai_group"), agentGuide(panel), fallback, response(panel)),
+  ];
 }
 
 function runPreview(queue) {
@@ -483,33 +539,42 @@ function runPreview(queue) {
   });
 }
 
-function responsePreview(panel, content) {
+function responsePreview(panel, details, content) {
   const { signal, draft } = panel;
-  const status = el("p", { class: "editor-help", role: "status" });
-  const output = el("div", { class: "editor-preview", "aria-live": "polite" });
+  const status = el("p", { class: "ui-hint", role: "status" });
+  const output = el("div", { class: "editor-preview", "aria-live": "polite", hidden: "" });
   const queue = previews.get(panel) ?? { pending: null, running: false };
   previews.set(panel, queue);
   let timer;
   let current;
-  function update() {
+  function cancel() {
     clearTimeout(timer);
     if (queue.pending === current) queue.pending = null;
-    const values = { skill: draft.skill, source: draft.source, language: panel.speechLanguage };
+    current = null;
+  }
+  function update() {
+    if (!details.open) return;
+    cancel();
+    const values = { skill: panel.view, source: draft.source, language: panel.speechLanguage };
     status.textContent = panel.t("response_preview_loading");
     output.replaceChildren();
+    output.hidden = true;
     const job = async () => {
-      if (signal.aborted || current !== job) return;
+      const active = () => !signal.aborted && details.open && current === job;
+      if (!active()) return;
       try {
         const result = await panel.request("preview", values);
-        if (signal.aborted || current !== job) return;
+        if (!active()) return;
         status.textContent = "";
+        output.hidden = false;
         if (result.errors?.source) {
           output.append(el("p", { class: "editor-error" }, errorText(panel, result.errors.source)));
         } else output.append(el("p", {}, result.text));
       } catch {
-        if (signal.aborted || current !== job) return;
+        if (!active()) return;
         status.textContent = panel.t("response_preview_failed");
         output.replaceChildren(button(panel, "editor_retry", update));
+        output.hidden = false;
       }
     };
     current = job;
@@ -518,31 +583,29 @@ function responsePreview(panel, content) {
       runPreview(queue);
     }, 400);
   }
-  signal.addEventListener(
-    "abort",
-    () => {
-      clearTimeout(timer);
-      if (queue.pending === current) queue.pending = null;
-    },
-    { once: true },
-  );
+  signal.addEventListener("abort", cancel, { once: true });
   content.append(
     el("h3", {}, panel.t("response_preview")),
     paragraph(panel, "response_preview_help"),
     status,
     output,
   );
-  update();
+  watchFold(panel, details, update, cancel);
   return update;
 }
 
-function response(panel, content) {
+function response(panel) {
   const control = el("textarea", { rows: "6", spellcheck: "false" });
   control.value = panel.draft.source ?? "";
   const { wrapper } = field(panel, "source", control, "response_source_help");
-  const tools = el("div", { class: "editor-links" });
+  const tools = actions();
+  const warning = paragraph(panel, "response_answer_warning", "editor-warning");
+  function syncWarning() {
+    warning.hidden = !control.value.trim() || /\{\{[-+]?\s*answer\b/.test(control.value);
+  }
   function edit() {
     set(panel, "source", control.value);
+    syncWarning();
     preview();
   }
   for (const variable of ["answer", "sentence"]) {
@@ -561,24 +624,25 @@ function response(panel, content) {
       edit();
     }),
   );
-  content.append(
-    wrapper,
-    tools,
+  const example = el("div", { class: "ui-box ui-stack" },
     paragraph(panel, "response_language_help"),
     el(
       "pre",
       { class: "editor-code", tabindex: "0" },
       `{% if language == '${panel.speechLanguage}' %}\n${panel.t("response_example_prefix")}{{ answer }}\n{% else %}\n{{ answer }}\n{% endif %}`,
-    ),
-    paragraph(panel, "response_answer_warning", "editor-warning"),
-  );
-  const preview = responsePreview(panel, content);
+    ));
+  const output = el("div", { class: "ui-box ui-stack" });
+  const details = liveFold(panel, "response", "message-text-outline", "title_response",
+    () => panel.t(panel.draft.source?.trim() ? "weather_currency_response_custom" : "weather_currency_response_default"),
+    [wrapper, tools, example, warning, output]);
+  const preview = responsePreview(panel, details, output);
+  syncWarning();
   control.addEventListener("input", edit);
+  return details;
 }
 
-function disableSkill(panel, actions, form) {
+function disableSkill(panel) {
   const skill = panel.view;
-  if (!panel.settings[skill]) return;
   const disable = button(
     panel,
     `editor_disable_${skill}`,
@@ -587,38 +651,280 @@ function disableSkill(panel, actions, form) {
     },
     "danger",
   );
-  const sync = () => {
-    disable.hidden = panel.dirty;
-  };
-  sync();
-  form.addEventListener("input", sync);
-  form.addEventListener("change", sync);
-  actions.append(disable);
+  const container = actions(disable);
+  const update = () => { container.hidden = panel.dirty; };
+  updatesByPanel.get(panel).draft.push(update);
+  update();
+  return container;
 }
 
-const EDITORS = { weather, currency, response };
+function profileShell(panel, title, className = "") {
+  const titleId = "pulsar-profile-dialog-title";
+  const dialog = el("dialog", { class: `ui-dialog profile-dialog ${className}`.trim(), "aria-labelledby": titleId });
+  const close = makeButton("", () => dialog.close(), "text");
+  close.setAttribute("aria-label", panel.t("profile_close"));
+  close.append(icon("close"));
+  const body = el("div", { class: "ui-body" });
+  const foot = el("div", { class: "ui-foot" });
+  dialog.append(el("div", { class: "ui-title" }, el("h2", { id: titleId }, title), close), body, foot);
+  return { dialog, body, foot };
+}
+
+function profileMode(panel, mode) {
+  return panel.t(`profile_mode_${mode}`);
+}
+
+function profileModeInfo(panel, mode) {
+  return el("div", { class: "ui-kv" },
+    el("span", {}, panel.t("profile_effective_mode")), el("b", {}, profileMode(panel, mode)));
+}
+
+function assistWarning(panel, agent) {
+  return paragraph(panel, agent.assist === false ? "profile_assist_off" : "profile_assist_unknown", "editor-warning");
+}
+
+function showProfileDialog(panel, dialog) {
+  const abort = () => dialog.close();
+  const { signal } = panel;
+  signal.addEventListener("abort", abort, { once: true });
+  dialog.onclose = () => {
+    signal.removeEventListener("abort", abort);
+    dialog.remove();
+    if (panel.dialog === dialog) panel.dialog = null;
+  };
+  panel.dialog = dialog;
+  panel.shadowRoot.append(dialog);
+  dialog.showModal();
+}
+
+function profilePreview(panel, agents) {
+  const { signal, speechLanguage: language, draft } = panel;
+  const { dialog, body, foot } = profileShell(panel, panel.t("profile_preview"), "profile-preview");
+  const target = el("select", { id: "profile-preview-target" }, option("", panel.t("profile_default_title")));
+  for (const agent of agents) target.append(option(agent.id, agent.label || agent.entity_id));
+  const scope = el("select", { id: "profile-preview-scope" },
+    option("pulsar", panel.t("profile_station")), option("satellite", panel.t("profile_other_satellite")),
+    option("chat", panel.t("profile_chat")));
+  target.onchange = scope.onchange = load;
+  const output = el("pre", { class: "editor-code editor-preview", tabindex: "0", hidden: "" });
+  const status = el("p", { class: "ui-hint", role: "status" });
+  const example = el("p", { class: "ui-hint" });
+  const retry = button(panel, "editor_retry", load);
+  const selection = el("div", { class: "ui-stack" });
+  const effective = el("div", { class: "ui-box ui-stack" }, selection, output, example, status, retry);
+  let current = 0;
+  async function load() {
+    const token = ++current;
+    const agent = agents.find(({ id }) => id === target.value);
+    const mode = draft.agents[target.value] ?? draft.default_mode;
+    const voice = mode === "voice_all" || (mode === "pulsar" && scope.value === "pulsar") ||
+      (scope.value !== "chat" && (mode === "satellites" || mode === "voice"));
+    selection.replaceChildren(profileModeInfo(panel, mode));
+    if (agent && agent.assist !== true) selection.append(assistWarning(panel, agent));
+    output.hidden = example.hidden = retry.hidden = true;
+    if (agent?.assist === false || (!voice && mode !== "rules" && mode !== "voice")) {
+      status.textContent = panel.t("profile_preview_none");
+      return;
+    }
+    example.textContent = panel.t(voice ? "profile_example_voice" : "profile_example_rules");
+    example.hidden = false;
+    status.textContent = panel.t("response_preview_loading");
+    try {
+      const result = await panel.request("assistant_profile_preview", { voice, language });
+      if (!dialog.open || signal.aborted || current !== token) return;
+      status.textContent = "";
+      output.textContent = result.text;
+      output.hidden = false;
+      output.scrollTop = 0;
+    } catch {
+      if (!dialog.open || signal.aborted || current !== token) return;
+      status.textContent = panel.t("response_preview_failed");
+      retry.hidden = false;
+    }
+  }
+  const labeled = (key, control) => el("div", { class: "editor-field" },
+    el("label", { class: "editor-label", for: control.id }, panel.t(key)), control);
+  body.append(paragraph(panel, "profile_preview_help"),
+    labeled("profile_preview_target", target), labeled("profile_scope", scope), effective);
+  foot.append(button(panel, "profile_close", () => dialog.close()));
+  target.autofocus = true;
+  showProfileDialog(panel, dialog);
+  load();
+}
+
+function changeProfile(panel, id, mode) {
+  if (id) {
+    const agents = panel.draft.agents;
+    if (mode === "inherit") delete agents[id];
+    else agents[id] = mode;
+    set(panel, "agents", panel.profileAgents(agents));
+  } else {
+    set(panel, "default_mode", mode);
+  }
+  panel.render();
+  (panel.shadowRoot.getElementById(`profile-${id ?? "default"}`) ??
+    panel.shadowRoot.getElementById("profile-default"))?.focus({ preventScroll: true });
+}
+
+function profileDialog(panel, agent, title) {
+  const { draft } = panel;
+  const { dialog, body, foot } = profileShell(panel, title);
+  if (agent) {
+    body.append(el("p", { class: "ui-hint" }, `${agent.platform} · ${agent.entity_id}`));
+    if (agent.assist === true) body.append(badge(panel.t("profile_assist_ready")));
+    else body.append(assistWarning(panel, agent));
+  } else {
+    body.append(paragraph(panel, "profile_default_help"));
+  }
+  const modes = ["satellites", "pulsar", "rules", "voice", "voice_all", "off"];
+  if (agent) modes.unshift("inherit");
+  const initial = agent ? draft.agents[agent.id] ?? "inherit" : draft.default_mode;
+  let selected = initial;
+  const devices = el("div", { class: "ui-box ui-stack", "aria-live": "polite" });
+  function showDevices() {
+    const mode = selected === "inherit" ? draft.default_mode : selected;
+    devices.replaceChildren(profileModeInfo(panel, mode));
+    if (mode === "off") return;
+    const matching = panel.choices.profile_devices.filter((d) => mode !== "pulsar" || d.source === "pulsar");
+    devices.append(el("p", { class: "ui-hint" }, text(panel, "profile_devices", { count: matching.length })));
+    if (matching.length) {
+      devices.append(el("p", { class: "ui-hint" }, matching.map((d) => d.name || panel.t("profile_unnamed")).join(", ")));
+    }
+  }
+  const options = el("fieldset", { class: "profile-options", "aria-label": title });
+  for (const key of modes) {
+    const input = el("input", { type: "radio", name: "profile-mode", value: key });
+    input.checked = key === selected;
+    input.autofocus = input.checked;
+    input.onchange = () => {
+      selected = key;
+      showDevices();
+    };
+    const caption = el("span", { id: `profile-${key}-label`, class: "editor-label" }, profileMode(panel, key));
+    const description = el("small", { id: `profile-${key}-help` }, key === "inherit"
+      ? text(panel, "profile_help_inherit", { mode: profileMode(panel, draft.default_mode) })
+      : panel.t(`profile_help_${key}`));
+    input.setAttribute("aria-labelledby", caption.id);
+    input.setAttribute("aria-describedby", description.id);
+    options.append(el("label", {}, input, caption, description));
+  }
+  showDevices();
+  body.append(options, devices);
+  if (agent) {
+    body.append(actions(editorLink(panel, "profile_settings", `/config/integrations/integration/${encodeURIComponent(agent.platform)}`)));
+  } else body.append(paragraph(panel, "profile_notes"));
+  foot.append(button(panel, "editor_cancel", () => dialog.close()),
+    button(panel, "profile_apply", () => {
+      dialog.close();
+      if (selected !== initial) changeProfile(panel, agent?.id, selected);
+    }, "primary"));
+  showProfileDialog(panel, dialog);
+}
+
+function missingProfile(panel, id) {
+  const { dialog, body, foot } = profileShell(panel, panel.t("profile_unavailable"));
+  body.append(el("div", { class: "ui-box ui-stack" }, el("p", { class: "ui-hint" }, id),
+    profileModeInfo(panel, panel.draft.agents[id])),
+    actions(editorLink(panel, "agent_open_assist", "/config/voice-assistants/assistants")));
+  foot.append(button(panel, "editor_cancel", () => dialog.close()),
+    button(panel, "profile_remove", () => {
+      dialog.close();
+      changeProfile(panel, id, "inherit");
+    }, "danger"));
+  showProfileDialog(panel, dialog);
+}
+
+function profileRow(panel, agent) {
+  const name = agent ? agent.label || agent.entity_id : panel.t("profile_default_title");
+  const mode = agent ? panel.draft.agents[agent.id] ?? "inherit" : panel.draft.default_mode;
+  const status = agent?.assist === false ? panel.t("profile_assist_disabled_short") :
+    agent && agent.assist !== true ? panel.t("profile_assist_unknown_short") : "";
+  const summary = status ? `${profileMode(panel, mode)} · ${status}` : profileMode(panel, mode);
+  const node = row(agent ? "account-outline" : "tune", name, summary,
+    () => profileDialog(panel, agent, name), agent ? (agent.assist === true ? "green" : "") : "purple");
+  node.id = `profile-${agent?.id ?? "default"}`;
+  return node;
+}
+
+function profileError(panel, node, key) {
+  const error = panel.errors?.[key];
+  if (!error) return [];
+  const id = `pulsar-profile-error-${key}`;
+  node.setAttribute("aria-invalid", "true");
+  node.setAttribute("aria-describedby", id);
+  return [el("p", { id, role: "alert", class: "editor-error" }, errorText(panel, error))];
+}
+
+function assistantProfile(panel) {
+  const agents = panel.choices.llm_agent.filter((agent) => agent.platform);
+  const general = profileRow(panel);
+  const agentRows = [];
+  const missing = new Set(Object.keys(panel.draft.agents));
+  for (const agent of agents) {
+    missing.delete(agent.id);
+    agentRows.push(profileRow(panel, agent));
+  }
+  for (const id of missing) {
+    const node = row("account-off-outline", panel.t("profile_unavailable"),
+      `${id} · ${profileMode(panel, panel.draft.agents[id])}`, () => missingProfile(panel, id));
+    node.id = `profile-${id}`;
+    agentRows.push(node);
+  }
+  if (!agents.length) {
+    agentRows.push(row("account-plus-outline", panel.t("profile_settings"), panel.t("profile_empty"), async () => {
+      if (await panel.leave()) panel.host.navigate("/config/voice-assistants/assistants");
+    }));
+  }
+  return [
+    group(panel.t("profile_group_mode"), general, ...profileError(panel, general, "default_mode")),
+    group(panel.t("profile_agents"), ...agentRows, ...profileError(panel, agentRows[0], "agents")),
+    group(panel.t("profile_group_preview"),
+      row("eye-outline", panel.t("profile_preview"), panel.t("profile_preview_subtitle"),
+        () => profilePreview(panel, agents), "purple")),
+    actions(refreshButton(panel)),
+  ];
+}
+
+const EDITORS = {
+  assistant_profile: ["message-text-outline", "profile_section_intro", assistantProfile],
+  weather: ["weather-partly-cloudy", "weather_section_intro", weather],
+  currency: ["currency-usd", "currency_section_intro", currency],
+};
 
 export function editor(panel, root) {
-  const form = el("form", { class: "editor-form", novalidate: "" });
-  const content = el("fieldset");
-  const actions = el("div", { class: "editor-actions" });
-  trackStates(panel);
+  const { view } = panel;
+  const [iconName, intro, fields] = EDITORS[view];
+  const isSkill = view !== "assistant_profile";
+  const enabled = isSkill && panel.settings[view];
+  const enabling = isSkill && !enabled;
+  const status = isSkill ? panel.t(enabled ? "on" : "off") :
+    profileMode(panel, panel.settings.assistant_profile.default_mode);
+  root.append(heading(iconName, panel.t(`title_${view}`), panel.t(intro), badge(status, enabling ? "muted" : "")));
+  const form = el("form", { class: "editor-form ui-stack", novalidate: "" });
+  trackEditor(panel);
   if (panel.errors?.base) {
-    content.append(el("p", { class: "editor-error", role: "alert" }, errorText(panel, panel.errors.base)));
+    form.append(el("p", { class: "editor-error", role: "alert" }, errorText(panel, panel.errors.base)));
   }
-  EDITORS[panel.view](panel, content);
-  const isSkill = panel.view !== "response";
-  if (isSkill) disableSkill(panel, actions, form);
-  const submitLabel = isSkill && !panel.settings[panel.view] ? "editor_save_enable" : "editor_save";
-  actions.append(
-    button(panel, "editor_cancel", () => panel.back()),
-    el("button", { type: "submit", class: "primary" }, panel.t(submitLabel)),
-  );
-  form.append(content);
-  content.append(actions);
+  form.append(...fields(panel));
+  if (enabled) form.append(disableSkill(panel));
+  const cancel = button(panel, "editor_cancel", () => {
+    panel.enter(false);
+    panel.render();
+    panel.shadowRoot.querySelector(".ui-heading h1")?.focus({ preventScroll: true });
+  });
+  const save = el("div", { class: "ui-save" }, cancel,
+    el("button", { type: "submit", class: "primary" }, panel.t(enabling ? "editor_save_enable" : "editor_save")));
+  const sync = () => {
+    const dirty = panel.dirty;
+    cancel.hidden = !dirty;
+    save.hidden = !enabling && !dirty;
+  };
+  updatesByPanel.get(panel).draft.push(sync);
+  sync();
+  form.append(save);
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    void panel.save(panel.view, { ...panel.draft });
+    if (!save.hidden) void panel.save(view, { ...panel.draft });
   });
   root.append(form);
 }

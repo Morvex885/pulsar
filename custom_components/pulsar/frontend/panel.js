@@ -1,7 +1,7 @@
 import { editor, updateEditorStates } from "./editors.js";
 import { MusicSetup } from "./music-setup.js";
 import { VoiceSetup } from "./voice.js";
-import { button, el, icon } from "./elements.js";
+import { button, el, icon, row } from "./elements.js";
 
 const domain = "pulsar";
 const panelPath = `/${domain}`;
@@ -11,12 +11,18 @@ const skills = ["weather", "currency"];
 // Черновики живут только в текущем подключении и не попадают в хранилище браузера.
 const drafts = new WeakMap();
 const icons = {
+  assistant_profile: "message-text-outline",
   music_setup: "music",
   weather: "weather-partly-cloudy",
   currency: "currency-usd",
   voice: "account-voice",
-  responses: "message-text-outline",
 };
+const groups = {
+  assistants: ["assistant_profile", "music_setup"],
+  skills,
+  synthesis: ["voice"],
+};
+const accents = { assistant_profile: "purple", weather: "yellow", currency: "green", voice: "purple" };
 
 function beforeUnload(event) {
   event.preventDefault();
@@ -33,16 +39,12 @@ class PulsarPanel extends HTMLElement {
     // Область объявлений должна существовать до смены текста и переживать render().
     this.voiceLive = el("div", "", "voice-live");
     this.musicLive = el("div", "", "voice-live");
-    this.voiceLive.setAttribute("aria-live", "polite");
-    this.musicLive.setAttribute("aria-live", "polite");
+    for (const region of [this.voiceLive, this.musicLive]) {
+      region.setAttribute("aria-live", "polite");
+    }
     this.attachShadow({ mode: "open" }).append(link, this.page, this.voiceLive, this.musicLive);
-    this.layout = new ResizeObserver(([entry]) => {
-      // Та же граница, что у .home .detail в panel.css.
-      const wide = entry.contentRect.width >= 840;
-      if (wide === this.wide) return;
-      this.wide = wide;
-      if (this.settings && this.view === "home") this.render();
-    });
+    this.collapsed = new Set();
+    this.skillBindings = [];
     this.epoch = 0;
     this.localeEpoch = 0;
   }
@@ -52,7 +54,6 @@ class PulsarPanel extends HTMLElement {
     if (this.isConnected && this.hass) this.update();
   }
   connectedCallback() {
-    this.layout.observe(this);
     window.addEventListener("popstate", this.pop);
     window.addEventListener("location-changed", this.locationChanged);
     if (this.hass) this.update();
@@ -61,14 +62,13 @@ class PulsarPanel extends HTMLElement {
     if (this.dirty && !this.discarded) {
       drafts.set(this.hass.connection, {
         entry: this.entryId, revision: this.revision, user: this.hass.user.id,
-        view: this.view, arg: this.frame.arg, draft: this.draft,
-        step: this.musicSetup?.step, defaultIsUri: this.musicSetup?.defaultIsUri,
+        view: this.view, draft: this.draft,
+        musicDialog: this.musicSetup?.dialogState(),
       });
     }
   }
   disconnectedCallback() {
     this.rememberDraft();
-    this.layout.disconnect();
     window.removeEventListener("popstate", this.pop);
     window.removeEventListener("location-changed", this.locationChanged);
     window.removeEventListener("beforeunload", beforeUnload);
@@ -82,6 +82,7 @@ class PulsarPanel extends HTMLElement {
     this.page.inert = false;
   }
   update() {
+    if (this.hass.themes) this.style.colorScheme = this.hass.themes.darkMode ? "dark" : "light";
     const code = this.hass.locale.language.toLowerCase().split(/[-_]/, 1)[0];
     if (!this.started || this.lang !== code) this.translate(code);
     if (!this.started) {
@@ -89,10 +90,13 @@ class PulsarPanel extends HTMLElement {
       this.start();
     } else if (this.settings && this.resources) {
       updateEditorStates(this);
+      this.updateSkillSummary();
     }
   }
   async translate(language) {
     const token = ++this.localeEpoch;
+    // При ошибке перевода render() не вызовется, а диалог живёт вне this.page.
+    if (this.dialog?.classList.contains("profile-dialog")) this.dialog.close();
     this.lang = language;
     try {
       const { resources } = await this.hass.callWS({
@@ -133,12 +137,6 @@ class PulsarPanel extends HTMLElement {
   get view() {
     return this.frame?.view ?? "home";
   }
-  get activeView() {
-    if (this.view !== "home") return this.view;
-    if (!this.wide) return "home";
-    if (this.settings.music_setup?.enabled) return "music_setup";
-    return skills.find((key) => this.settings[key]) ?? "home";
-  }
   get dirty() {
     return this.draft != null && this.baseline !== JSON.stringify(this.draft);
   }
@@ -170,7 +168,8 @@ class PulsarPanel extends HTMLElement {
   historyFrame(params) {
     if (params.get("config_entry") !== this.queryEntry) return;
     const frame = history.state?.pulsarScreen;
-    if (frame?.view === (params.get("view") || "home")) return frame;
+    if (frame?.view === (params.get("view") || "home") &&
+        (frame.view === "home" || Object.hasOwn(icons, frame.view))) return frame;
   }
   start() {
     const params = new URLSearchParams(location.search);
@@ -179,9 +178,10 @@ class PulsarPanel extends HTMLElement {
     const view = params.get("view");
     this.frame = this.historyFrame(params);
     if (!this.frame) {
-      const frame = { view: view === "voice" ? "voice" : "home", index: 0, branch: Math.random() };
+      const direct = Object.hasOwn(icons, view);
+      const frame = { view: direct ? view : "home", index: 0, branch: Math.random() };
       this.frame = frame;
-      if (view && view !== "voice") {
+      if (view && !direct) {
         this.host.navigate(this.path("home"), { replace: true, data: { pulsarScreen: frame } });
       } else {
         history.replaceState({ ...history.state, pulsarScreen: frame }, "");
@@ -190,7 +190,8 @@ class PulsarPanel extends HTMLElement {
     this.positions = [];
     this.dialog?.close();
     this.popPrompt = null;
-    this.saving = this.returning = this.saved = false;
+    this.saving = this.returning = false;
+    this.expanded = null;
     this.settings = null;
     this.voice?.close();
     this.voice = null;
@@ -220,7 +221,6 @@ class PulsarPanel extends HTMLElement {
     this.revision = data.revision;
     this.settings = data.settings;
     this.choices = data.choices;
-    if (this.musicSetup && !this.settings.music_setup && !this.draft) this.musicSetup.edit(true);
   }
   async refresh() {
     const token = ++this.epoch;
@@ -243,20 +243,28 @@ class PulsarPanel extends HTMLElement {
       if (token !== this.epoch) return;
       this.failure = err.code || "connection";
     }
+    // Фоновое обновление при входе не должно закрывать уже открытый выбор режима.
+    if (this.dialog?.open && this.dialog.classList.contains("profile-dialog")) {
+      this.dialog.addEventListener("close", () => {
+        if (token === this.epoch && this.isConnected) this.render();
+      }, { once: true, signal: this.signal });
+      return;
+    }
     this.render();
   }
   async confirm(title, body, actionLabel, cancelLabel = this.t("keep_editing"), style = "danger") {
     if (this.dialog) return false;
-    const dialog = (this.dialog = el("dialog"));
+    const dialog = (this.dialog = el("dialog", "", "ui-dialog"));
     const cancel = button(cancelLabel, () => dialog.close());
     cancel.autofocus = true;
     dialog.setAttribute("aria-label", title);
-    dialog.append(
-      el("h2", title),
-      el("p", body),
-      cancel,
-      button(actionLabel, () => dialog.close("yes"), style),
-    );
+    const header = el("div", "", "ui-title");
+    const content = el("div", "", "ui-body");
+    const footer = el("div", "", "ui-foot");
+    header.append(el("h2", title));
+    content.append(el("p", body));
+    footer.append(cancel, button(actionLabel, () => dialog.close("yes"), style));
+    dialog.append(header, content, footer);
     this.shadowRoot.append(dialog);
     const result = new Promise((resolve) => {
       dialog.onclose = () => {
@@ -310,7 +318,6 @@ class PulsarPanel extends HTMLElement {
       if (delta) history.go(delta);
       else {
         this.returning = false;
-        if (this.saved) history.back();
       }
     });
   }
@@ -343,27 +350,27 @@ class PulsarPanel extends HTMLElement {
     }
     this.rememberPosition();
     this.frame = frame;
+    this.expanded = null;
     if (this.settings) this.enter();
-    if (this.saved) this.notice = "saved";
-    this.saved = false;
     this.render();
     const position = this.positions[frame.index];
     this.page.scrollTop = position?.scroll ?? 0;
     this.page.querySelectorAll("button")[position?.focus]?.focus({ preventScroll: true });
   };
-  async open(view, arg) {
+  async open(view) {
     if (!(await this.leave())) return;
     this.rememberPosition();
     const origin = this.frame;
-    const frame = { view, arg, branch: origin.branch, index: origin.index + 1 };
+    const frame = { view, branch: origin.branch, index: origin.index + 1 };
     if (!(await this.host.navigate(this.path(view), { data: { pulsarScreen: frame } }))) return;
     if (!this.isConnected || this.frame !== origin) return;
     this.positions.length = frame.index;
     this.frame = frame;
+    this.expanded = null;
     this.enter();
     this.render();
     this.page.scrollTop = 0;
-    (this.page.querySelector("#music-setup-heading") ?? this.page.querySelector("h1"))?.focus();
+    this.page.querySelector("h1")?.focus();
   }
   restoreDraft() {
     const saved = drafts.get(this.hass.connection);
@@ -372,25 +379,31 @@ class PulsarPanel extends HTMLElement {
       drafts.delete(this.hass.connection);
       return;
     }
-    if (saved.view !== this.view || saved.arg !== this.frame.arg) return;
+    if (saved.view !== this.view) return;
     drafts.delete(this.hass.connection);
-    if (this.musicSetup) {
-      this.musicSetup.edit(true);
-      this.musicSetup.defaultIsUri = saved.defaultIsUri;
-      this.musicSetup.go(saved.step, false);
-    }
     this.draft = saved.draft;
+    if (this.musicSetup && saved.musicDialog) Object.assign(this.musicSetup, saved.musicDialog);
     this.changed();
+  }
+  profileAgents(agents) {
+    // Порядок правок не должен влиять на сравнение с исходным черновиком.
+    return Object.fromEntries(Object.keys(agents).sort().map((id) => [id, agents[id]]));
   }
   enter(refreshEditor = true) {
     this.epoch++;
     this.reset();
-    const { arg, view } = this.frame;
+    const { view } = this.frame;
     const s = this.settings;
     switch (view) {
+      case "assistant_profile":
+        this.draft = {
+          default_mode: s.assistant_profile.default_mode,
+          agents: this.profileAgents(s.assistant_profile.agents),
+        };
+        break;
       case "music_setup":
         this.musicSetup = new MusicSetup(this);
-        if (!s.music_setup) this.musicSetup.edit(true);
+        this.musicSetup.edit();
         this.restoreDraft();
         if (refreshEditor) this.refresh();
         this.musicSetup.load();
@@ -416,12 +429,10 @@ class PulsarPanel extends HTMLElement {
           llm_agent: s.llm_agent,
         };
         break;
-      case "response":
-        this.draft = { skill: arg, source: s.responses[arg] ?? "" };
-        break;
       default:
         return;
     }
+    if (skills.includes(view)) this.draft.source = s.responses[view] ?? "";
     this.baseline = JSON.stringify(this.draft);
     this.restoreDraft();
     if (refreshEditor) this.refresh();
@@ -441,19 +452,16 @@ class PulsarPanel extends HTMLElement {
       if (musicSetup && result.errors) {
         musicSetup.saveErrors();
       } else if (!result.errors) {
-        this.reset(!!musicSetup);
         this.install(result.snapshot);
-        if (!result.applied) this.failure = "not_applied";
-        else if (musicSetup) {
-          musicSetup.savedChanges();
-          this.notice = "saved";
+        if (!result.applied) {
+          this.reset();
+          this.failure = "not_applied";
         } else {
-          this.saved = true;
-          if (!this.frame.index) {
-            this.saving = false;
-            this.host.navigate(this.path("home"), { replace: true });
-          } else if (!this.returning) history.back();
-          return;
+          if (musicSetup) {
+            this.reset(true);
+            musicSetup.edit();
+          } else this.enter(false);
+          this.notice = "saved";
         }
       }
     } catch (err) {
@@ -464,83 +472,172 @@ class PulsarPanel extends HTMLElement {
       this.page.inert = false;
     }
     this.render();
-    const invalid = this.page.querySelector('[aria-invalid="true"]');
+    const invalid = this.shadowRoot.querySelector('[aria-invalid="true"]');
     if (invalid) {
-      const details = invalid.closest("details");
-      if (details) details.open = true;
+      for (let parent = invalid.parentElement; parent; parent = parent.parentElement) {
+        if (parent.tagName === "DETAILS") parent.open = true;
+      }
       invalid.focus();
+      invalid.scrollIntoView({ block: "center" });
     } else {
       this.page.scrollTop = 0;
-      if (action === "music_setup") this.page.querySelector("#music-setup-heading")?.focus({ preventScroll: true });
+      this.page.querySelector("h1")?.focus({ preventScroll: true });
     }
   }
 
-  cards(active) {
+  profileStatus() {
+    const { default_mode, agents } = this.settings.assistant_profile;
+    const count = Object.keys(agents).length;
+    const status = this.t(`profile_mode_${default_mode}`);
+    return count ? `${status} · ${this.t("profile_exceptions").replace("{count}", count)}` : status;
+  }
+  sourceUnavailable(entityId) {
+    const state = this.hass.states[entityId]?.state;
+    return !state || state === "unavailable" || state === "unknown";
+  }
+  updateSkillSummary() {
+    // Обновление состояния HA не должно сбивать фокус и черновик редактора.
+    let sections;
+    for (const binding of this.skillBindings) {
+      const unavailable = this.sourceUnavailable(binding.entityId);
+      if (binding.unavailable === unavailable) continue;
+      binding.unavailable = unavailable;
+      if (binding.key === "currency" && !unavailable) this.refreshRatesChoice(binding);
+      if (!this.settings[binding.key]) continue;
+      sections ??= this.sections();
+      this.updateSkillLink(binding, sections);
+    }
+    if (sections && this.view === "home") this.updateOverview(sections);
+  }
+  updateSkillLink({ link, key }, sections) {
+    const { text, issue } = sections[key];
+    link.classList.toggle("warning", !!issue);
+    link.querySelector("small").textContent = issue ? this.t("home_attention") : text;
+  }
+  async refreshRatesChoice(binding) {
+    // Только сервер проверяет формат таблицы. Пока сенсор недоступен, формат неизвестен.
+    const token = binding.request = Symbol();
+    let data;
+    try {
+      data = await this.request("get");
+    } catch {
+      return; // При обрыве связи остаётся ручное обновление списка.
+    }
+    if (!this.isConnected || !this.resources || token !== binding.request || binding.unavailable ||
+        !this.skillBindings.includes(binding) || data.revision !== this.revision) return;
+    const choice = this.choices.rates_sensor.find(item => item.entity_id === binding.entityId);
+    const fresh = data.choices.rates_sensor.find(item => item.id === choice.id);
+    if (!fresh) return;
+    choice.format = fresh.format;
+    choice.codes = fresh.codes;
+    updateEditorStates(this);
+    if (!this.settings.currency) return;
+    const sections = this.sections();
+    this.updateSkillLink(binding, sections);
+    if (this.view === "home") this.updateOverview(sections);
+  }
+  sections() {
+    const s = this.settings;
+    const profile = s.assistant_profile;
+    const agents = this.choices.llm_agent;
+    const unavailable = Object.keys(profile.agents).some(id => !agents.some(a => a.id === id));
+    const disabled = agents.some(a => a.assist === false && (profile.agents[a.id] ?? profile.default_mode) !== "off");
+    const result = {
+      assistant_profile: { text: this.profileStatus(), issue: unavailable ? this.t("profile_unavailable") :
+        disabled ? this.t("profile_assist_off") : null },
+      music_setup: { text: this.t(!s.music_setup ? "music_not_configured" : s.music_setup.enabled ? "on" : "off") },
+    };
+    for (const key of skills) {
+      const field = key === "weather" ? "weather_entity" : "rates_sensor";
+      const choice = this.choices[field].find(item => item.id === s[field]);
+      const builtin = key === "currency" && s.rates_builtin;
+      // Сохранённый сенсор нужен редактору и при выключенном навыке.
+      const entityId = !builtin && choice?.entity_id;
+      const unavailable = entityId && this.sourceUnavailable(entityId);
+      const issue = !s[key] || builtin ? null : !choice ? "editor_binding_missing" :
+        unavailable ? "editor_binding_unavailable" :
+        key === "currency" && !choice.format ? "error_invalid_rates" : null;
+      result[key] = {
+        entityId, unavailable,
+        text: !s[key] ? this.t("off") : builtin ? this.t("currency_builtin") : choice?.label || this.t("on"),
+        issue: issue && this.t(issue),
+      };
+    }
+    const { text, tone } = this.voice.summary;
+    result.voice = { text, issue: tone === "warn" ? text : null };
+    return result;
+  }
+  link(key, text) {
+    return row(icons[key], this.t(`title_${key}`), text, () => this.open(key), accents[key]);
+  }
+  cards(sections) {
     const nav = el("nav");
-    for (const key of ["music_setup", ...skills, "voice", "responses"]) {
-      const card = el("div", "", `card ${key}${key === active ? " active" : ""}`);
-      const link = button("", () => this.open(key), "card-link");
-      const body = el("span");
-      body.append(el("strong", this.t(`title_${key}`)));
-      if (key === "voice") {
-        this.voiceBadge = el("small", this.t("voice_active"), "on");
-        this.voiceBadge.hidden = this.voice.state !== "active";
-        body.append(this.voiceBadge, el("small", this.t("voice_language")));
+    for (const [name, keys] of Object.entries(groups)) {
+      const group = el("details", "", "nav-group");
+      group.open = !this.collapsed.has(name);
+      group.ontoggle = () => {
+        if (!group.isConnected) return;
+        if (group.open) this.collapsed.delete(name);
+        else this.collapsed.add(name);
+      };
+      const title = el("summary", this.t(`home_${name}`));
+      title.append(icon("chevron-down"));
+      const list = el("div", "", "ui-rows");
+      for (const key of keys) {
+        const { text, issue } = sections[key];
+        const link = this.link(key, issue ? this.t("home_attention") : text);
+        link.dataset.section = key;
+        const { entityId, unavailable } = sections[key];
+        if (entityId) this.skillBindings.push({ key, entityId, unavailable, link });
+        if (issue) link.classList.add("warning");
+        if (key === this.view) link.setAttribute("aria-current", "page");
+        list.append(link);
       }
-      if (key === "music_setup") {
-        const status = !this.settings.music_setup ? "music_not_configured" :
-          this.settings.music_setup.enabled ? "on" : "off";
-        body.append(el("small", this.t(status), status));
-      }
-      if (skills.includes(key)) {
-        const status = this.settings[key] ? "on" : "off";
-        body.append(el("small", this.t(status), status));
-      }
-      link.append(icon(icons[key]), body, icon("chevron-right"));
-      card.append(link);
-      if (skills.includes(key)) card.append(el("p", this.t(`example_${key}`), "example"));
-      nav.append(card);
+      group.append(title, list);
+      nav.append(group);
     }
     return nav;
   }
-  row(view, text, arg, detail) {
-    const b = button("", () => this.open(view, arg), "row");
-    const label = el("span", text);
-    if (detail) label.append(el("small", detail));
-    b.append(label, icon("chevron-right"));
-    return b;
-  }
-  content(root, view) {
-    const s = this.settings;
-    if (view === "music_setup") {
-      if (this.musicSetup) this.musicSetup.render(root);
-      else {
-        const values = s.music_setup;
-        root.append(el("p", this.t("music_home_summary")));
-        const summary = new MusicSetup(this);
-        summary.overview(root, values);
-        root.append(this.row("music_setup", this.t("music_open_setup")));
+  overview(sections) {
+    const root = el("section", "", "detail");
+    const title = el("h1", this.t("title_home"));
+    title.tabIndex = -1;
+    const issues = Object.keys(icons).filter(key => sections[key].issue);
+    const status = el("div", "", `ui-box overview ${issues.length ? "warning" : "green"}`);
+    const text = el("div");
+    text.append(el("strong", this.t(issues.length ? "home_attention" : "home_ok")),
+      el("small", issues.length ? this.t("home_fix") : this.t("home_summary")));
+    status.append(icon(issues.length ? "alert-circle-outline" : "check-circle-outline"), text);
+    root.append(title, status);
+    if (issues.length) {
+      const list = el("div", "", "ui-rows");
+      for (const key of issues) {
+        const link = this.link(key, sections[key].issue);
+        link.dataset.issue = key;
+        list.append(link);
       }
-    } else if (this.draft) {
-      if (view === "response") root.append(el("h3", this.t(`title_${this.draft.skill}`)));
-      editor(this, root);
-    } else if (view === "voice") {
-      this.voice.render(root);
-    } else if (view === "responses") {
-      const enabled = skills.filter((key) => s[key]);
-      if (!enabled.length)
-        root.append(
-          el("p", this.t("empty_responses")),
-          button(this.t("choose"), () => this.back()),
-        );
-      for (const key of enabled)
-        root.append(this.row("response", this.t(`title_${key}`), key, s.responses[key] || this.t(`example_${key}`)));
-    } else if (view === "home") {
-      root.append(el("p", this.t("intro")), this.row("music_setup", this.t("title_music_setup"), null, this.t("music_home_summary")));
-      for (const key of skills) root.append(this.row(key, this.t(`title_${key}`), null, this.t(`example_${key}`)));
-    } else {
-      root.append(el("p", this.t(`example_${view}`)), this.row(view, this.t("configure")));
+      root.append(list);
     }
+    return root;
+  }
+  updateOverview(sections) {
+    const active = this.shadowRoot.activeElement;
+    const focused = active?.dataset.issue;
+    const next = this.overview(sections);
+    this.page.querySelector(".detail").replaceWith(next);
+    if (focused || active?.tagName === "H1") {
+      const target = focused && next.querySelector(`[data-issue="${focused}"]`);
+      (target || next.querySelector("h1")).focus({ preventScroll: true });
+    }
+  }
+  updateVoiceSummary() {
+    if (!this.settings || !this.resources) return;
+    const link = this.page.querySelector('[data-section="voice"]');
+    if (!link) return;
+    const { text, tone } = this.voice.summary;
+    link.classList.toggle("warning", tone === "warn");
+    link.querySelector("small").textContent = tone === "warn" ? this.t("home_attention") : text;
+    if (this.view === "home") this.updateOverview(this.sections());
   }
   problem() {
     const box = el("div", "", "problem");
@@ -572,35 +669,33 @@ class PulsarPanel extends HTMLElement {
     const back = button("", () => this.back(), "back");
     back.setAttribute("aria-label", this.t("go_back"));
     back.append(icon("arrow-left"));
-    const title = el("h1", this.view === "home" ? "Pulsar" : this.t(`title_${this.view}`));
-    title.tabIndex = -1;
-    header.append(back, title);
+    const brand = button("Pulsar", () => this.view !== "home" && this.open("home"), "wordmark");
+    brand.prepend(icon("waveform"));
+    brand.disabled = this.view === "home";
+    header.append(back, brand);
     const focused = this.shadowRoot.activeElement;
-    const restore = focused?.id && this.page.contains(focused);
+    const restore = focused?.id && (this.page.contains(focused) || this.musicSetup?.dialog?.contains(focused));
     const selection =
       restore && focused.selectionStart != null ? [focused.selectionStart, focused.selectionEnd] : null;
+    this.skillBindings.length = 0;
     this.page.replaceChildren(header);
     if (this.failure) this.page.append(this.problem());
     if (!this.settings || ["not_found", "not_applied"].includes(this.failure)) return;
     const status = el("div", this.notice ? this.t(this.notice) : "", "notice");
     status.setAttribute("aria-live", "polite");
     const main = el("main", "", this.view === "home" ? "home" : "child");
-    const selected = this.activeView;
-    const root = el("section", "", "card detail");
-    if (this.view === "home") root.append(el("h2", this.t(`title_${selected}`)));
-    if (!this.draft && Object.keys(this.errors).length) {
-      root.append(
-        el("p", this.t(`error_${this.errors.base || Object.values(this.errors)[0]}`), "editor-error"),
-      );
-    }
-    this.content(root, selected);
-    main.append(this.cards(selected === "response" ? "responses" : selected), root);
+    const sections = this.sections();
+    const root = this.view === "home" ? this.overview(sections) : el("section", "", "detail");
+    if (this.musicSetup) this.musicSetup.render(root);
+    else if (this.draft) editor(this, root);
+    else if (this.view === "voice") this.voice.render(root);
+    main.append(this.cards(sections), root);
     this.page.append(status, main);
     if (restore) {
       const field = this.shadowRoot.getElementById(focused.id);
       field?.focus({ preventScroll: true });
       if (selection) field?.setSelectionRange(...selection);
-    } else if (focused?.tagName === "H1") title.focus({ preventScroll: true });
+    } else if (focused?.tagName === "H1") root.querySelector("h1")?.focus({ preventScroll: true });
   }
 }
 

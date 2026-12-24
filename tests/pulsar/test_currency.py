@@ -18,6 +18,7 @@ from pytest_homeassistant.common import MockConfigEntry, MockUser
 
 from custom_components.pulsar import currency
 from custom_components.pulsar.const import DOMAIN
+from custom_components.pulsar.speech.ru import currency as ru_currency
 
 VALUTE = {
     "USD": {"Value": 93.52, "Previous": 92.31, "Nominal": 1},
@@ -44,13 +45,17 @@ def english_request(kind, sentence, *, language="en"):
 
 RATE_TODAY = request("rate", "Курс иены сегодня")
 RATE_TOMORROW = request("rate", "Курс иены на завтра")
-ALL_TODAY = request("all", "Курсы валют сегодня")
-ALL_TOMORROW = request("all", "Курсы валют на завтра")
+ALL_TODAY = request("all", "Курс доллара, евро и юаня сегодня")
+ALL_TOMORROW = request("all", "Курс доллара, евро и юаня на завтра")
 CONVERT_RUB = request("convert_rub", "Двести иен это сколько рублей", "Двести иен")
 UNKNOWN_REQUEST = request(
     "convert_rub", "Двести песо это сколько рублей", "Двести песо"
 )
 UNKNOWN_REQUEST_EN = english_request("convert", "Convert two pesos to RUB!")
+DOLLAR = (
+    "Доллар по курсу ЦБ — девяносто три рубля пятьдесят две копейки, "
+    "на один рубль двадцать одну копейку больше, чем накануне."
+)
 RATE_CURRENT = (
     "Сто иен по курсу ЦБ — шестьдесят один рубль двадцать пять копеек, "
     "на один рубль двадцать пять копеек больше, чем накануне."
@@ -333,6 +338,29 @@ async def test_english_amount_and_currency_disambiguation(
     )
 
 
+@pytest.mark.parametrize(
+    ("sentence", "amount", "base", "quote"),
+    [
+        ("Сколько долларов в пяти тысячах рублей?", 5000, "RUB", "USD"),
+        ("Два с половиной доллара в евро", 2.5, "USD", "EUR"),
+        ("Две с половиной тысячи евро в рублях", 2500, "EUR", "RUB"),
+        ("Полмиллиона рублей сколько в долларах?", 500000, "RUB", "USD"),
+        ("Сколько рублей в одной тысяче долларов?", 1000, "USD", "RUB"),
+        ("Три белорусских рубля сколько в евро", 3, "BYN", "EUR"),
+        ("Два канадских доллара сколько юаней", 2, "CAD", "CNY"),
+        ("Сотня баксов сколько евро", 100, "USD", "EUR"),
+        (",5 доллара в евро", 0.5, "USD", "EUR"),
+        ("1\u202f500,50 доллара в евро", 1500.50, "USD", "EUR"),
+        ("Сколько евро в одном рубле и одной копейке?", 1.01, "RUB", "EUR"),
+        ("Сколько рублей в трёхстах сорока двух йенах?", 342, "JPY", "RUB"),
+        ("100₽ в евро", 100, "RUB", "EUR"),
+    ],
+)
+def test_spoken_conversion_amounts(sentence, amount, base, quote):
+    query = ru_currency.parse(request("convert", sentence, "не исходный текст"))
+    assert (query.kind, query.amount, query.base, query.quote) == ("convert", amount, base, quote)
+
+
 async def test_currency_routes_through_assist(hass, sensor):
     hass.states.async_set(sensor.entity_id, "on", {"Date": TODAY, "Valute": VALUTE})
     entry = MockConfigEntry(
@@ -346,6 +374,37 @@ async def test_currency_routes_through_assist(hass, sensor):
         return result.as_dict()["response"]
 
     pairs = [
+        ("Сколько в евро десять тысяч рублей?", "ru", "Десять тысяч рублей — это примерно сто евро"),
+        ("Сколько евро за 10050 рублей?", "ru", "Десять тысяч пятьдесят рублей — это сто евро"),
+        ("Сто долларов сколько в евро", "ru", "Сто долларов — это примерно девяносто три евро"),
+        ("Сколько мне дадут евро за сто долларов?", "ru", "Сто долларов — это примерно девяносто три евро"),
+        ("1,5 доллара — это сколько в рублях?", "ru", "1,5 доллара — это сто сорок рублей"),
+        ("Переведи $100 в рублях", "ru", "Сто долларов — это девять тысяч триста пятьдесят два рубля"),
+        ("100 USD в рублях", "ru", "Сто долларов — это девять тысяч триста пятьдесят два рубля"),
+        ("Сколько рублей за один доллар и пятьдесят центов?", "ru", "1,5 доллара — это сто сорок рублей"),
+        ("Сколько рублей в одном долларе и пятидесяти центах?", "ru", "1,5 доллара — это сто сорок рублей"),
+        ("Сколько рублей в двухстах иенах?", "ru", "Двести иен — это сто двадцать три рубля"),
+        ("Сколько рублей в нуле долларов?", "ru", "Ноль долларов — это ноль рублей"),
+        ("Два с половиной доллара в рублях", "ru", "2,5 доллара — это двести тридцать четыре рубля"),
+        ("Две с половиной тысячи евро в рублях", "ru", "Две тысячи пятьсот евро — это двести пятьдесят одна тысяча двести пятьдесят рублей"),
+        ("Полмиллиона рублей сколько в долларах?", "ru", "Пятьсот тысяч рублей — это примерно пять тысяч триста сорок шесть долларов"),
+        ("Сколько евро в пяти тысячах рублей?", "ru", "Пять тысяч рублей — это примерно пятьдесят евро"),
+        ("Сколько рублей в долларах?", "ru", UNKNOWN),
+        ("Сколько рублей за одну тысячную доллара?", "ru", UNKNOWN),
+        ("Сколько рублей за один юань и пять центов?", "ru", UNKNOWN),
+        ("Сколько рублей за один доллар и сто центов?", "ru", UNKNOWN),
+        ("Сто японских долларов в евро", "ru", UNKNOWN),
+        ("50 USD 100 сколько в рублях", "ru", UNKNOWN),
+        ("− 5 долларов в евро", "ru", UNKNOWN),
+        ("- 5 долларов в евро", "ru", UNKNOWN),
+        ("Минус пять долларов сколько в евро", "ru", UNKNOWN),
+        ("Два с половиной с половиной доллара в евро", "ru", UNKNOWN),
+        ("100 долларов сколько евро?", "ru", "Сто долларов — это примерно девяносто три евро"),
+        ("Сколько рублей в одной тысяче долларов?", "ru", "Тысяча долларов — это девяносто три тысячи пятьсот двадцать рублей"),
+        ("Сколько будет в евро десять тысяч рублей?", "ru", "Десять тысяч рублей — это примерно сто евро"),
+        ("Сколько сегодня евро?", "ru", "Евро по курсу ЦБ — сто рублей пятьдесят копеек"),
+        ("Подскажи курс юаня", "ru", "Юань по курсу ЦБ — тринадцать рублей двадцать пять копеек"),
+        ("Двести песо это сколько рублей", "ru", UNKNOWN),
         ("Convert USD 100 to EUR", "en-GB", "100 US dollars is about 93 euros"),
         ("USD 100 в рублях", "ru", "Сто долларов — это девять тысяч триста пятьдесят два рубля"),
         ("100 долларов США в рублях", "ru", "Сто долларов — это девять тысяч триста пятьдесят два рубля"),
@@ -383,6 +442,46 @@ async def test_currency_routes_through_assist(hass, sensor):
         ),
         ("Exchange rates today", "en", "Bank of Russia rates: US dollar — 93 rubles"),
     ]
+    for sentence in (
+        "100 долларов сколько в рублях?",
+        "Сто долларов, это сколько будет в рублях?",
+        "100 долларов это сколько рублей",
+        "Сто долларов в рублях сколько будет?",
+        "Сколько рублей в ста долларах?",
+        "Сколько рублей за USD 100?",
+        "Сколько рублей за $100?",
+        "Сколько в рублях 100$?",
+        "Сколько в рублях 100 долларов?",
+        "Подскажи, сколько я получу рублей за сотню баксов?",
+        "Посчитай 100 долларов по курсу на сегодня в рублях",
+        "Сто долларов сколько получится в рублях по курсу Центробанка?",
+        "Сто долларов это в рублях сколько?",
+    ):
+        assert (await say(sentence, "ru"))["speech"]["plain"]["speech"] == (
+            "Сто долларов — это девять тысяч триста пятьдесят два рубля по курсу ЦБ."
+        ), sentence
+    for sentence in (
+        "Доллар почём?", "Курс доллара", "Подскажи курс доллара",
+        "Сколько сегодня доллар?", "Доллар сейчас по сколько?", "Почем доллар?",
+        "Сколько стоит сейчас один доллар?", "Какой официальный курс у доллара по ЦБ?",
+        "Сколько стоит доллар на данный момент?",
+    ):
+        assert (await say(sentence, "ru"))["speech"]["plain"]["speech"] == DOLLAR, sentence
+    for sentence, expected in (
+        ("Курс евро к доллару", "Один евро — 1,075 доллара по курсу ЦБ."),
+        ("Сколько долларов стоит евро?", "Один евро — 1,075 доллара по курсу ЦБ."),
+        ("Курс доллара к евро", "Один доллар — 0,9305 евро по курсу ЦБ."),
+        ("Сколько евро стоит доллар?", "Один доллар — 0,9305 евро по курсу ЦБ."),
+        ("Курс евро к юаню", "Один евро — 7,585 юаня по курсу ЦБ."),
+        ("Курс евро к юани", "Один евро — 7,585 юаня по курсу ЦБ."),
+        ("Курс доллара и бакса", DOLLAR),
+        ("Курс рубля", "Это одна и та же валюта."),
+        ("Курс евро доллар", "По курсу ЦБ евро — сто рублей пятьдесят копеек, доллар — девяносто три рубля пятьдесят две копейки."),
+        ("Сколько стоят евро и доллар?", "По курсу ЦБ евро — сто рублей пятьдесят копеек, доллар — девяносто три рубля пятьдесят две копейки."),
+        ("Курс евро, песо и доллара", UNKNOWN),
+        ("Курс евро и фунта", "По курсу ЦБ евро — сто рублей пятьдесят копеек. Нет данных: фунт."),
+    ):
+        assert (await say(sentence, "ru"))["speech"]["plain"]["speech"] == expected, sentence
     for sentence, language, expected in pairs:
         speech = (await say(sentence, language))["speech"]["plain"]["speech"]
         assert speech.startswith(expected), sentence
@@ -393,6 +492,19 @@ async def test_currency_routes_through_assist(hass, sensor):
     ("sentence", "language", "expected"),
     [
         ("курс иены в рублях", "ru", RATE_CURRENT),
+        ("Сколько стоит доллар", "ru", DOLLAR),
+        ("Курс рубля", "ru", "Это одна и та же валюта."),
+        ("Сколько рублей за два канадских доллара?", "ru", "Два канадских доллара — это сто рублей по курсу ЦБ."),
+        ("Курс евро к канадскому доллару", "ru", "Один евро — 2,01 канадского доллара по курсу ЦБ."),
+        ("Курс евро канадского доллара", "ru", "По курсу ЦБ евро — сто рублей пятьдесят копеек, канадский доллар — пятьдесят рублей."),
+        ("Курс доллара США к евро", "ru", "Один доллар — 0,9305 евро по курсу ЦБ."),
+        ("Сколько в долларах США сто рублей?", "ru", "Сто рублей — это одна целая одна десятая доллара по курсу ЦБ."),
+        ("Сколько в фунтах стерлингов 115 рублей?", "ru", "Сто пятнадцать рублей — это один фунт по курсу ЦБ."),
+        ("100 SGD в рублях", "ru", "Сто SGD — это шесть тысяч рублей по курсу ЦБ."),
+        ("Сколько в долларах США EUR 100?", "ru", "Сто евро — это примерно сто семь долларов по курсу ЦБ."),
+        ("Сколько рублей за USD 100 сегодня?", "ru", "Сто долларов — это девять тысяч триста пятьдесят два рубля по курсу ЦБ."),
+        ("Сколько в рублях $100 долларов?", "ru", "Сто долларов — это девять тысяч триста пятьдесят два рубля по курсу ЦБ."),
+        ("Курс евро и египетского фунта", "ru", "По курсу ЦБ евро — сто рублей пятьдесят копеек, египетский фунт — два рубля."),
         (
             "двести иен в рублях",
             "ru",
@@ -414,7 +526,14 @@ async def test_currency_routes_through_assist(hass, sensor):
 async def test_currency_does_not_skip_matching_automation(
     hass, sensor, sentence, language, expected
 ):
-    hass.states.async_set(sensor.entity_id, "on", {"Date": TODAY, "Valute": VALUTE})
+    rates = {
+        **VALUTE,
+        "CAD": {"Value": 50, "Previous": 50, "Nominal": 1},
+        "EGP": {"Value": 2, "Previous": 2, "Nominal": 1},
+        "GBP": {"Value": 115, "Previous": 115, "Nominal": 1},
+        "SGD": {"Value": 60, "Previous": 60, "Nominal": 1},
+    }
+    hass.states.async_set(sensor.entity_id, "on", {"Date": TODAY, "Valute": rates})
     entry = MockConfigEntry(
         domain=DOMAIN, options={"currency": True, "rates_sensor": sensor.id}
     )
@@ -422,13 +541,29 @@ async def test_currency_does_not_skip_matching_automation(
     assert await hass.config_entries.async_setup(entry.entry_id)
 
     automation = AsyncMock(return_value=None)
-    unsubscribe = get_agent_manager(hass).register_trigger([sentence], automation)
+    # Hassil удаляет конечную пунктуацию из реплики, но не из шаблона.
+    unsubscribe = get_agent_manager(hass).register_trigger([sentence.removesuffix("?")], automation)
     try:
         result = await async_converse(hass, sentence, None, Context(), language=language)
         assert result.as_dict()["response"]["speech"]["plain"]["speech"] == expected
         automation.assert_awaited_once()
     finally:
         unsubscribe()
+
+
+async def test_currency_template_receives_original_phrase(hass, sensor):
+    hass.states.async_set(sensor.entity_id, "on", {"Date": TODAY, "Valute": VALUTE})
+    entry = MockConfigEntry(domain=DOMAIN, options={
+        "currency": True, "rates_sensor": sensor.id,
+        "responses": {"currency": "{{ sentence }}: {{ answer }}"},
+    })
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    sentence = "Подскажи, 1,5 доллара — это сколько в рублях?"
+    result = await async_converse(hass, sentence, None, Context(), language="ru")
+    assert result.as_dict()["response"]["speech"]["plain"]["speech"] == (
+        f"{sentence}: 1,5 доллара — это сто сорок рублей по курсу ЦБ."
+    )
 
 
 async def test_russian_conversion_requires_czech_qualifier_for_crowns(hass, sensor):
@@ -506,8 +641,8 @@ async def test_conversion_rejects_negative_and_malformed_amounts(hass, sensor, t
     ("trigger", "expected"),
     [
         (
-            ALL_TODAY,
-            "По курсу ЦБ два доллара — сто восемьдесят семь рублей четыре копейки.",
+            request("all", "Курс доллара и евро"),
+            "По курсу ЦБ два доллара — сто восемьдесят семь рублей четыре копейки, евро — сто рублей пятьдесят копеек.",
         ),
         (
             english_request("all", "Exchange rates today"),
@@ -517,11 +652,97 @@ async def test_conversion_rejects_negative_and_malformed_amounts(hass, sensor, t
 )
 async def test_cbr_summary_names_nominal(hass, sensor, trigger, expected):
     rates = {"USD": {"Value": 187.04, "Previous": 187.04, "Nominal": 2}}
+    if trigger.get("phrase_language") != "en":
+        rates["EUR"] = VALUTE["EUR"]
     hass.states.async_set(sensor.entity_id, "on", {"Date": TODAY, "Valute": rates})
     handler = await load_currency(
         hass, MockConfigEntry(domain=DOMAIN, options={"rates_sensor": sensor.id})
     )
     assert await handler(trigger, Context()) == expected
+
+
+async def test_named_rates_through_assist(hass, sensor, monkeypatch):
+    agent = AsyncMock()
+    monkeypatch.setattr(currency, "async_action", agent)
+    entry = MockConfigEntry(domain=DOMAIN, options={
+        "currency": True, "rates_sensor": sensor.id, "llm_agent": AGENT,
+    })
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    source = entry.runtime_data["rates"]
+    load = AsyncMock(wraps=source.async_rates)
+    monkeypatch.setattr(source, "async_rates", load)
+
+    async def say(sentence, language="ru"):
+        load.reset_mock()
+        result = await async_converse(hass, sentence, None, Context(), language=language)
+        load.assert_awaited_once()
+        agent.assert_not_called()
+        return result.as_dict()["response"]["speech"]["plain"]["speech"]
+
+    rates = {**VALUTE, "GBP": {"Value": 115, "Previous": 115, "Nominal": 1}}
+    hass.states.async_set(sensor.entity_id, "on", {"Date": TODAY, "Valute": rates})
+    sentence = "Курс евро, иены, доллара, юаня и фунта"
+    four = (
+        "По курсу ЦБ евро — сто рублей пятьдесят копеек, "
+        "сто иен — шестьдесят один рубль двадцать пять копеек, "
+        "доллар — девяносто три рубля пятьдесят две копейки, "
+        "юань — тринадцать рублей двадцать пять копеек"
+    )
+    assert await say(sentence) == four + ", фунт — сто пятнадцать рублей."
+    hass.states.async_set(sensor.entity_id, "on", {"Date": TODAY, "Valute": VALUTE})
+    assert await say(sentence) == four + ". Нет данных: фунт."
+    assert await say("Курс фунта и франка") == "Нет данных: фунт, франк."
+    assert await say("Курс евро и фунта", "en") == (
+        "Bank of Russia rates: euro — 100 rubles and 50 kopecks. No data for: British pound."
+    )
+    assert await say("Курсы рубля и иены") == (
+        "По курсу ЦБ рубль — один рубль, сто иен — шестьдесят один рубль двадцать пять копеек."
+    )
+    assert await say("Курс евро через неделю и доллара") == UNKNOWN
+
+
+async def test_named_cross_rates_by_date(hass, sensor, monkeypatch):
+    agent = AsyncMock()
+    monkeypatch.setattr(currency, "async_action", agent)
+    handler = await load_currency(hass, MockConfigEntry(domain=DOMAIN, options={
+        "rates_sensor": sensor.id, "rates_quote": "USD", "llm_agent": AGENT,
+    }))
+    today = request("all", "Курс евро и иены")
+    for code, expected in (
+        ("USD", UNAVAILABLE),
+        ("JPY", "По курсу ЦБ: евро — 1,097 доллара. Нет данных: иена."),
+    ):
+        rates = {**VALUTE, code: {k: v for k, v in VALUTE[code].items() if k != "Previous"}}
+        hass.states.async_set(sensor.entity_id, "on", {"Date": TOMORROW, "Valute": rates})
+        assert await handler(today, Context()) == expected
+
+    for language, answer, missing in (
+        ("ru", "По курсу ЦБ на завтра: евро — 1,075 доллара, иена — 0,006549 доллара.", " Нет данных: фунт."),
+        ("en", "Rates at the Bank of Russia rate for tomorrow: euro — 1.075 US dollars, yen — 0.006549 US dollars.", " No data for: British pound."),
+    ):
+        for names, suffix in (("евро и иены", ""), ("евро, иены и фунта", missing)):
+            query = request("all", f"Курс {names} на завтра")
+            assert await handler({**query, "language": language}, Context()) == answer + suffix
+    assert await handler(request("all", "Курс евро к рублю на завтра"), Context()) == (
+        "Евро по курсу ЦБ на завтра — сто рублей пятьдесят копеек, "
+        "на семьдесят четыре копейки меньше, чем сегодня."
+    )
+    hass.states.async_set(sensor.entity_id, "on", {"Date": TODAY, "Valute": VALUTE})
+    assert await handler(request("all", "Курс евро и иены завтра"), Context()) == (
+        "Курс на завтра ЦБ ещё не установил. По курсу ЦБ: евро — 1,075 доллара, иена — 0,006549 доллара."
+    )
+    table = {"base": "USD", "rates": {"RUB": 100, "EUR": 0.8}, "date": TODAY}
+    hass.states.async_set(sensor.entity_id, "on", table)
+    assert await handler(request("rate", "Курс рубля"), Context()) == (
+        "Один рубль — 0,01 доллара по данным сенсора (пятнадцатое января 2026 года)."
+    )
+    assert await handler(today, Context()) == (
+        "По данным сенсора (пятнадцатое января 2026 года): евро — 1,25 доллара. Нет данных: иена."
+    )
+    hass.states.async_set(sensor.entity_id, "on", {**table, "date": TOMORROW})
+    assert await handler(today, Context()) == UNAVAILABLE
+    agent.assert_not_called()
 
 
 async def test_local_currency_requires_read_access_to_sensor(hass, sensor):
@@ -587,6 +808,10 @@ async def test_unavailable_sensor_never_calls_agent_or_http(
     ("trigger", "language", "unknown", "agent_speech"),
     [
         (UNKNOWN_REQUEST, "ru", UNKNOWN, "Какой именно песо?"),
+        (request("all", "Курс евро, песо и доллара"), "ru", UNKNOWN, "Какой именно песо?"),
+        (request("convert", "Сто рублей в песо"), "ru", UNKNOWN, "Какой именно песо?"),
+        (request("convert", "Сто мексиканских песо в рублях"), "ru", UNKNOWN, "Ответ агента."),
+        (request("convert", "Сколько евро в одном чилийском песо?"), "ru", UNKNOWN, "Ответ агента."),
         (UNKNOWN_REQUEST_EN, "en", UNKNOWN_EN, "Which peso?"),
         (
             english_request("convert", "Convert two xusdx to RUB", language="ru"),
@@ -650,7 +875,25 @@ async def test_currency_calculation_error_does_not_call_agent(hass, sensor, monk
         english_request("convert", "Convert one Japanese yen to Swiss francs"), Context()
     ) == UNAVAILABLE_EN
     assert await handler(request("convert", "100 фунтов стерлингов в рублях"), Context()) == UNAVAILABLE
-    assert await handler(request("convert", "50 USD 100 в рублях"), Context()) == UNKNOWN
+    for sentence in (
+        "50 USD 100 в рублях", "50 USD 100 сколько в рублях",
+        "минус пять долларов сколько в евро", "− 5 долларов в евро", "- 5 долларов в евро",
+        "два с половиной с половиной доллара в евро", "два с половиной пять долларов в евро",
+        "Сколько рублей за одну тысячную доллара?", "одна миллионная доллара в евро",
+        "сто японских долларов в евро", "Сколько рублей за один доллар и сто центов?",
+        "Сколько рублей за один юань и пять центов?", "Сколько рублей в долларах?",
+        "Сколько я получу рублей за сто долларов в обменнике?", "сто с комиссией долларов в евро",
+        "сто на бирже долларов в евро", "через месяц сто долларов в евро", "$100 евро в рублях",
+        "Сколько рублей в пяти копейках?", "Сколько будет , долларов в евро",
+        "Включи свет и пересчитай сто песо в рублях", "сто UſD в рублях",
+        "Минус сто мексиканских песо в рублях", "сто мексиканских включи свет песо в рублях",
+        "сто KZT в рублях", "сто рублей в KZT",
+        "Сто долларов в мексиканских рублях", "Включи свет и переведи сто рублей в чилийских песо",
+    ):
+        assert await handler(request("convert", sentence), Context()) == UNKNOWN, sentence
+    assert await handler(
+        request("all", "Курс евро и песо, а ещё включи свет и назови курс доллара"), Context()
+    ) == UNKNOWN
     assert await handler(english_request("convert", "Convert 50 USD 100 to EUR"), Context()) == UNKNOWN_EN
     agent.assert_not_called()
 
@@ -1131,7 +1374,7 @@ async def test_table_selected_sensor_rename_and_unavailability(hass, sensor, mon
             "Один евро — 1,25 доллара по данным сенсора.",
         ),
         (
-            request("all", "Курсы валют сегодня"),
+            request("all", "Курс евро и фунта"),
             "По данным сенсора: евро — 1,25 доллара, фунт — 1,562 доллара.",
         ),
         (
@@ -1213,7 +1456,7 @@ async def test_table_selected_sensor_rename_and_unavailability(hass, sensor, mon
         ),
         (request("rate", "Курс евро к рублю"), UNAVAILABLE),
         (request("rate", "Курс евро в рублях"), UNAVAILABLE),
-        (request("all", "Курс рубля"), UNAVAILABLE),
+        (request("rate", "Курс рубля"), UNAVAILABLE),
         (request("rate", "Курс ЦБ евро"), "Курсы ЦБ недоступны в этом источнике."),
         (
             english_request("rate", "Exchange rate for euros from the Bank of Russia"),
@@ -1303,7 +1546,7 @@ async def test_explicit_cbr_requests_do_not_use_table_through_assist(hass, senso
     assert await hass.config_entries.async_setup(entry.entry_id)
 
     for sentence, language, expected in (
-        ("Курсы валют ЦБ", "ru", "Курсы ЦБ недоступны в этом источнике."),
+        ("Курс ЦБ евро и доллара", "ru", "Курсы ЦБ недоступны в этом источнике."),
         ("100 долларов по курсу ЦБ в рублях", "ru", "Курсы ЦБ недоступны в этом источнике."),
         ("Convert 100 USD at the CBR rate to euros", "en", "Bank of Russia rates are unavailable from this source."),
         ("How many rubles is 100 dollars at the Bank of Russia rate?", "en", "Bank of Russia rates are unavailable from this source."),

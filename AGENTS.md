@@ -66,6 +66,10 @@ ssh/build.sh
 
 ## Правила кода
 
+- Для панели Home Assistant (`custom_components/pulsar/frontend/`) сначала прочитать
+  [docs/panel-design.md](docs/panel-design.md). Перед установкой сверить реальный интерфейс
+  на телефоне и компьютере.
+
 - **Акторы и неблокирующие handle** — [docs/architecture.md, «Модель
   исполнения»](docs/architecture.md#модель-исполнения).
 - **`unsafe` и libc** — только в модулях из

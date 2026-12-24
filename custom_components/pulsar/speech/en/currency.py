@@ -370,6 +370,11 @@ def render(report: CurrencyReport) -> str:
         return "Those are the same currency."
     if kind == "all":
         rows = v["rows"]
+        missing = ""
+        if codes := v.get("missing"):
+            missing = "No data for: " + ", ".join(map(_name, codes)) + "."
+            if not rows:
+                return missing
         first = rows[0]
         if first["source"] == "cbr" and first["quote"] == "RUB":
             head = (
@@ -377,9 +382,15 @@ def render(report: CurrencyReport) -> str:
                 else f"{_NO_TOMORROW} Current rates: " if first.get("tomorrow_available") is False
                 else "Bank of Russia rates: "
             )
-            return head + ", ".join(f"{_cbr_base(row)} — {_rub(row['rub_per_nominal'])}" for row in rows) + "."
-        rates = ", ".join(f"{_name(row['base'])} — {_precise(row['unit_rate'], row['quote'])}" for row in rows)
-        return f"{_prefix(first)}Rates {_attribution(first)}: {rates}."
+            rates = ", ".join(f"{_cbr_base(row)} — {_rub(row['rub_per_nominal'])}" for row in rows)
+        else:
+            time = " for tomorrow" if "missing" in v and first["when"] == "tomorrow" else ""
+            head = f"{_prefix(first)}Rates {_attribution(first)}{time}: "
+            rates = ", ".join(
+                f"{_name(row['base'])} — {_precise(row['unit_rate'], row['quote'])}"
+                for row in rows
+            )
+        return f"{head}{rates}. {missing}" if missing else f"{head}{rates}."
     if kind == "rate":
         if "nominal" in v and v["quote"] == "RUB":
             return _cbr_rate(v)

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from aiohttp import ClientError
 import probatio as p
-from homeassistant.components import panel_custom, websocket_api
+from homeassistant.components import conversation, panel_custom, websocket_api
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
@@ -15,10 +15,11 @@ from homeassistant.helpers.template import Template
 
 from .const import DOMAIN
 from .language import PACKS, message, translation_errors
+from .llm import _profile_text
 from .music import MA
 from .music_panel import async_music_playlists, async_music_status
 from .settings import SettingsError, apply_change, revision, snapshot, validate_template
-from .skill_tools import async_agent_guide
+from .skill_tools import async_agent_guide, available_tools
 from .skills import SKILLS, render_response
 from .voice import VoiceError, async_start_voice, async_voice_status
 
@@ -39,6 +40,7 @@ async def async_register_panel(hass: HomeAssistant) -> None:
         _get,
         _save,
         _preview,
+        _assistant_profile_preview,
         _agent_guide,
         _voice_status,
         _voice_install,
@@ -102,6 +104,24 @@ async def _agent_guide(hass, connection, msg):
     if entry := _entry(hass, connection, msg):
         result = await async_agent_guide(hass, entry, msg["skill"], msg["language"])
         connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command({
+    p.Required("type"): f"{DOMAIN}/assistant_profile_preview",
+    p.Required("entry_id"): str,
+    p.Required("language"): p.In(tuple(PACKS)),
+    p.Required("voice"): bool,
+})
+@websocket_api.require_admin
+@callback
+def _assistant_profile_preview(hass, connection, msg):
+    if not _entry(hass, connection, msg):
+        return
+    tools = available_tools(hass, conversation.DOMAIN)
+    text = _profile_text(
+        msg["language"], voice=msg["voice"], operations={tool.operation for tool in tools}
+    )
+    connection.send_result(msg["id"], {"text": text})
 
 
 @websocket_api.websocket_command(
