@@ -722,7 +722,7 @@ impl Server {
             ));
             out.push(text("zigbee", key::TEXT_ZIGBEE, "Zigbee", "mdi:zigbee"));
         }
-        if self.cfg.has_speaker_id {
+        if self.cfg.has_speaker_id && self.key.has_key {
             out.push(text(
                 "speaker",
                 key::TEXT_SPEAKER,
@@ -1068,7 +1068,7 @@ impl Server {
                 to,
             );
         }
-        if self.cfg.has_speaker_id {
+        if self.cfg.has_speaker_id && self.key.has_key {
             self.send_cached_str(
                 msg::TEXT_SENSOR_STATE,
                 key::TEXT_SPEAKER,
@@ -1287,7 +1287,7 @@ impl Server {
                 }
             }
             Publish::TextSensor(TextSensorId::Speaker, v) => {
-                if self.cfg.has_speaker_id {
+                if self.cfg.has_speaker_id && self.key.has_key {
                     if on {
                         self.send_str(msg::TEXT_SENSOR_STATE, key::TEXT_SPEAKER, &v, true, None);
                     }

@@ -1,18 +1,21 @@
 """Привязка реплики к реальному Assist и приватный ESPHome RPC."""
 
 import asyncio
+from base64 import b64decode, b64encode
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from io import BytesIO
 import json
 import logging
+from struct import pack, unpack
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 import wave
 
 import pytest
-from aioesphomeapi.core import MESSAGE_TYPE_TO_PROTO
+from aioesphomeapi.core import MESSAGE_TYPE_TO_PROTO, ZERO_NOISE_PSK
 from aioesphomeapi.model import ExecuteServiceResponse, VoiceAssistantEventType, VoiceAssistantFeature
+from google.protobuf.json_format import MessageToDict
 from homeassistant.components import assist_satellite, conversation, stt, tts
 from homeassistant.components.assist_pipeline import PipelineStage
 from homeassistant.components.assist_pipeline.pipeline import KEY_ASSIST_PIPELINE
@@ -22,6 +25,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context
 from homeassistant.helpers import device_registry as dr, entity_registry as er, intent
 from homeassistant.setup import async_setup_component
+from noise.connection import NoiseConnection
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.pulsar import speaker_api
@@ -32,6 +36,8 @@ from custom_components.pulsar.speaker_dialog import Dialog
 _EVA = "a" * 32
 _DANIIL = "b" * 32
 _KEY = 0x50535001
+_PSK = b64encode(bytes(range(32))).decode()
+_OTHER_PSK = b64encode(bytes(range(1, 33))).decode()
 
 
 @pytest.fixture
@@ -41,7 +47,7 @@ def hass_config_dir(hass_tmp_config_dir):
 
 class _Client:
     is_connected = True
-    noise_psk = None
+    noise_psk = _PSK
 
     def __init__(self):
         self.closed = set()
@@ -60,7 +66,9 @@ class _Client:
 
 @pytest.fixture
 def station(hass):
-    entry = MockConfigEntry(domain="esphome", state=ConfigEntryState.LOADED)
+    entry = MockConfigEntry(
+        domain="esphome", state=ConfigEntryState.LOADED, data={"noise_psk": _PSK},
+    )
     entry.add_to_hass(hass)
     device = dr.async_get(hass).async_get_or_create(
         config_entry_id=entry.entry_id, identifiers={("esphome", "test")},
@@ -92,7 +100,9 @@ def _known(context, profile_id=_EVA, name="Ева", seq=1, revision=1):
     }
 
 
-@pytest.mark.parametrize("change", ["context", "idle", "restored", "reconnect", "client", "entry", "unload"])
+@pytest.mark.parametrize("change", [
+    "context", "idle", "restored", "reconnect", "client", "entry", "unload", "noise_key",
+])
 async def test_late_current_cannot_supply_the_next_turn(hass, station, change):
     entered, release = asyncio.Event(), asyncio.Event()
     entity_id, device_id = station.entity.entity_id, station.device.id
@@ -123,6 +133,9 @@ async def test_late_current_cannot_supply_the_next_turn(hass, station, change):
             station.runtime.client = _Client()
         elif change == "entry":
             station.entry.runtime_data = SimpleNamespace(**vars(station.runtime))
+        elif change == "noise_key":
+            hass.config_entries.async_update_entry(station.entry, data={"noise_psk": _OTHER_PSK})
+            client.noise_psk = _OTHER_PSK
         else:
             station.entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
         release.set()
@@ -170,18 +183,25 @@ async def test_current_never_guesses_a_profile(hass, station, answer):
     assert not client.closed
 
 
-@pytest.mark.parametrize("op", ["import", "export"])
-async def test_transfer_never_sends_request_without_configured_noise(hass, station, op):
+@pytest.mark.parametrize("op", [
+    "status", "begin", "cancel", "rename", "forget", "export", "import", "drop",
+    "current", "question_open", "question_cancel", "sample_open", "sample_result",
+    "verify_open", "verify_result",
+])
+async def test_private_rpc_never_sends_request_without_configured_noise(hass, station, op):
     client = station.runtime.client
-    for configured, actual in ((None, None), (None, "a"), ("a", None), ("a", "b")):
+    for configured, actual in (
+        (None, None), (None, _PSK), (_PSK, None), (_PSK, _OTHER_PSK),
+        (ZERO_NOISE_PSK, ZERO_NOISE_PSK), ("invalid", "invalid"),
+    ):
         hass.config_entries.async_update_entry(station.entry, data={"noise_psk": configured})
         client.noise_psk = actual
         with pytest.raises(speaker_api.SpeakerError, match="^encryption_required$"):
             await speaker_api.request(station.runtime, op, id=_EVA)
     client.execute_service.assert_not_awaited()
 
-    client.noise_psk = "a"
-    hass.config_entries.async_update_entry(station.entry, data={"noise_psk": "a"})
+    client.noise_psk = _PSK
+    hass.config_entries.async_update_entry(station.entry, data={"noise_psk": _PSK})
     client.execute_service.return_value = _response()
     assert await speaker_api.request(station.runtime, op, id=_EVA) == {}
     command, data = client.execute_service.await_args.args
@@ -201,7 +221,7 @@ async def test_rpc_rejects_invalid_or_untrusted_reply(station, response):
         await speaker_api.request(station.runtime, "status", offset=0)
 
 
-@pytest.mark.parametrize("code", ["storage", "cancelled", "unsupported"])
+@pytest.mark.parametrize("code", ["storage", "cancelled", "unsupported", "encryption_required"])
 async def test_rpc_preserves_enrollment_failures(station, code):
     station.runtime.client.execute_service.return_value = ExecuteServiceResponse(
         success=False, error_message=code,
@@ -247,18 +267,31 @@ async def test_private_packets_are_not_logged_even_after_request_timeout(station
     with caplog.at_level(logging.DEBUG, logger=raw.name):
         raw.debug("%s: Sending frame: [%s]", "test", (b"\0" + _varint(len(frame)) + b"\x2a" + frame).hex())
         raw.debug("%s: Sending frame: [%s]", "Ordinary frame", "000007")
+    private = [
+        {"embedding": [0.112233], "name": "ExportName"},
+        {"profiles": [{"name": "StatusName"}], "generation": "1" * 32},
+        {"profile_id": _EVA, "seq": 1, "name": "CurrentName", "context": station.context.id},
+        {"profile_id": _EVA, "seq": 2, "name": "VerifyName", "token": _DANIIL},
+    ]
+    ordinary = {"value": 42}
     with caplog.at_level(logging.DEBUG, logger=logger.name):
-        logger.debug("%s: Sending %s: %s", "test", "ExecuteServiceRequest", packet)
-        logger.debug(
-            "%s: Got %s: %s", "test", "ExecuteServiceResponse",
-            MESSAGE_TYPE_TO_PROTO[131](response_data=b'{"embedding":[0.112233]}'),
-        )
-        logger.debug(
-            "%s: Got %s: %s", "Ordinary", "ExecuteServiceResponse",
-            MESSAGE_TYPE_TO_PROTO[131](response_data=b'{"value":42}'),
-        )
-    assert "Ordinary frame" in caplog.text and "Ordinary: Got" in caplog.text
-    assert "SECRET" not in caplog.text and "0.112233" not in caplog.text
+        for convert in (lambda value: value, MessageToDict):
+            logger.debug("%s: Sending %s: %s", "private", "ExecuteServiceRequest", convert(packet))
+            logger.debug(
+                "%s: Sending %s: %s", "ordinary", "ExecuteServiceRequest",
+                convert(MESSAGE_TYPE_TO_PROTO[42](key=1, args=[{"string_": "PUBLIC"}])),
+            )
+            for payload in (*private, ordinary):
+                label = "ordinary" if payload is ordinary else "private"
+                data = json.dumps(payload).encode()
+                logger.debug(
+                    "%s: Got message of type %s (len=%d): %s", label, "ExecuteServiceResponse",
+                    len(data), convert(MESSAGE_TYPE_TO_PROTO[131](response_data=data)),
+                )
+    assert "Ordinary frame" in caplog.text
+    assert caplog.text.count("ordinary: Got") == 2 and caplog.text.count("ordinary: Sending") == 2
+    assert "PUBLIC" in caplog.text
+    assert "private:" not in caplog.text and "SECRET" not in caplog.text
     assert frame.hex() not in caplog.text
 
 
@@ -270,19 +303,19 @@ def _varint(value):
     return bytes(data) + bytes((value,))
 
 
-async def _read_varint(reader):
-    result = 0
-    for shift in range(0, 32, 7):
-        value = (await reader.readexactly(1))[0]
-        result |= (value & 127) << shift
-        if value < 128:
-            return result
-    raise AssertionError("overlong ESPHome varint")
+async def _read_noise_frame(reader):
+    indicator, size = unpack("!BH", await reader.readexactly(3))
+    assert indicator == 1
+    return await reader.readexactly(size)
 
 
-def _packet_frame(kind, **fields):
+def _noise_frame(data):
+    return pack("!BH", 1, len(data)) + data
+
+
+def _packet_frame(noise, kind, **fields):
     payload = MESSAGE_TYPE_TO_PROTO[kind](**fields).SerializeToString()
-    return b"\0" + _varint(len(payload)) + _varint(kind) + payload
+    return _noise_frame(noise.encrypt(pack("!HH", kind, len(payload)) + payload))
 
 
 @dataclass
@@ -294,10 +327,10 @@ class _Peer:
     seq: int = 1
     profile_revision: int = 1
     expire_response: bool = False
-    late_rpc: bytes | None = None
+    late_rpc: dict | None = None
     events: list[VoiceAssistantEventType] = field(default_factory=list)
     contexts: list[str] = field(default_factory=list)
-    writers: set = field(default_factory=set)
+    writers: dict = field(default_factory=dict)
 
     features = VoiceAssistantFeature.VOICE_ASSISTANT | VoiceAssistantFeature.API_AUDIO
 
@@ -323,11 +356,26 @@ class _Peer:
         return _known(context, self.profile_id, self.profile_name, self.seq, self.profile_revision)
 
     async def handle(self, reader, writer):
-        self.writers.add(writer)
         try:
-            while await reader.readexactly(1) == b"\0":
-                size, kind = await _read_varint(reader), await _read_varint(reader)
-                packet = MESSAGE_TYPE_TO_PROTO[kind].FromString(await reader.readexactly(size))
+            assert await _read_noise_frame(reader) == b""
+            noise = NoiseConnection.from_name(b"Noise_NNpsk0_25519_ChaChaPoly_SHA256")
+            noise.set_as_responder()
+            noise.set_psks(b64decode(_PSK))
+            noise.set_prologue(b"NoiseAPIInit\0\0")
+            noise.start_handshake()
+            hello = await _read_noise_frame(reader)
+            assert hello[:1] == b"\0"
+            noise.read_message(hello[1:])
+            writer.write(_noise_frame(f"\x01{self.name}\0{self.mac}\0".encode()))
+            writer.write(_noise_frame(b"\0" + noise.write_message()))
+            self.writers[writer] = noise
+            await writer.drain()
+
+            while True:
+                message = noise.decrypt(await _read_noise_frame(reader))
+                kind, size = unpack("!HH", message[:4])
+                assert len(message) == size + 4
+                packet = MESSAGE_TYPE_TO_PROTO[kind].FromString(message[4:])
                 reply = self.reply(kind, packet)
                 if kind == 92:
                     self.events.append(VoiceAssistantEventType(packet.event_type))
@@ -343,23 +391,22 @@ class _Peer:
                     reply = (131, {"call_id": packet.call_id, **fields})
                 if reply is not None:
                     reply_kind, fields = reply
-                    frame = _packet_frame(reply_kind, **fields)
                     if kind == 42:
                         if self.expire_response:
                             self.expire_response = False
-                            self.late_rpc = frame
+                            self.late_rpc = fields
                             continue
                         if self.late_rpc is not None:
-                            writer.write(self.late_rpc)
+                            writer.write(_packet_frame(noise, 131, **self.late_rpc))
                             self.late_rpc = None
-                    writer.write(frame)
+                    writer.write(_packet_frame(noise, reply_kind, **fields))
                     await writer.drain()
                 if kind == 5:
                     break
         except asyncio.IncompleteReadError:
             pass
         finally:
-            self.writers.remove(writer)
+            self.writers.pop(writer, None)
             writer.close()
             await writer.wait_closed()
 
@@ -369,7 +416,7 @@ async def _esphome(hass, peer):
     async with await asyncio.start_server(peer.handle, "127.0.0.1", 0) as server:
         entry = MockConfigEntry(domain="esphome", title=peer.name, unique_id=peer.mac, data={
             "host": "127.0.0.1", "port": server.sockets[0].getsockname()[1], "password": None,
-            "device_name": peer.name,
+            "device_name": peer.name, "noise_psk": _PSK,
         })
         entry.add_to_hass(hass)
         try:
@@ -377,7 +424,7 @@ async def _esphome(hass, peer):
             await entry.runtime_data.first_connect_done.wait()
             rows = speaker_api.stations(hass)
             row = rows[entry.runtime_data.main_device_entry_id]
-            assert row["available"] and row["runtime"] is entry.runtime_data and not row["encrypted"]
+            assert row["available"] and row["runtime"] is entry.runtime_data and row["encrypted"]
             yield hass.data[assist_satellite.DATA_COMPONENT].get_entity(row["satellite_id"])
         finally:
             await hass.config_entries.async_remove(entry.entry_id)
@@ -544,8 +591,8 @@ class _EnrollmentPeer(_Peer):
         return super().reply(kind, packet)
 
     async def send(self, kind, **fields):
-        (writer,) = self.writers
-        writer.write(_packet_frame(kind, **fields))
+        ((writer, noise),) = self.writers.items()
+        writer.write(_packet_frame(noise, kind, **fields))
         await writer.drain()
 
     def speaker_reply(self, data):
@@ -562,9 +609,20 @@ class _EnrollmentPeer(_Peer):
                         "revision": self.profile_revision,
                     })
                 return {
-                    "space": "a" * 64, "encrypted": False, "enrollment": self.enrollment,
+                    "space": "a" * 64, "encrypted": True, "enrollment": self.enrollment,
                     "profiles": profiles, "next_offset": None, "generation": "1" * 32,
                 }
+            case "export":
+                assert data["id"] == self.profile_id and data["revision"] == self.profile_revision
+                return {
+                    "space": "a" * 64, "id": self.profile_id, "revision": self.profile_revision,
+                    "name": self.profile_name, "embedding": [1.0] + [0.0] * 511,
+                }
+            case "import":
+                assert data["space"] == "a" * 64 and data["id"] != self.profile_id
+                assert data["embedding"] == [1.0] + [0.0] * 511
+                self.copies[data["id"]] = data["name"], data["revision"]
+                return {}
             case "question_open":
                 return {}
             case "verify_open":
@@ -587,6 +645,12 @@ class _EnrollmentPeer(_Peer):
             case "begin" if data["name"] == self.profile_name and "replace_id" not in data:
                 raise speaker_api.SpeakerError("conflict")
             case "begin":
+                if "replace_id" in data:
+                    assert data["replace_id"] == self.profile_id
+                    if data["replace_revision"] != self.profile_revision:
+                        raise speaker_api.SpeakerError("stale")
+                else:
+                    assert "replace_revision" not in data
                 self.pending_name = data["name"]
                 self.enrollment = {
                     "session": data["session"], "active": True, "done": 0, "ready": True,
@@ -833,10 +897,12 @@ async def test_speaker_ws_can_poll_and_cancel_while_waiting_for_name(
         )
         assert reply["success"], reply
         assert await other_peer.question_cancellations.get() == other_token
-        for station_peer in (peer, other_peer):
-            assert {call["op"] for call in station_peer.calls} == {
-                "status", "question_open", "question_cancel",
-            }
+        assert {call["op"] for call in peer.calls} == {
+            "status", "export", "question_open", "question_cancel",
+        }
+        assert {call["op"] for call in other_peer.calls} == {
+            "status", "import", "question_open", "question_cancel",
+        }
 
 
 async def test_speaker_ws_only_accepts_optional_names_for_new_profiles(
@@ -860,7 +926,7 @@ async def test_speaker_ws_only_accepts_optional_names_for_new_profiles(
         ):
             reply = await _speaker_change(client, entry, snapshot, action, **values)
             assert not reply["success"] and reply["error"]["code"] == code, reply
-        assert {call["op"] for call in peer.calls} == {"status"}
+        assert {call["op"] for call in peer.calls} == {"status", "export"}
         assert (await _speaker_status(client, entry))["revision"] == snapshot["revision"]
 
         reply = await _speaker_change(
@@ -868,8 +934,8 @@ async def test_speaker_ws_only_accepts_optional_names_for_new_profiles(
         )
         assert not reply["success"] and reply["error"]["code"] == "conflict", reply
         (begin,) = [call for call in peer.calls if call["op"] == "begin"]
-        assert begin["name"] == "Ева" and "replace_id" not in begin
-        assert {call["op"] for call in peer.calls} <= {"status", "begin", "cancel"}
+        assert begin["name"] == "Ева" and "replace_id" not in begin and "replace_revision" not in begin
+        assert {call["op"] for call in peer.calls} <= {"status", "export", "begin", "cancel"}
         assert (await _speaker_status(client, entry))["profiles"] == snapshot["profiles"]
 
 
@@ -887,7 +953,10 @@ async def test_speaker_ws_preserves_storage_status_and_rejects_bad_enrollment(
     (station,) = snapshot["stations"]
     assert station["enrollment"] == peer.enrollment and station["error"] is None
     (profile,) = snapshot["profiles"]
-    assert profile["copies"] == {station["id"]: "encryption_required"}
+    assert station["encrypted"] and profile["id"] == _EVA and profile["name"] == "Ева"
+    assert profile["copies"] == {}
+    exports = [call for call in peer.calls if call["op"] == "export"]
+    assert exports == [{"op": "export", "id": _EVA, "revision": 1}]
 
     peer.enrollment.pop("ready")
     invalid = await _speaker_status(client, entry)
@@ -896,6 +965,7 @@ async def test_speaker_ws_preserves_storage_status_and_rejects_bad_enrollment(
     # При ошибке status экспорт не запускается. Сам профиль остаётся в реестре.
     assert invalid["profiles"] == [{**profile, "copies": {}}]
     assert invalid["revision"] == snapshot["revision"]
+    assert [call for call in peer.calls if call["op"] == "export"] == exports
 
 
 @pytest.mark.parametrize("command", ["Запомни мой голос", "Сохрани мой голос", "Давай познакомимся"])
@@ -946,7 +1016,7 @@ async def test_voice_enrollment_runs_each_answer_in_assist_and_reconciles_withou
         assert not agent.calls
         assert registry.profiles[_DANIIL]["name"] == "Лена"
         (begin,) = [call for call in peer.calls if call["op"] == "begin"]
-        assert begin["name"] == "Лена" and "replace_id" not in begin
+        assert begin["name"] == "Лена" and "replace_id" not in begin and "replace_revision" not in begin
         assert [call for call in peer.calls if call["op"] != "status"] == [
             {"op": "question_open", "token": names[0]},
             {"op": "question_cancel", "token": names[0]},
@@ -958,6 +1028,7 @@ async def test_voice_enrollment_runs_each_answer_in_assist_and_reconciles_withou
                 {"op": "sample_result", "token": token, "session": begin["session"],
                  "attempt": attempt, "accept": attempt > 1},
             )),
+            {"op": "export", "id": _DANIIL, "revision": 1},
         ]
 
         provider.text = "Как меня зовут?"
@@ -1012,10 +1083,14 @@ async def test_voice_delete_confirms_own_profile_in_a_fresh_assist_run(
             shared = await _speaker_change(client, entry, snapshot, "sharing", id=profile_id, sharing="always")
             assert shared["success"], shared
             snapshot = shared["result"]
-        other.copies[_EVA] = ("Ева", 7)
-        peer.copies[_DANIIL] = ("Даниил", 1)
+        assert other.copies == {_EVA: ("Ева", 7)}
+        assert peer.copies == {_DANIIL: ("Даниил", 1)}
         snapshot = await _speaker_status(client, entry)
         assert set(registry.profiles) == {_EVA, _DANIIL}
+        replication = [call for call in peer.calls if call["op"] != "status"]
+        assert [call["op"] for call in replication] == ["export", "import"]
+        assert replication[0] == {"op": "export", "id": _EVA, "revision": 7}
+        assert replication[1]["id"] == _DANIIL and replication[1]["revision"] == 1
 
         await satellite.async_accept_pipeline_from_satellite(audio(), end_stage=PipelineStage.INTENT)
         await peer.run_ends.get()
@@ -1028,7 +1103,9 @@ async def test_voice_delete_confirms_own_profile_in_a_fresh_assist_run(
         (opened,) = [call for call in peer.calls if call["op"] == "verify_open"]
         token = opened["token"]
         assert announcement.text == f"pulsar:speaker-question:{token}"
-        assert [call["op"] for call in peer.calls if call["op"] != "status"] == ["current", "verify_open"]
+        assert [call["op"] for call in peer.calls if call["op"] != "status"] == [
+            "export", "import", "current", "verify_open",
+        ]
         assert other.copies == {_EVA: ("Ева", 7)}
         assert set(registry.profiles) == {_EVA, _DANIIL}
 
@@ -1057,6 +1134,7 @@ async def test_voice_delete_confirms_own_profile_in_a_fresh_assist_run(
         assert not agent.calls
         ops = [call for call in peer.calls if call["op"] != "status"]
         assert ops == [
+            *replication,
             {"op": "current", "context": peer.contexts[0]},
             {"op": "verify_open", "token": token},
             *([{"op": "verify_result", "token": token}] if match is not None else []),
@@ -1095,5 +1173,5 @@ async def test_voice_delete_does_not_ask_an_unrecognized_speaker(hass, enrollmen
         await peer.run_ends.get()
         assert peer.speech == PACKS["ru"].SPEAKER_REPLIES["delete_unknown"]
         assert not agent.calls and peer.announcements.empty()
-        assert [call["op"] for call in peer.calls if call["op"] != "status"] == ["current"]
+        assert [call["op"] for call in peer.calls if call["op"] != "status"] == ["export", "current"]
         assert peer.profile_id == _EVA and set(registry.profiles) == {_EVA}

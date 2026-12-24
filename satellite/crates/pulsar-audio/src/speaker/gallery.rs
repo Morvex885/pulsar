@@ -9,6 +9,7 @@ use std::path::Path;
 
 pub const EMBEDDING_DIM: usize = 512;
 pub const MAX_NAME_CHARS: usize = 32;
+const MAX_PROFILES: usize = 1024;
 pub(super) type Result<T, E = &'static str> = std::result::Result<T, E>;
 
 #[must_use]
@@ -28,6 +29,50 @@ pub(super) fn new_id() -> Result<String> {
         .fill(&mut bytes)
         .map_err(|_| "unavailable")?;
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn cleanup_interrupted_save(path: &Path) -> io::Result<()> {
+    let dir = directory(path);
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut removed = false;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = Path::new(&name);
+        // Временное имя записи — только <основа галереи>.<поколение>.
+        if Some(name.as_os_str()) != path.file_name()
+            && name.file_stem() == path.file_stem()
+            && name
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(valid_id)
+            && entry.file_type()?.is_file()
+        {
+            fs::remove_file(dir.join(name))?;
+            removed = true;
+        }
+    }
+    if removed {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 pub(super) fn normalized(mut v: Vec<f32>) -> Option<Vec<f32>> {
@@ -64,11 +109,7 @@ impl Profile {
     fn validate(&mut self) -> Result<()> {
         if !valid_name(&self.name)
             || self.revision == 0
-            || self.id.len() != 32
-            || !self
-                .id
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || !valid_id(&self.id)
             || self.embedding.len() != EMBEDDING_DIM
         {
             return Err("invalid");
@@ -90,6 +131,7 @@ pub(super) struct Gallery {
 
 impl Gallery {
     pub fn load(path: &Path, space: &str) -> Result<Self> {
+        cleanup_interrupted_save(path).map_err(|_| "storage")?;
         let mut g: Self = match fs::read(path) {
             Ok(data) => serde_json::from_slice(&data).map_err(|_| "storage")?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -164,11 +206,7 @@ impl Gallery {
             return Err(e);
         }
         // После rename откатывать только память нельзя: на диске уже новая галерея.
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        if let Err(e) = File::open(dir).and_then(|f| f.sync_all()) {
+        if let Err(e) = File::open(directory(path)).and_then(|f| f.sync_all()) {
             log::warn!("speakers.conf fsync: {e}");
         }
         self.generation = generation;
@@ -217,18 +255,27 @@ impl Gallery {
             "next_offset": (rows.len() > 32).then(|| offset + 32),
         }))
     }
-    pub fn validate_start(&self, name: &str, replace: Option<&str>) -> Result<Option<usize>> {
+    pub fn validate_start(
+        &self,
+        name: &str,
+        replace: Option<(&str, u64)>,
+    ) -> Result<Option<usize>> {
         if !valid_name(name) {
             return Err("invalid");
         }
-        let at = replace.map(|id| self.index(id)).transpose()?;
+        let at = replace
+            .map(|(id, revision)| self.checked(id, revision, true))
+            .transpose()?;
         if let Some(i) = at
-            && (!self.profiles[i].origin || self.profiles[i].name != name)
+            && self.profiles[i].name != name
         {
             return Err("conflict");
         }
         if self.by_name(name) != at {
             return Err("conflict");
+        }
+        if at.is_none() && self.profiles.len() >= MAX_PROFILES {
+            return Err("storage");
         }
         Ok(at)
     }
@@ -236,10 +283,11 @@ impl Gallery {
         &mut self,
         path: &Path,
         name: &str,
-        replace: Option<&str>,
+        replace: Option<(&str, u64)>,
         embedding: Vec<f32>,
         commit: impl FnOnce() -> bool,
     ) -> Result<()> {
+        // Подтверждение относится к конкретной ревизии, а не только к имени и ID.
         let at = self.validate_start(name, replace)?;
         let (id, revision) = if let Some(i) = at {
             let p = &self.profiles[i];
@@ -317,6 +365,9 @@ impl Gallery {
         };
         p.validate()?;
         let at = self.index(&p.id).ok();
+        if at.is_none() && self.profiles.len() >= MAX_PROFILES {
+            return Err("storage");
+        }
         if self.by_name(&p.name).is_some_and(|i| Some(i) != at) {
             return Err("conflict");
         }
@@ -401,7 +452,7 @@ mod tests {
         let fail = dir.join("missing/file");
         assert!(g.remove(&fail, &id, 1, true).is_err());
         assert!(
-            g.record_if(&fail, "Ева", Some(&id), v(0.), || true)
+            g.record_if(&fail, "Ева", Some((&id, 1)), v(0.), || true)
                 .is_err()
         );
         assert!(g.export(&id, 1).is_ok());
@@ -419,6 +470,94 @@ mod tests {
         fs::write(&path, &invalid).unwrap();
         assert_eq!(Gallery::load(&path, "s").err(), Some("storage"));
         assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn full_gallery_rejects_new_voices_but_allows_replacement() {
+        let dir = std::env::temp_dir().join(new_id().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("speakers.conf");
+        let mut g = Gallery::load(&path, "s").unwrap();
+        g.profiles = (0..MAX_PROFILES)
+            .map(|i| Profile {
+                id: format!("{i:032x}"),
+                name: format!("Voice {i}"),
+                revision: 1,
+                origin: true,
+                embedding: v(1.),
+            })
+            .collect();
+        assert_eq!(g.validate_start("Eva", None), Err("storage"));
+        assert_eq!(
+            g.import(&path, "s", new_id().unwrap(), "Eva".into(), 1, v(1.)),
+            Err("storage")
+        );
+        assert_eq!(
+            g.validate_start("Voice 1", Some((&g.profiles[1].id, 1))),
+            Ok(Some(1))
+        );
+        assert!(!path.exists());
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn replacement_checks_revision_again_before_writing() {
+        let dir = std::env::temp_dir().join(new_id().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("speakers.conf");
+        let mut g = Gallery::load(&path, "s").unwrap();
+        g.record_if(&path, "Eva", None, v(1.), || true).unwrap();
+        let id = g.identify(&v(1.), 0.75).unwrap().id;
+        let replace = Some((id.as_str(), 1));
+
+        g.validate_start("Eva", replace).unwrap();
+        g.record_if(&path, "Eva", replace, v(0.), || true).unwrap();
+        let fresh = fs::read(&path).unwrap();
+        let page = g.status(0).unwrap();
+        assert_eq!(g.validate_start("Eva", replace), Err("stale"));
+        assert_eq!(
+            g.record_if(&path, "Eva", replace, v(1.), || true),
+            Err("stale")
+        );
+        assert_eq!(fs::read(&path).unwrap(), fresh);
+        assert_eq!(g.status(0).unwrap(), page);
+        assert!(Gallery::load(&path, "s").unwrap().export(&id, 2).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn load_removes_only_interrupted_gallery_files() {
+        let dir = std::env::temp_dir().join(new_id().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("speakers.conf");
+        let mut g = Gallery::load(&path, "s").unwrap();
+        g.record_if(&path, "Eva", None, v(1.), || true).unwrap();
+        let saved = fs::read(&path).unwrap();
+        let interrupted = path.with_extension("b".repeat(32));
+        fs::write(&interrupted, &saved).unwrap();
+        let malformed = path.with_extension("c".repeat(31));
+        let unrelated = dir.join(format!("state.{}", "c".repeat(32)));
+        fs::write(&malformed, "keep").unwrap();
+        fs::write(&unrelated, "keep").unwrap();
+        let link = path.with_extension("d".repeat(32));
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let directory = path.with_extension("e".repeat(32));
+        fs::create_dir(&directory).unwrap();
+
+        let g = Gallery::load(&path, "s").unwrap();
+        assert_eq!(g.identify(&v(1.), 0.75).unwrap().name, "Eva");
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        assert!(!interrupted.exists());
+        assert_eq!(fs::read(&malformed).unwrap(), b"keep");
+        assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
+        assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+        assert!(directory.is_dir());
+
+        fs::remove_file(&path).unwrap();
+        fs::write(&interrupted, saved).unwrap();
+        assert!(Gallery::load(&path, "s").unwrap().is_empty());
+        assert!(!interrupted.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -473,7 +612,7 @@ mod tests {
 
         let file_before = fs::read(&path).unwrap();
         assert_eq!(
-            g.record_if(&path, "Person 0", Some(first_id), v(0.), || false),
+            g.record_if(&path, "Person 0", Some((first_id, 1)), v(0.), || false),
             Err("stale")
         );
         assert_eq!(g.status(0).unwrap(), first);

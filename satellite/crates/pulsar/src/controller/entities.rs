@@ -24,6 +24,23 @@ use crate::version::VERSION;
 
 impl Controller {
     pub(super) fn on_api(&mut self, ev: ApiEvent) {
+        // Уже распознанный «Стоп» должен опередить подтверждение образца и Done.
+        // Для отключения микрофона и других команд API приоритет над PCM сохраняется.
+        if self.sample_pending()
+            && matches!(
+                ev,
+                ApiEvent::SpeakerRequest { .. } | ApiEvent::VoiceEvent { .. }
+            )
+        {
+            let pending = self.rx.frontend.as_ref().map_or(0, |rx| rx.len());
+            for _ in 0..pending {
+                let Some(event) = self.rx.frontend.as_mut().and_then(|rx| rx.try_recv().ok())
+                else {
+                    break;
+                };
+                self.on_frontend(event);
+            }
+        }
         match ev {
             ApiEvent::ClientConnected { client_info } => self.on_client_connected(&client_info),
             ApiEvent::ClientDisconnected => {

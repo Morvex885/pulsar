@@ -67,7 +67,27 @@ def _build_id() -> str:
     return digest.hexdigest()[:16]
 
 
+def _private_speaker_log(record: logging.LogRecord) -> bool:
+    # Последний аргумент — кадр, в том числе при переполнении очереди и после закрытия.
+    if not isinstance(record.args, tuple) or not record.args:
+        return True
+    data = record.args[-1]
+    if isinstance(data, bytes):
+        if b'"share_default":' in data and b'"llm_enabled":' in data and b'"profiles":' in data:
+            record.args = (*record.args[:-1], "[pulsar/speaker_status]")
+    elif isinstance(data, (dict, list)):
+        messages = data if isinstance(data, list) else (data,)
+        for msg in messages:
+            if isinstance(msg, dict) and msg.get("type") in (
+                "pulsar/speaker_change", "pulsar/speaker_token",
+            ):
+                record.args = (*record.args[:-1], f"[{msg['type']}]")
+                break
+    return True
+
+
 async def async_register_panel(hass: HomeAssistant) -> None:
+    logging.getLogger("homeassistant.components.websocket_api.http.connection").addFilter(_private_speaker_log)
     for handler in (
         _get,
         _save,

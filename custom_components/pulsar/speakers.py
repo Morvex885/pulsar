@@ -1,6 +1,6 @@
 """Закрытый реестр голосовых профилей и синхронизация между станциями."""
 
-from asyncio import CancelledError, Lock, create_task, gather, shield
+from asyncio import CancelledError, Lock, create_task, gather, get_running_loop, shield, timeout_at
 from collections.abc import Callable
 from dataclasses import dataclass
 from math import hypot, isfinite
@@ -24,6 +24,9 @@ _ID = re.compile(r"[0-9a-f]{32}")
 _SPACE = re.compile(r"[0-9a-f]{64}")
 _SHARING = ("inherit", "always", "never")
 _PAGE = 32
+# Запас для чтения и очистки старых галерей сверх лимита записи в 1024 профиля.
+_MAX_PAGES = 64
+_SNAPSHOT_TIMEOUT = 6
 _MUSIC_FIELDS = frozenset({
     "server", "username", "wave", "wave_server", "favorites", "favorites_server",
     "default", "default_server",
@@ -123,7 +126,6 @@ def _profile_metadata(row) -> bool:
 class _Remote:
     runtime: object
     connection: object
-    encrypted: bool
     space: str
     profiles: dict[str, dict]
     enrollment: dict | None
@@ -135,20 +137,27 @@ def _connection(runtime):
 
 def _same_connection(station: dict | None, remote: _Remote | None) -> bool:
     return bool(
-        station and station["available"] and remote
+        station and station["available"] and station["encrypted"] and remote
         and station["runtime"] is remote.runtime
         and _connection(remote.runtime) is remote.connection
     )
 
 
 async def _read_station(station: dict) -> _Remote:
+    if not station["encrypted"]:
+        raise SpeakerError("encryption_required")
     runtime = station["runtime"]
     connection = _connection(runtime)
+    deadline = get_running_loop().time() + _SNAPSHOT_TIMEOUT
     offset = 0
     profiles = {}
-    space = encrypted = enrollment = generation = None
-    while True:
-        status = await request(runtime, "status", offset=offset)
+    space = enrollment = generation = None
+    for _ in range(_MAX_PAGES):
+        try:
+            async with timeout_at(deadline):
+                status = await request(runtime, "status", offset=offset)
+        except TimeoutError:
+            raise SpeakerError("timeout") from None
         if _connection(runtime) is not connection:
             raise SpeakerError("stale")
         page = status.get("profiles")
@@ -161,15 +170,14 @@ async def _read_station(station: dict) -> _Remote:
             and "next_offset" in status and "enrollment" in status
         ):
             raise SpeakerError("invalid")
+        if not status["encrypted"]:
+            raise SpeakerError("encryption_required")
         if offset == 0:
             space = status["space"]
-            encrypted = status["encrypted"] and station["encrypted"]
-            first_encrypted = status["encrypted"]
             enrollment = _enrollment(status["enrollment"])
             generation = page_generation
         elif (
             status["space"] != space
-            or status["encrypted"] != first_encrypted
             or page_generation != generation
             or not page
         ):
@@ -186,15 +194,16 @@ async def _read_station(station: dict) -> _Remote:
             profiles[row["id"]] = {k: row[k] for k in ("name", "revision", "origin")}
         next_offset = status["next_offset"]
         if next_offset is None:
-            return _Remote(runtime, connection, encrypted, space, profiles, enrollment)
+            return _Remote(runtime, connection, space, profiles, enrollment)
         if not page or not _integer(next_offset, 1) or next_offset != offset + len(page):
             raise SpeakerError("invalid")
         offset = next_offset
+    raise SpeakerError("invalid")
 
 
 def _stored_rows(rows, *, removing=False) -> bool:
     fields = {"origin", "name", "revision", "space", "targets"}
-    fields.update({"forget"} if removing else {"sharing", "music", "embedding"})
+    fields.update({"forget", "conflict"} if removing else {"sharing", "music", "embedding"})
     return isinstance(rows, dict) and all(
         _hex(id_, _ID)
         and _profile_metadata(row)
@@ -205,7 +214,7 @@ def _stored_rows(rows, *, removing=False) -> bool:
         and all(isinstance(target, str) and target and target != row["origin"]
                 for target in row["targets"])
         and (
-            type(row.get("forget")) is bool
+            type(row.get("forget")) is bool and type(row.get("conflict", False)) is bool
             if removing else (
                 row.get("sharing") in _SHARING
                 and isinstance(row.get("music"), dict)
@@ -226,6 +235,7 @@ class Speakers:
         self.entry = entry
         self.profiles: dict[str, dict] = {}
         self._deleting: dict[str, dict] = {}
+        self._voice_deleting: dict[str, dict] = {}
         self._token_removals: frozenset[str] = frozenset()
         self.revision = 0
         self.share_default = True
@@ -253,6 +263,7 @@ class Speakers:
         try:
             if (data := await self._store.async_load()) is not None:
                 profiles, deleting = data.get("profiles"), data.get("deleting")
+                voice_deleting = data.get("voice_deleting", {})
                 token_removals = data.get("token_removals")
                 if not (
                     _integer(data.get("revision"))
@@ -261,6 +272,8 @@ class Speakers:
                     and _stored_rows(profiles)
                     and _stored_rows(deleting, removing=True)
                     and not profiles.keys() & deleting.keys()
+                    and _stored_rows(voice_deleting)
+                    and not voice_deleting.keys() & (profiles.keys() | deleting.keys())
                     and isinstance(token_removals, list)
                     and all(_hex(key, _ID) for key in token_removals)
                 ):
@@ -270,8 +283,9 @@ class Speakers:
                 self.llm_enabled = data["llm_enabled"]
                 self.profiles = profiles
                 self._deleting = deleting
+                self._voice_deleting = voice_deleting
                 self._token_removals = frozenset(token_removals)
-            await self.tokens.load(self._token_removals)
+            await self.tokens.load(self._token_removals.union(self._voice_deleting))
         except SpeakerError:
             self._storage_error = True
             self.profiles = {}
@@ -395,7 +409,7 @@ class Speakers:
         if not self._shared(row) or device not in row["targets"]:
             return False
         remote = self._remote.get(device)
-        if not remote or not remote.encrypted or remote.space != row["space"]:
+        if not remote or remote.space != row["space"]:
             return False
         copy = remote.profiles.get(key)
         return bool(
@@ -451,18 +465,33 @@ class Speakers:
                 ):
                     raise SpeakerError("conflict")
                 check_turn()
-            # Между проверкой и удалением могла завершиться перезапись.
-            # Станция сверяет ревизию в той же операции, которая удаляет оригинал.
             try:
-                await self._call(row["origin"], "forget", id=key, revision=row["revision"])
-            except (SpeakerError, CancelledError) as err:
-                # При потере ответа проверяем статус, не повторяя удаление.
-                self._schedule()
-                if isinstance(err, SpeakerError) and err.code in {"stale", "not_found"}:
-                    raise SpeakerError("conflict") from None
-                raise
-            try:
-                await self._mark_deleted(key, row, forget=False)
+                # До ответа станции профиль не действует. При отказе
+                # оригинала нужно вернуть настройки и не потерять токен.
+                await self._save(
+                    {id_: value for id_, value in self.profiles.items() if id_ != key},
+                    voice_deleting={**self._voice_deleting, key: row},
+                )
+                try:
+                    check_turn()
+                except SpeakerError:
+                    await self._restore_voice_profile(key, row)
+                    raise
+                try:
+                    await self._call(row["origin"], "forget", id=key, revision=row["revision"])
+                except SpeakerError as err:
+                    # stale также означает смену соединения после отправки:
+                    # в этом случае ответ ничего не доказывает.
+                    if err.code in {"busy", "conflict", "storage", "encryption_required"}:
+                        await self._restore_voice_profile(key, row)
+                    if err.code in {"stale", "not_found"}:
+                        raise SpeakerError("conflict") from None
+                    raise
+                await self._save(
+                    deleting={**self._deleting, key: self._tombstone(row, forget=False)},
+                    voice_deleting=self._without_voice_delete(key),
+                    token_removals=self._token_removals | {key}, confirmed_delete=True,
+                )
                 await self._refresh_locked()
             except (SpeakerError, CancelledError):
                 self._schedule()
@@ -471,21 +500,33 @@ class Speakers:
                 raise SpeakerError("conflict")
             return key not in self._deleting
 
+    def _without_voice_delete(self, key: str) -> dict[str, dict]:
+        pending = dict(self._voice_deleting)
+        del pending[key]
+        return pending
+
+    async def _restore_voice_profile(self, key: str, row: dict) -> None:
+        await self._save(
+            {**self.profiles, key: row}, voice_deleting=self._without_voice_delete(key),
+        )
+
     def _shared(self, profile: dict) -> bool:
         return profile["sharing"] == "always" or (
             profile["sharing"] == "inherit" and self.share_default
         )
 
-    async def _save(self, profiles=None, deleting=None, *, share_default=None,
+    async def _save(self, profiles=None, deleting=None, *, voice_deleting=None, share_default=None,
                     llm_enabled=None, token_removals=None, bump=False, confirmed_delete=False) -> None:
         self._check()
         profiles = self.profiles if profiles is None else profiles
         deleting = self._deleting if deleting is None else deleting
+        voice_deleting = self._voice_deleting if voice_deleting is None else voice_deleting
         share_default = self.share_default if share_default is None else share_default
         llm_enabled = self.llm_enabled if llm_enabled is None else llm_enabled
         token_removals = self._token_removals if token_removals is None else token_removals
         visible_change = bump or (
             profiles != self.profiles or deleting != self._deleting
+            or voice_deleting != self._voice_deleting
             or share_default != self.share_default or llm_enabled != self.llm_enabled
             or bool(token_removals - self._token_removals)
         )
@@ -497,9 +538,10 @@ class Speakers:
         }
 
         def publish() -> None:
-            self.tokens.revoke(token_removals)
+            self.tokens.revoke(token_removals.union(voice_deleting))
             self._token_removals = token_removals
             self.profiles, self._deleting = profiles, deleting
+            self._voice_deleting = voice_deleting
             self.share_default, self.llm_enabled = share_default, llm_enabled
             self.revision = revision
             if not self._closed and music_changed and self.changed is not None:
@@ -519,6 +561,7 @@ class Speakers:
         try:
             await self._store.commit({
                 "revision": revision, "profiles": profiles, "deleting": deleting,
+                "voice_deleting": voice_deleting,
                 "share_default": share_default, "llm_enabled": llm_enabled,
                 "token_removals": sorted(token_removals),
             }, committed)
@@ -585,14 +628,38 @@ class Speakers:
         """До отправки изменений на станции сверяем реестр с оригиналами."""
         profiles = dict(self.profiles)
         deleting = dict(self._deleting)
+        voice_deleting = dict(self._voice_deleting)
+        confirmed_delete = False
         revoke = set()
         originals = {}
         copies = {}
         for id_, remote in self._remote.items():
             for key, row in remote.profiles.items():
                 (originals if row["origin"] else copies).setdefault(key, []).append(id_)
+        for key, row in self._voice_deleting.items():
+            targets = self._observed_targets(key, row, copies)
+            if targets != row["targets"]:
+                row = voice_deleting[key] = {**row, "targets": targets}
+            remote = self._remote.get(row["origin"])
+            if remote is None or remote.space != row["space"]:
+                continue
+            current = remote.profiles.get(key)
+            if current is None:
+                deleting[key] = self._tombstone(row, forget=False)
+                revoke.add(key)
+                confirmed_delete = True
+            elif current["origin"] and (
+                current["revision"] > row["revision"]
+                or (current["revision"] == row["revision"] and current["name"] == row["name"])
+            ):
+                # Полный снимок исходной станции показывает, что профиль уцелел.
+                # Более свежую ревизию примет обычная сверка ниже.
+                profiles[key] = row
+            else:
+                continue
+            del voice_deleting[key]
         for key, owners in originals.items():
-            if key in deleting:
+            if key in deleting or key in voice_deleting:
                 continue
             if not (profile := profiles.get(key)):
                 if len(owners) != 1:
@@ -629,7 +696,6 @@ class Speakers:
             targets = self._observed_targets(key, profile, copies)
             if targets != profile["targets"]:
                 profiles[key] = {**profile, "targets": targets}
-        confirmed_delete = False
         for key, profile in tuple(profiles.items()):
             remote = self._remote.get(profile["origin"])
             if (
@@ -639,8 +705,6 @@ class Speakers:
                 if self.tokens.linked(key):
                     revoke.add(key)
                 deleting[key] = self._tombstone(profiles.pop(key), forget=False)
-                # Отсутствие оригинала в полном status подтверждает удаление
-                # и в случае, когда ответ на forget не дошёл.
                 confirmed_delete = True
         for key, row in deleting.items():
             # Второй оригинал нельзя удалить как копию или заново принять
@@ -651,7 +715,8 @@ class Speakers:
             if targets != row["targets"]:
                 deleting[key] = {**row, "targets": targets}
         await self._save(
-            profiles, deleting, token_removals=self._token_removals | revoke,
+            profiles, deleting, voice_deleting=voice_deleting,
+            token_removals=self._token_removals | revoke,
             confirmed_delete=confirmed_delete,
         )
         await self._cleanup_tokens()
@@ -673,10 +738,10 @@ class Speakers:
         self._check()
         station = stations(self.hass).get(device)
         remote = self._remote.get(device)
+        if station and station["available"] and not station["encrypted"]:
+            raise SpeakerError("encryption_required")
         if not _same_connection(station, remote):
             raise SpeakerError("unavailable")
-        if op in ("export", "import") and not (station["encrypted"] and remote.encrypted):
-            raise SpeakerError("encryption_required")
         result = await request(remote.runtime, op, **values)
         self._check()
         if _connection(remote.runtime) is not remote.connection:
@@ -717,19 +782,19 @@ class Speakers:
         for key, row in profiles.items():
             if "embedding" not in row:
                 continue
-            source = self._remote.get(row["origin"])
-            if source and (not source.encrypted or row["origin"] in self._station_errors):
+            if row["origin"] in self._station_errors:
                 continue
+            name = row["name"].lower()
             targets = []
             for device, remote in self._remote.items():
-                if device == row["origin"] or remote.space != row["space"] or not remote.encrypted:
+                if device == row["origin"] or remote.space != row["space"]:
                     continue
                 copy = remote.profiles.get(key)
                 if copy and (copy["origin"] or copy["revision"] >= row["revision"]):
                     if self._conflicting_copy(row, copy):
                         self._copy_errors[key, device] = "conflict"
                     continue
-                if any(id_ != key and other["name"].casefold() == row["name"].casefold()
+                if any(id_ != key and other["name"].lower() == name
                        for id_, other in remote.profiles.items()):
                     self._copy_errors[key, device] = "conflict"
                     continue
@@ -742,32 +807,37 @@ class Speakers:
         deleting = dict(self._deleting)
         for key, row in self._deleting.items():
             forget = row["forget"]
+            conflict = row.get("conflict", False)
             origin = row["origin"]
             remote = self._remote.get(origin)
             if remote is not None and remote.space == row["space"]:
                 if (current := remote.profiles.get(key)) is None:
+                    forget = conflict = False
+                elif (conflict or not forget or not current["origin"]
+                      or current["revision"] != row["revision"] or current["name"] != row["name"]):
+                    # Возвращение оригинала из резервной копии не разрешает новый forget.
+                    conflict = True
+                elif await self._remove_copy(key, origin, remote, "forget"):
                     forget = False
-                else:
-                    forget = True
-                    if not current["origin"] or current["revision"] != row["revision"]:
-                        self._delete_conflicts.add(key)
-                    elif await self._remove_copy(key, origin, remote, "forget"):
-                        forget = False
-                    elif self._copy_errors.get((key, origin)) in ("conflict", "stale"):
-                        self._delete_conflicts.add(key)
+                elif self._copy_errors.get((key, origin)) in ("conflict", "stale"):
+                    conflict = True
+            if conflict:
+                self._delete_conflicts.add(key)
             targets = await self._drop_targets(key, row)
-            if not forget and not targets:
+            if not forget and not targets and not conflict:
                 deleting.pop(key)
             else:
-                deleting[key] = {**row, "forget": forget, "targets": targets}
+                deleting[key] = {**row, "forget": forget, "conflict": conflict, "targets": targets}
 
         profiles = dict(self.profiles)
-        for key, row in self.profiles.items():
-            if not self._shared(row):
-                targets = await self._drop_targets(key, row)
-                if targets != row["targets"]:
-                    profiles[key] = {**row, "targets": targets}
-        await self._save(profiles, deleting)
+        voice_deleting = dict(self._voice_deleting)
+        for rows in (profiles, voice_deleting):
+            for key, row in rows.items():
+                if not self._shared(row):
+                    targets = await self._drop_targets(key, row)
+                    if targets != row["targets"]:
+                        rows[key] = {**row, "targets": targets}
+        await self._save(profiles, deleting, voice_deleting=voice_deleting)
 
         for key, targets in imports.items():
             row = self.profiles[key]
@@ -817,9 +887,26 @@ class Speakers:
             raise SpeakerError("not_found")
         if not row["available"]:
             raise SpeakerError("unavailable")
+        if not row["encrypted"]:
+            raise SpeakerError("encryption_required")
         if not self.supported(id_):
             raise SpeakerError(self._station_errors.get(id_, "unsupported"))
         return row
+
+    async def sharing_for_enrollment(self) -> bool:
+        async with self._lock:
+            self._check()
+            return self.share_default
+
+    def _check_enrollment(self) -> None:
+        if self.dialog.active:
+            raise SpeakerError("busy")
+        devices = stations(self.hass)
+        if any(
+            remote.enrollment and remote.enrollment["active"] and _same_connection(devices.get(id_), remote)
+            for id_, remote in self._remote.items()
+        ):
+            raise SpeakerError("busy")
 
     async def change(self, revision: int, action: str, values: dict) -> dict:
         async with self._lock:
@@ -836,12 +923,21 @@ class Speakers:
                     await self._save(bump=True)
             elif action == "defaults":
                 default = values["share_default"]
-                profiles = {
-                    id_: ({k: v for k, v in row.items() if k != "embedding"}
-                          if row["sharing"] == "inherit" and not default else row)
-                    for id_, row in self.profiles.items()
-                }
-                await self._save(profiles, share_default=default, llm_enabled=values["llm_enabled"])
+                if default and not self.share_default:
+                    self._check_enrollment()
+
+                def profiles_for_default(rows):
+                    return {
+                        id_: ({k: v for k, v in row.items() if k != "embedding"}
+                              if row["sharing"] == "inherit" and not default else row)
+                        for id_, row in rows.items()
+                    }
+
+                await self._save(
+                    profiles_for_default(self.profiles),
+                    voice_deleting=profiles_for_default(self._voice_deleting),
+                    share_default=default, llm_enabled=values["llm_enabled"],
+                )
             else:
                 await self._alter(action, values)
             await self._refresh_locked()
@@ -862,7 +958,8 @@ class Speakers:
                 raise SpeakerError("conflict")
             await self._save(deleting={
                 **self._deleting,
-                key: {**row, "name": current["name"], "revision": current["revision"]},
+                key: {**row, "name": current["name"], "revision": current["revision"],
+                      "forget": True, "conflict": False},
             })
             return
         if (row := self.profiles.get(key)) is None:
@@ -887,15 +984,24 @@ class Speakers:
                     raise
             else:
                 await self._save(bump=True)
-                await self.dialog.begin(row["origin"], row["name"], replace_id=key)
+                await self.dialog.begin(
+                    row["origin"], row["name"], replace_id=key, replace_revision=row["revision"],
+                )
         elif action == "delete":
-            await self._mark_deleted(key, row, forget=True)
+            await self._save(
+                {id_: value for id_, value in self.profiles.items() if id_ != key},
+                {**self._deleting, key: self._tombstone(row, forget=True)},
+                token_removals=self._with_token_revocation(key),
+            )
         elif action == "sharing":
             sharing = values["sharing"]
             if sharing not in _SHARING:
                 raise SpeakerError("invalid")
             updated = {**row, "sharing": sharing}
-            if not self._shared(updated):
+            if self._shared(updated):
+                if not self._shared(row):
+                    self._check_enrollment()
+            else:
                 updated.pop("embedding", None)
         elif action == "music":
             from .music_panel import validate_profile_music
@@ -910,13 +1016,6 @@ class Speakers:
             raise SpeakerError("invalid")
         if action == "sharing":
             await self._save({**self.profiles, key: updated})
-
-    async def _mark_deleted(self, key: str, row: dict, *, forget: bool) -> None:
-        await self._save(
-            {id_: value for id_, value in self.profiles.items() if id_ != key},
-            {**self._deleting, key: self._tombstone(row, forget=forget)},
-            token_removals=self._with_token_revocation(key), confirmed_delete=not forget,
-        )
 
     def _with_token_revocation(self, id_: str) -> frozenset[str]:
         if self.tokens.linked(id_):
@@ -964,20 +1063,25 @@ class Speakers:
                     enrollment = naming
             stations_view.append({
                 "id": id_, "name": row["name"], "available": row["available"],
-                "encrypted": remote.encrypted if remote else row["encrypted"],
+                "encrypted": row["encrypted"] and self._station_errors.get(id_) != "encryption_required",
                 "space": remote.space if remote else None,
                 "error": (self._station_errors.get(id_) or self.dialog.errors.get(id_)
                           or ("unavailable" if not row["available"] else None)),
                 "enrollment": dict(enrollment) if enrollment else None,
             })
         profiles = []
-        for deleting, rows in ((False, self.profiles), (True, self._deleting)):
+        for deleting, rows in (
+            (False, self.profiles), (True, self._deleting), (True, self._voice_deleting),
+        ):
             for key, row in rows.items():
                 copies = {}
                 origin = row["origin"]
+                origin_pending = deleting and (
+                    row.get("forget") or key in self._voice_deleting or key in self._delete_conflicts
+                )
                 for device in dict.fromkeys((*devices, *row["targets"], origin)):
                     if device == origin:
-                        if deleting and row["forget"]:
+                        if origin_pending:
                             copies[device] = self._copy_errors.get((key, device)) or (
                                 "conflict" if key in self._delete_conflicts else "removing"
                             )
@@ -998,13 +1102,12 @@ class Speakers:
                             copies[device] = "incompatible"
                         elif copy and not copy["origin"] and copy["revision"] == row["revision"]:
                             copies[device] = "synced"
-                        elif not remote.encrypted:
-                            copies[device] = "encryption_required"
                         else:
                             copies[device] = "pending"
                 item = {
                     "id": key, **{k: row[k] for k in ("origin", "name", "revision")},
-                    "sharing": row.get("sharing", "never"), "music": dict(row.get("music", {})),
+                    "sharing": "never" if deleting else row["sharing"],
+                    "music": {} if deleting else dict(row["music"]),
                     "linked": not deleting and self.tokens.linked(key), "copies": copies,
                 }
                 if deleting:

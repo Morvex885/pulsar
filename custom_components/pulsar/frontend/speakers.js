@@ -107,6 +107,45 @@ export class SpeakerSetup {
     this.defaultIsUri = hasDefaultUri(this.music);
   }
 
+  get dirty() {
+    if (this.pendingDraft) return true;
+    if (this.path[0]?.key === "add") return !!(this.station || this.name);
+    return !!this.profile && !this.profile.deleting && (this.nameDirty || this.musicDirty);
+  }
+
+  dialogState() {
+    // Только поля черновика. Токен, сессия записи и снимок дома за пределы редактора не выходят.
+    if (this.pendingDraft) return this.pendingDraft;
+    if (!this.selected) return { station: this.station, name: this.name };
+    return {
+      selected: this.selected, nameBase: this.nameBase, rename: this.rename,
+      musicBase: this.musicBase, music: this.music, username: this.username,
+      defaultIsUri: this.defaultIsUri,
+    };
+  }
+
+  restoreDialog() {
+    const draft = this.pendingDraft;
+    this.pendingDraft = null;
+    if (!draft.selected) {
+      this.name = draft.name;
+      this.station = draft.station;
+      this.push("add", "speaker-add");
+      return;
+    }
+    const profile = this.data.profiles.find(({ id }) => id === draft.selected);
+    if (!profile || profile.deleting) return;
+    Object.assign(this, draft);
+    this.push("profile", `speaker-edit-${profile.id}`);
+    if (this.nameDirty) {
+      if (!this.musicDirty) this.resetMusic(profile);
+      this.push("voice", "speaker-voice");
+    } else {
+      this.resetName(profile);
+      this.push("music", "speaker-music");
+    }
+  }
+
   clearPassword() {
     if (this.password) this.password.value = "";
   }
@@ -114,6 +153,10 @@ export class SpeakerSetup {
   install(data, saved) {
     const old = this.profile;
     this.data = data;
+    if (this.pendingDraft) {
+      this.restoreDialog();
+      return;
+    }
     if (!this.selected) return;
     const profile = this.profile;
     if (!profile || profile.deleting || !old || !samePair(old.music, profile.music)) this.clearPassword();
@@ -207,11 +250,14 @@ export class SpeakerSetup {
     return session?.station === station.id && session.session === station.enrollment?.session;
   }
 
-  async confirm(key, vars, label, danger = false) {
+  confirm(key, vars, label, danger = false) {
     if (this.busy || this.panel.dialog) return false;
-    // The panel owns only the confirmation; the profile dialog stays below it.
-    const result = this.panel.confirm(this.t(label), this.t(key, vars), this.t(label),
-      this.t("keep_editing"), danger ? "danger" : "primary");
+    return this.waitForConfirmation(this.panel.confirm(this.t(label), this.t(key, vars), this.t(label),
+      this.t("keep_editing"), danger ? "danger" : "primary"));
+  }
+
+  async waitForConfirmation(result) {
+    // Пока поверх редактора открыто подтверждение, опрос не должен пересоздавать поля.
     this.confirmation = this.panel.dialog;
     const accepted = await result;
     this.confirmation = null;
@@ -244,7 +290,10 @@ export class SpeakerSetup {
     input.maxLength = size;
     input.autocomplete = "off";
     input.disabled = !!this.busy;
-    input.oninput = () => change(input.value);
+    input.oninput = () => {
+      change(input.value);
+      this.panel.changed();
+    };
     return input;
   }
 
@@ -320,7 +369,8 @@ export class SpeakerSetup {
     const choices = stations.filter((station) => usable(station) && !station.enrollment?.active);
     const chosen = choices.some(({ id }) => id === this.station);
     if (!choices.length) {
-      root.append(el("p", this.t("no_recording_stations"), "ui-hint"));
+      const needsKey = stations.some((station) => station.error === "encryption_required");
+      root.append(el("p", this.t(needsKey ? "error_encryption_required" : "no_recording_stations"), "ui-hint"));
       return;
     }
     const options = choices.map(({ id, name }) => [id, name]);
@@ -434,7 +484,8 @@ export class SpeakerSetup {
       this.rename = value;
       save.disabled = unavailable || stale || !value.trim() || value.trim() === name;
     }, 64);
-    const save = this.action("rename", () => this.change("rename", { id, name: this.rename.trim() }),
+    const revision = this.data.revision;
+    const save = this.action("rename", () => this.change("rename", { id, name: this.rename.trim() }, revision),
       unavailable || stale || !this.rename.trim() || this.rename.trim() === name, "rename", "primary");
     rename.disabled = unavailable || this.busy;
     rename.onkeydown = (event) => { if (event.key === "Enter" && !event.isComposing) save.click(); };
@@ -447,7 +498,6 @@ export class SpeakerSetup {
     if (origin?.enrollment && (origin.enrollment.active || this.rerecorded?.id === id &&
         this.follows(this.rerecorded, origin))) root.append(this.activity(origin));
     foot.append(save, this.action("rerecord", async () => {
-      const revision = this.data.revision;
       const body = shared(profile, this.data.share_default) ? "rerecord_shared" : "rerecord_confirm";
       if (await this.confirm(body, { name }, "rerecord")) this.change("rerecord", { id }, revision);
     }, unavailable));
@@ -513,7 +563,8 @@ export class SpeakerSetup {
       this.resetMusic(profile);
       this.panel.render();
     })));
-    foot.append(this.action("save_music", () => this.change("music", { id: profile.id, music: this.music }),
+    const revision = this.data.revision;
+    foot.append(this.action("save_music", () => this.change("music", { id: profile.id, music: this.music }, revision),
       stale || (!!this.music.server && !available), "save-music", "primary"));
   }
 
@@ -632,9 +683,10 @@ export class SpeakerSetup {
     }
   }
 
-  closeDialog() {
-    if (this.busy) return;
-    const opener = this.path[0].opener;
+  async closeDialog() {
+    if (this.busy || this.panel.dialog) return;
+    const { opener } = this.path[0];
+    if (this.dirty && !(await this.waitForConfirmation(this.panel.confirmDiscard()))) return;
     this.dismiss();
     this.error = this.notice = null;
     this.panel.render();
@@ -653,7 +705,7 @@ export class SpeakerSetup {
   }
 
   renderDialog(announcement) {
-    if (this.confirmation?.open) return;
+    if (this.panel.dialog?.open) return;
     const { key } = this.path.at(-1);
     const dialog = this.dialog ??= el("dialog", "", "ui-dialog speaker-dialog");
     const oldBody = dialog.querySelector(".ui-body");
@@ -722,6 +774,7 @@ export class SpeakerSetup {
   }
 
   render(root) {
+    this.panel.changed();
     const stations = this.data?.stations ?? [];
     const recording = stations.filter(({ enrollment }) => enrollment?.active);
     const add = this.action(recording.length ? "open_recording" : "add",

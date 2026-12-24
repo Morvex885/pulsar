@@ -1324,11 +1324,24 @@ async fn speaker_id_exposes_only_the_last_recognized_name_on_supported_stations(
                     .map(|(_, m)| field(m, 2).unwrap().str())
             };
             let mut basic_entities = std::collections::HashSet::new();
-            for supported in [false, true] {
-                let (id, mut cfg) = selftest("now");
+            let dir = TmpDir::new("entity-speaker");
+            let path = dir.path().join("api_key");
+            std::fs::write(&path, KEY_B64).unwrap();
+            for (supported, secured) in [(false, false), (true, false), (true, true)] {
+                let (_, mut cfg) = selftest("now");
                 cfg.has_speaker_id = supported;
-                let (h, mut rx, port) = start_with(id, cfg);
-                let mut p = Peer::connect(port).await;
+                cfg.key_path = secured.then(|| path.clone());
+                let (h, mut rx, port) = start_with(identity(), cfg);
+                let connect = || async {
+                    if secured {
+                        Peer::noise(port, &crate::key::decode_psk(KEY_B64.as_bytes()).unwrap())
+                            .await
+                            .unwrap()
+                    } else {
+                        Peer::connect(port).await
+                    }
+                };
+                let mut p = connect().await;
                 p.hello("HA").await;
                 event(&mut rx).await;
                 h.publish_text_sensor(TextSensorId::Speaker, "Мама");
@@ -1348,7 +1361,7 @@ async fn speaker_id_exposes_only_the_last_recognized_name_on_supported_stations(
                     }
                     assert!(keys.insert(k), "duplicate entity key {k}");
                 }
-                assert_eq!(keys.remove(&key::TEXT_SPEAKER), supported);
+                assert_eq!(keys.remove(&key::TEXT_SPEAKER), secured);
                 if supported {
                     assert_eq!(keys, basic_entities);
                 } else {
@@ -1358,15 +1371,15 @@ async fn speaker_id_exposes_only_the_last_recognized_name_on_supported_stations(
                 p.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
                 assert_eq!(
                     speaker_state(&p.sync().await),
-                    supported.then(|| "Мама".into())
+                    secured.then(|| "Мама".into())
                 );
                 h.publish_text_sensor(TextSensorId::Speaker, "unknown");
                 assert_eq!(
                     speaker_state(&p.sync().await),
-                    supported.then(|| "unknown".into())
+                    secured.then(|| "unknown".into())
                 );
 
-                let mut reconnect = Peer::connect(port).await;
+                let mut reconnect = connect().await;
                 reconnect.hello("HA").await;
                 event(&mut rx).await;
                 reconnect
@@ -1374,7 +1387,7 @@ async fn speaker_id_exposes_only_the_last_recognized_name_on_supported_stations(
                     .await;
                 assert_eq!(
                     speaker_state(&reconnect.sync().await),
-                    supported.then(|| "unknown".into())
+                    secured.then(|| "unknown".into())
                 );
             }
         })

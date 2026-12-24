@@ -44,6 +44,7 @@ pub enum Operation {
     Begin {
         name: String,
         replace_id: Option<String>,
+        replace_revision: Option<u64>,
         session: String,
     },
     SampleOpen {
@@ -117,6 +118,7 @@ struct Shared {
     queued: AtomicUsize,
     populated: AtomicBool,
     active: AtomicU64,
+    stopping: AtomicBool,
 }
 
 // Контроллер может отменить запись даже во время расчёта или подготовки файла.
@@ -164,7 +166,7 @@ enum Cmd {
         ticket: Ticket,
         generation: u64,
         name: String,
-        replace: Option<String>,
+        replace: Option<(String, u64)>,
         gate: Arc<CommitGate>,
     },
     Cancel(u64),
@@ -177,6 +179,16 @@ pub struct SpeakerHandle {
     capturing: bool,
     recording: Option<(u64, Arc<CommitGate>)>,
 }
+impl Drop for SpeakerHandle {
+    fn drop(&mut self) {
+        if let Some((_, gate)) = &self.recording {
+            gate.cancel();
+        }
+        self.shared.stopping.store(true, Relaxed);
+        // Закрытие tx разбудит поток, если в очереди больше нет команд.
+    }
+}
+
 impl SpeakerHandle {
     fn send(&self, c: Cmd) {
         let _ = self.tx.send(c);
@@ -245,7 +257,7 @@ impl SpeakerHandle {
         &mut self,
         ticket: Ticket,
         name: String,
-        replace: Option<String>,
+        replace: Option<(String, u64)>,
         session: String,
     ) -> Result<(String, u64)> {
         if !valid_session(&session) {
@@ -292,15 +304,24 @@ fn valid_session(id: &str) -> bool {
 pub async fn spawn(
     store: PathBuf,
     space: String,
-) -> Result<(SpeakerHandle, UnboundedReceiver<SpeakerEvent>), String> {
+) -> Result<
+    (
+        SpeakerHandle,
+        UnboundedReceiver<SpeakerEvent>,
+        impl Future<Output = ()>,
+    ),
+    String,
+> {
     let (tx, rx) = channel();
     let (ev_tx, ev_rx) = unbounded_channel();
     let (ready, started) = tokio::sync::oneshot::channel();
+    let (done, stopped) = tokio::sync::oneshot::channel::<()>();
     let shared = Arc::<Shared>::default();
     let state = shared.clone();
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("speaker".into())
         .spawn(move || {
+            let _done = done;
             let mut embedder = match Embedder::open_checked() {
                 Ok(e) if e.space == space => e,
                 Ok(_) => {
@@ -323,6 +344,8 @@ pub async fn spawn(
             }
         })
         .map_err(|e| e.to_string())?;
+    // При тайм-ауте запуска не ждём чужой инициализатор: закрытый started не даст
+    // потоку принимать команды, если он вернётся.
     started.await.map_err(|e| e.to_string())??;
     Ok((
         SpeakerHandle {
@@ -333,6 +356,11 @@ pub async fn spawn(
             recording: None,
         },
         ev_rx,
+        async move {
+            let _ = stopped.await;
+            // Регистратор ждёт под общим watchdog; join не блокирует поток акторов.
+            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+        },
     ))
 }
 
@@ -342,7 +370,7 @@ const MAX_ATTEMPTS: u64 = 12;
 struct Recording {
     generation: u64,
     attempt: u64,
-    replace: Option<String>,
+    replace: Option<(String, u64)>,
     voice: Enrollment,
     gate: Arc<CommitGate>,
 }
@@ -361,10 +389,9 @@ impl Recording {
             Some(v) => match self.voice.offer(v) {
                 Offer::Done => {
                     let saved = self.voice.center().is_some_and(|v| {
-                        g.record_if(path, &self.voice.name, self.replace.as_deref(), v, || {
-                            self.gate.finish()
-                        })
-                        .is_ok()
+                        let replace = self.replace.as_ref().map(|(id, rev)| (id.as_str(), *rev));
+                        g.record_if(path, &self.voice.name, replace, v, || self.gate.finish())
+                            .is_ok()
                     });
                     // Ошибка до rename тоже завершает запись, если отмена ещё не принята.
                     if !self.gate.finish() {
@@ -385,11 +412,9 @@ impl Recording {
                     });
                 }
                 Offer::Accepted => {
-                    let similar = self
-                        .voice
-                        .samples
-                        .last()
-                        .is_some_and(|v| g.resembles_other(v, self.replace.as_deref()));
+                    let similar = self.voice.samples.last().is_some_and(|v| {
+                        g.resembles_other(v, self.replace.as_ref().map(|(id, _)| id.as_str()))
+                    });
                     (
                         if similar { N::Similar } else { N::None },
                         EnrollSound::Accepted,
@@ -525,6 +550,9 @@ fn worker(
     };
     publish(&gallery);
     for cmd in rx {
+        if shared.stopping.load(Relaxed) {
+            break;
+        }
         match cmd {
             Cmd::Begin(seq, kind) => {
                 capture = Some(Capture::new(seq, kind));
@@ -632,7 +660,12 @@ fn worker(
                 let result = gallery
                     .as_ref()
                     .map_err(|e| *e)
-                    .and_then(|g| g.validate_start(&name, replace.as_deref()))
+                    .and_then(|g| {
+                        g.validate_start(
+                            &name,
+                            replace.as_ref().map(|(id, rev)| (id.as_str(), *rev)),
+                        )
+                    })
                     .map(|_| {
                         recording = Some(Recording {
                             generation,
@@ -681,6 +714,23 @@ fn worker(
 mod tests {
     use super::*;
     use crate::speaker::gallery;
+    use std::time::Duration;
+
+    const EVENT_LIMIT: Duration = Duration::from_secs(3);
+
+    fn events_with_deadline(
+        mut out: UnboundedReceiver<SpeakerEvent>,
+    ) -> impl FnMut(&str) -> SpeakerEvent {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        move |expected| {
+            rt.block_on(async { tokio::time::timeout(EVENT_LIMIT, out.recv()).await })
+                .unwrap_or_else(|_| panic!("timed out waiting for {expected}"))
+                .unwrap_or_else(|| panic!("worker stopped before {expected}"))
+        }
+    }
 
     const SESSION: &str = "0123456789abcdef0123456789abcdef";
     const TICKET: Ticket = Ticket {
@@ -756,9 +806,14 @@ mod tests {
         )
     }
 
-    fn begin_test(h: &mut SpeakerHandle, rx: &Receiver<Cmd>, replace: Option<String>) -> Recording {
+    fn begin_test(
+        h: &mut SpeakerHandle,
+        rx: &Receiver<Cmd>,
+        id: String,
+        revision: u64,
+    ) -> Recording {
         let (_, generation) = h
-            .enroll(TICKET, "A".into(), replace, SESSION.into())
+            .enroll(TICKET, "A".into(), Some((id, revision)), SESSION.into())
             .unwrap();
         let Cmd::Enroll {
             gate,
@@ -794,7 +849,7 @@ mod tests {
 
         for cancel_first in [true, false] {
             let (mut handle, rx) = handle();
-            let mut r = begin_test(&mut handle, &rx, Some(id.clone()));
+            let mut r = begin_test(&mut handle, &rx, id.clone(), 1);
             for samples in 1..=4 {
                 let view = r.sample(&mut g, &path, Some(vec![1.; 512])).unwrap();
                 assert_eq!(view.active, Some(("A".into(), samples)));
@@ -838,7 +893,7 @@ mod tests {
 
         for success in [false, true] {
             let (mut h, rx) = handle();
-            let mut r = begin_test(&mut h, &rx, Some(id.clone()));
+            let mut r = begin_test(&mut h, &rx, id.clone(), 1);
             for i in [1, 2, 2, 2, 1, 2, 2, 1, 2, 1, 1] {
                 let result = r.sample(&mut g, &path, Some(sample(i))).unwrap();
                 assert!(result.active.is_some());
@@ -1098,69 +1153,139 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    enum Interruption {
+        Abort,
+        Overflow,
+        Shutdown,
+    }
+
     #[test]
     fn abort_during_fifth_embedding_leaves_the_existing_profile_on_disk() {
+        interrupted_replacement(Interruption::Abort);
+    }
+
+    #[test]
+    fn queue_overflow_on_fifth_sample_leaves_the_existing_profile_on_disk() {
+        interrupted_replacement(Interruption::Overflow);
+    }
+
+    #[test]
+    fn shutdown_during_fifth_embedding_leaves_the_existing_profile_on_disk() {
+        interrupted_replacement(Interruption::Shutdown);
+    }
+
+    fn interrupted_replacement(interruption: Interruption) {
         let dir = std::env::temp_dir().join(gallery::new_id().unwrap());
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("speakers.conf");
         let mut g = Gallery::load(&path, "space").unwrap();
         let mut embedding = vec![0.; 512];
         embedding[0] = 1.;
-        g.record_if(&path, "A", None, embedding, || true).unwrap();
+        g.record_if(&path, "A", None, embedding.clone(), || true)
+            .unwrap();
+        let id = g.identify(&embedding, 0.75).unwrap().id;
+        g.record_if(&path, "A", Some((&id, 1)), embedding, || true)
+            .unwrap();
         let prior = std::fs::read(&path).unwrap();
         let page = g.status(0).unwrap();
-        let id = page["profiles"][0]["id"].as_str().unwrap();
         std::thread::scope(|scope| {
             let (mut h, rx) = handle();
             let shared = h.shared.clone();
-            let (events, mut out) = unbounded_channel();
+            let (events, out) = unbounded_channel();
+            let mut next = events_with_deadline(out);
             let (entered, wait_for_embedding) = channel();
-            let (release, wait_for_cancel) = channel();
+            let (release, wait_for_release) = channel();
             let path = &path;
+            let block_on = if matches!(interruption, Interruption::Overflow) {
+                6
+            } else {
+                5
+            };
             scope.spawn(move || {
                 worker(path, rx, &events, Ok(g), &shared, |pcm, _| {
-                    if pcm[0] == 5 {
+                    if pcm[0] == block_on {
                         entered.send(()).unwrap();
-                        let _ = wait_for_cancel.recv();
+                        wait_for_release.recv_timeout(EVENT_LIMIT).ok()?;
                     }
                     let mut embedding = vec![0.; 512];
                     embedding[1] = 1.;
                     Some((embedding, 40))
                 });
             });
-            assert!(matches!(out.blocking_recv(), Some(SpeakerEvent::Gallery)));
+            assert!(matches!(next("Gallery"), SpeakerEvent::Gallery));
+            let (_, stale) = h
+                .enroll(TICKET, "A".into(), Some((id.clone(), 1)), SESSION.into())
+                .unwrap();
+            assert!(matches!(
+                next("Started for stale revision"),
+                SpeakerEvent::Started { generation, result: Err("stale"), .. }
+                    if generation == stale
+            ));
             let (_, generation) = h
-                .enroll(TICKET, "A".into(), Some(id.into()), SESSION.into())
+                .enroll(TICKET, "A".into(), Some((id.clone(), 2)), SESSION.into())
                 .unwrap();
             assert!(matches!(
-                out.blocking_recv(),
-                Some(SpeakerEvent::Started { result: Ok(_), .. })
+                next("Started for current revision"),
+                SpeakerEvent::Started { result: Ok(_), .. }
             ));
-            for attempt in 1..=5 {
+            for attempt in 1..=4 {
                 let seq = h.begin(Some((generation, attempt)));
-                h.audio(&[i16::try_from(attempt).unwrap(); 10_000]);
+                h.audio(&[1; 10_000]);
                 h.finish_sample(seq, true);
-                if attempt != 5 {
-                    assert!(matches!(
-                        out.blocking_recv(),
-                        Some(SpeakerEvent::Sample { attempt: current, .. }) if current == attempt
-                    ));
-                }
+                assert!(
+                    matches!(
+                        next(&format!("Sample {attempt}")),
+                        SpeakerEvent::Sample { attempt: current, .. } if current == attempt
+                    ),
+                    "expected Sample {attempt}"
+                );
             }
-            wait_for_embedding
-                .recv_timeout(std::time::Duration::from_secs(3))
-                .unwrap();
-            assert!(h.cancel(generation));
-            release.send(()).unwrap();
+            if matches!(interruption, Interruption::Overflow) {
+                // Пока поток занят проверкой, обе порции пятого образца попадают в одну очередь.
+                h.begin_verification();
+                h.audio(&[6; 10_000]);
+                h.end();
+                wait_for_embedding.recv_timeout(EVENT_LIMIT).unwrap();
+                let seq = h.begin(Some((generation, 5)));
+                h.audio(&[5; 10_000]);
+                h.audio(&[5; 7_000]);
+                h.finish_sample(seq, true);
+                release.send(()).unwrap();
+                assert!(matches!(
+                    next("SampleOverflow for attempt 5"),
+                    SpeakerEvent::SampleOverflow { generation: current, attempt: 5 }
+                        if current == generation
+                ));
+                assert!(h.cancel(generation));
+            } else {
+                let seq = h.begin(Some((generation, 5)));
+                h.audio(&[5; 10_000]);
+                h.finish_sample(seq, true);
+                wait_for_embedding.recv_timeout(EVENT_LIMIT).unwrap();
+                if matches!(interruption, Interruption::Shutdown) {
+                    // Не начинать накопившуюся запись после закрытия handle.
+                    h.request(
+                        TICKET,
+                        Operation::Forget {
+                            id: id.clone(),
+                            revision: 2,
+                        },
+                    );
+                    drop(h);
+                    release.send(()).unwrap();
+                    return;
+                }
+                assert!(h.cancel(generation));
+                release.send(()).unwrap();
+            }
             h.request(TICKET, Operation::Status { offset: 0 });
-            assert!(matches!(
-                out.blocking_recv(),
-                Some(SpeakerEvent::Reply(_, Ok(after))) if after == page
-            ));
+            assert!(
+                matches!(next("unchanged status"), SpeakerEvent::Reply(_, Ok(after)) if after == page)
+            );
         });
         assert_eq!(std::fs::read(&path).unwrap(), prior);
         let disk = Gallery::load(&path, "space").unwrap();
-        assert!(disk.export(id, 1).is_ok());
+        assert!(disk.export(&id, 2).is_ok());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1177,7 +1302,7 @@ mod tests {
         let id = page["profiles"][0]["id"].as_str().unwrap();
 
         let (mut h, rx) = handle();
-        let mut r = begin_test(&mut h, &rx, Some(id.into()));
+        let mut r = begin_test(&mut h, &rx, id.into(), 1);
         for _ in 0..4 {
             r.sample(&mut g, &path, Some(vec![1.; 512])).unwrap();
         }

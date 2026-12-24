@@ -41,6 +41,13 @@ class RatingStation:
     satellite_id: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _Playback:
+    uri: str
+    queue_id: str | None
+    item_id: str | None
+
+
 def timestamp(state):
     if state is None or state.attributes.get("restored"):
         return None
@@ -86,12 +93,12 @@ class Ratings:
             target = next((row for row in stations if row.event == state.entity_id), None)
             if target is None:
                 return
-            uri = self.playing_uri(target)
+            playback = self._playing(target)
             self.busy = True
             self.until = now + DEDUP_SECONDS
             self.entry.async_create_background_task(
                 self.hass,
-                self.handle(stations, target, binding, uri, event.context),
+                self.handle(stations, target, binding, playback, event.context),
                 f"Pulsar like from {state.entity_id}",
             )
 
@@ -150,13 +157,13 @@ class Ratings:
         )
         track()
 
-    async def handle(self, stations, target, binding, uri, context):
+    async def handle(self, stations, target, binding, playback, context):
         try:
             liked = False
-            if uri and self.music.current():
+            if playback and self.music.current():
                 with suppress(HomeAssistantError, TimeoutError):
                     async with asyncio.timeout(10):
-                        liked = await self.favorite(stations, target, binding, uri, context)
+                        liked = await self.favorite(stations, target, binding, playback, context)
             source = entity_id(self.hass, binding)
             if not source or not self.music.current():
                 return
@@ -182,11 +189,10 @@ class Ratings:
             return False
         stations = self.music.rating_stations()
         target = next((row for row in stations if row.satellite_id == satellite), None)
-        uri = self.playing_uri(target)
+        playback = self._playing(target)
         self.busy = True
         self.until = monotonic() + DEDUP_SECONDS
         try:
-            # Сначала фиксируем плеер и URI, но запрос личности не ждёт очереди MA.
             profile = await current_profile(self.hass, satellite, device, context)
             speakers = self.entry.runtime_data.get("speakers")
             if (
@@ -194,14 +200,15 @@ class Ratings:
                 or not speakers or not speakers.allows(profile_id, device, satellite)
             ):
                 return None
-            if not target or not uri:
+            if not playback:
                 return False
             liked = False
             with suppress(HomeAssistantError, TimeoutError):
                 async with asyncio.timeout(10):
                     if await self.can_control(target, context):
                         liked = await self.favorite(
-                            stations, target, None, uri, context, profile_id=profile_id, speaker_device=device
+                            stations, target, None, playback, context,
+                            profile_id=profile_id, speaker_device=device,
                         )
             if target in self.music.rating_stations():
                 await self.result(target, liked, context)
@@ -217,9 +224,24 @@ class Ratings:
         user = await self.hass.auth.async_get_user(context.user_id)
         return bool(user and user.is_active and user.permissions.check_entity(target.player, POLICY_CONTROL))
 
-    def playing_uri(self, row):
+    def _playing(self, row):
         player = self.music.state(row.player) if row and row.player else None
-        return player.attributes.get("media_content_id") if player and player.state == "playing" else None
+        if not player or player.state != "playing":
+            return None
+        attrs = player.attributes
+        if not (uri := attrs.get("media_content_id")):
+            return None
+        queue_id = attrs.get("active_queue")
+        item_id = attrs.get("queue_item_id")
+        if not item_id and queue_id:
+            # HA публикует active_queue, но не её позицию. Берём позицию из
+            # того же кэша клиента MA, которым пользуется плеер HA, без RPC.
+            mass = loaded_mass(self.hass, row.config_entry)
+            queues = getattr(mass, "player_queues", None)
+            if queues is not None and (queue := queues.get(queue_id)) and queue.current_item:
+                item_id = queue.current_item.queue_item_id
+        # Без позиции ближайшая точка привязки — первый ответ MA, не команда.
+        return _Playback(uri, queue_id, item_id)
 
     async def result(self, target, liked, context):
         await self.feedback(
@@ -270,18 +292,28 @@ class Ratings:
             None,
         )
 
-    async def favorite(self, stations, target, binding, uri, context, *, profile_id=None, speaker_device=None):
+    async def favorite(self, stations, target, binding, playback, context, *, profile_id=None, speaker_device=None):
         from music_assistant_client.exceptions import MusicAssistantClientException
         from music_assistant_models.errors import MusicAssistantError
 
-        if not self.music.current() or self.playing_uri(target) != uri:
+        uri, active_queue = playback.uri, playback.queue_id
+
+        def still_playing(item_id):
+            current = self._playing(target)
+            return (
+                current is not None and current.uri == uri and current.queue_id == active_queue
+                and (not item_id or not current.item_id or current.item_id == item_id)
+            )
+
+        if not self.music.current() or not still_playing(playback.item_id):
             return False
-        active_queue = self.music.state(target.player).attributes.get("active_queue")
         queue = await self.music.queue(target.player, context)
         if (
             self.queue_uri(queue) != uri
             or not (initial := self.queue_identity(target, queue))
+            or (playback.item_id and initial[2] != playback.item_id)
             or (active_queue and (queue_id := queue.get("queue_id")) and active_queue != queue_id)
+            or not still_playing(initial[2])
         ):
             return False
         leader = self.leader(stations, initial)
@@ -300,8 +332,7 @@ class Ratings:
         def fresh():
             if (
                 not self.music.current()
-                or self.playing_uri(target) != uri
-                or self.music.state(target.player).attributes.get("active_queue") != active_queue
+                or not still_playing(initial[2])
                 or loaded_mass(self.hass, server) is not mass
                 or (binding is not None and entity_id(self.hass, binding) != target.event)
             ):

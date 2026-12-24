@@ -799,8 +799,6 @@ impl Controller {
                     Some(ev) => self.on_api(ev),
                     None => self.rx.api = None,
                 },
-                // «Стоп» на границе сигнала нужен до Done: открытие
-                // микрофона сбрасывает поколение уже распознанных команд.
                 ev = recv(&mut self.rx.frontend) => match ev {
                     Some(ev) => self.on_frontend(ev),
                     None => self.rx.frontend = None,
@@ -843,6 +841,8 @@ impl Controller {
                 },
             }
         };
+        // Не даём воркеру зафиксировать последний образец во время сброса настроек.
+        drop(self.speaker.take());
         if let Some(id) = self.install_id {
             let mut installed = false;
             if let Some(rx) = &mut self.rx.updater {

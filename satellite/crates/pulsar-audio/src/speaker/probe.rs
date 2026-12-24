@@ -5,6 +5,13 @@ use std::path::Path;
 
 const CONFIG: &str = "/system/vendor/quasar/bio_lingware/features_config.json";
 
+pulsar_core::messages! {
+    bad_output {
+        Ru => "некорректный результат модели ECAPA",
+        En => "invalid ECAPA output"
+    }
+}
+
 #[must_use]
 pub fn files_present() -> bool {
     [BODY, HEAD, CONFIG, ffi::TFLITE]
@@ -75,7 +82,7 @@ impl Embedder {
         }
         let mut output = vec![0.; gallery::EMBEDDING_DIM];
         model.head.run(&[1, 40, 128], &hidden, &mut output)?;
-        gallery::normalized(output).ok_or("invalid ECAPA output")?;
+        gallery::normalized(output).ok_or_else(|| bad_output(pulsar_core::i18n::language()))?;
         Ok(model)
     }
 }

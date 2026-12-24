@@ -13,6 +13,18 @@ pulsar_core::messages! {
         Ru => "не WAV-файл",
         En => "not a WAV file"
     }
+    riff_size {
+        Ru => "неверный размер RIFF",
+        En => "invalid RIFF size"
+    }
+    chunk_size {
+        Ru => "неверный размер блока RIFF",
+        En => "invalid RIFF chunk size"
+    }
+    pcm_format {
+        Ru => "нужен PCM, моно, s16le, 16000 Гц",
+        En => "expected PCM mono s16le 16000 Hz"
+    }
     missing_data {
         Ru => "нет блока data",
         En => "no data chunk"
@@ -34,7 +46,7 @@ fn read_wav(path: &str) -> Result<Vec<i16>, String> {
         return Err(format!("{path}: {}", bad_wav(language())));
     }
     if u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize != b.len() - 8 {
-        return Err(format!("{path}: RIFF size"));
+        return Err(format!("{path}: {}", riff_size(language())));
     }
     let mut fmt = false;
     let mut at = 12;
@@ -44,14 +56,14 @@ fn read_wav(path: &str) -> Result<Vec<i16>, String> {
         let end = body
             .checked_add(size)
             .filter(|&x| x <= b.len())
-            .ok_or("RIFF chunk size")?;
+            .ok_or_else(|| format!("{path}: {}", chunk_size(language())))?;
         if &b[at..at + 4] == b"fmt " {
             fmt = size >= 16
                 && b[body..body + 16] == [1, 0, 1, 0, 128, 62, 0, 0, 0, 125, 0, 0, 2, 0, 16, 0];
         }
         if &b[at..at + 4] == b"data" {
             if !fmt || !size.is_multiple_of(2) {
-                return Err(format!("{path}: PCM mono s16le 16000 Hz"));
+                return Err(format!("{path}: {}", pcm_format(language())));
             }
             let (samples, _) = b[body..end].as_chunks::<2>();
             return Ok(samples.iter().map(|&c| i16::from_le_bytes(c)).collect());

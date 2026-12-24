@@ -47,9 +47,11 @@ pub(super) async fn start(
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let space = check(Command::new(exe).arg("--speaker-check"), LIMIT).await?;
-    timeout(LIMIT, speaker::spawn(store, space))
+    let (handle, events, join) = timeout(LIMIT, speaker::spawn(store, space))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+    pulsar_core::actors::spawn_actor("speaker", join);
+    Ok((handle, events))
 }
 
 #[tokio::test]

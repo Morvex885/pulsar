@@ -67,6 +67,7 @@ class PulsarPanel extends HTMLElement {
         entry: this.entryId, revision: this.revision, user: this.hass.user.id,
         view: this.view, draft: this.draft,
         musicDialog: this.musicSetup?.dialogState(),
+        speakerDialog: this.speakers?.dialogState(),
       });
     }
   }
@@ -142,7 +143,7 @@ class PulsarPanel extends HTMLElement {
     return this.frame?.view ?? "home";
   }
   get dirty() {
-    return this.draft != null && this.baseline !== JSON.stringify(this.draft);
+    return this.speakers?.dirty ?? (this.draft != null && this.baseline !== JSON.stringify(this.draft));
   }
   changed() {
     this.discarded = false;
@@ -283,8 +284,11 @@ class PulsarPanel extends HTMLElement {
     dialog.showModal();
     return result;
   }
-  confirmDiscard() {
-    return this.confirm(this.t("discard_title"), this.t("discard_body"), this.t("discard"));
+  async confirmDiscard() {
+    const confirmed = await this.confirm(this.t("discard_title"), this.t("discard_body"), this.t("discard"));
+    // Опрос мог обновить профили, пока подтверждение закрывало редактор.
+    if (!confirmed && this.isConnected && this.speakers) this.render();
+    return confirmed;
   }
   async leave() {
     if (this.saving || this.returning || this.popPrompt) return false;
@@ -390,6 +394,7 @@ class PulsarPanel extends HTMLElement {
     drafts.delete(this.hass.connection);
     this.draft = saved.draft;
     if (this.musicSetup && saved.musicDialog) Object.assign(this.musicSetup, saved.musicDialog);
+    if (this.speakers) this.speakers.pendingDraft = saved.speakerDialog;
     this.changed();
   }
   profileAgents(agents) {
@@ -417,6 +422,7 @@ class PulsarPanel extends HTMLElement {
         return;
       case "speakers":
         this.speakers = new SpeakerSetup(this);
+        this.restoreDraft();
         this.speakers.load();
         return;
       case "voice":

@@ -63,6 +63,7 @@ async def harness(hass, monkeypatch):
     registry = SimpleNamespace(
         hass=hass, entry=entry, share_default=False, available=True, supported=lambda _: True,
         allows=lambda key, device, satellite: device == _DEVICE,
+        sharing_for_enrollment=AsyncMock(side_effect=lambda: registry.share_default),
         refresh=AsyncMock(),
     )
     connection = Connection()
@@ -557,7 +558,11 @@ async def test_panel_invalid_name_does_not_open_question(harness, name):
 async def test_panel_needs_idle_and_rerecord_needs_name(hass, harness):
     hass.states.async_set(_SATELLITE, "processing")
     with pytest.raises(SpeakerError, match="invalid"):
-        await harness.dialog.begin(_DEVICE, " ", "profile")
+        await harness.dialog.begin(_DEVICE, " ", replace_id="profile", replace_revision=3)
+    with pytest.raises(SpeakerError, match="invalid"):
+        await harness.dialog.begin(_DEVICE, "Eva", replace_id="profile")
+    with pytest.raises(SpeakerError, match="invalid"):
+        await harness.dialog.begin(_DEVICE, "Eva", replace_revision=3)
     with pytest.raises(SpeakerError, match="busy"):
         await harness.dialog.begin(_DEVICE)
     assert not harness.log
@@ -602,11 +607,11 @@ async def test_panel_sample_waits_for_playback_and_never_repeats_attempt(harness
 
     h.sample_playback.side_effect = play
     h.answers.extend({"sentence": "different recognized words"} for _ in range(6))
-    await h.dialog.begin(_DEVICE, " Eva ", "profile")
+    await h.dialog.begin(_DEVICE, " Eva ", replace_id="profile", replace_revision=3)
     job = h.dialog._jobs[_DEVICE].task
     async with asyncio.timeout(2):
         await h.question_announced.wait()
-        h.begin.assert_awaited_once_with(name="Eva", replace_id="profile", session=_SESSION)
+        h.begin.assert_awaited_once_with(name="Eva", replace_id="profile", replace_revision=3, session=_SESSION)
         h.sample_result.assert_not_awaited()
         release.set()
         await job
@@ -685,7 +690,7 @@ async def test_attempt_limit_explained_without_requesting_another_sample(harness
         enrollment(13, 0, active=False, note="limit"),
     ])
     h.answers.append({"sentence": "fourth phrase"})
-    await h.dialog.begin(_DEVICE, "Eva", "profile")
+    await h.dialog.begin(_DEVICE, "Eva", replace_id="profile", replace_revision=3)
     async with asyncio.timeout(2):
         await h.dialog._jobs[_DEVICE].task
     assert [call.kwargs["attempt"] for call in h.sample_open.await_args_list] == [12]
@@ -750,7 +755,7 @@ async def test_panel_cancel_after_replacement_commit_reports_saved_and_keeps_fin
     saved = enrollment(6, 5, active=False, note="saved")
     h.statuses.extend([saved, saved])
     h.cancel.side_effect = SpeakerError("stale")
-    await h.dialog.begin(_DEVICE, "Eva", replace_id="ef" * 16)
+    await h.dialog.begin(_DEVICE, "Eva", replace_id="ef" * 16, replace_revision=7)
     task = h.dialog._jobs[_DEVICE].task
     async with asyncio.timeout(2):
         await h.announced.wait()
@@ -759,7 +764,7 @@ async def test_panel_cancel_after_replacement_commit_reports_saved_and_keeps_fin
         assert not task.done()
         release.set()
         await task
-    h.begin.assert_awaited_once_with(name="Eva", replace_id="ef" * 16, session=_SESSION)
+    h.begin.assert_awaited_once_with(name="Eva", replace_id="ef" * 16, replace_revision=7, session=_SESSION)
     assert h.log[-2:] == [
         ("announce", speaker_dialog.PACKS["en"].SPEAKER_REPLIES["saved"]),
         ("cancel", {"session": _SESSION}),
@@ -795,7 +800,7 @@ async def test_lost_sample_result_is_not_retried_or_announced_as_saved(harness, 
     h.registry.refresh.side_effect = refresh
     async with asyncio.timeout(2):
         async with lock:
-            await h.dialog.begin(_DEVICE, "Eva", "profile")
+            await h.dialog.begin(_DEVICE, "Eva", replace_id="profile", replace_revision=3)
             await h.dialog._jobs[_DEVICE].task
             assert not refreshed.is_set()
         if last:
@@ -1121,7 +1126,7 @@ async def test_fifth_stt_stop_never_submits_sample(hass, harness, native_questio
     hass.config.language = language
     h.statuses.extend(enrollment(n, n - 1, f"Phrase {n}") for n in range(1, 6))
     async with asyncio.timeout(2):
-        await h.dialog.begin(_DEVICE, "Eva", "profile")
+        await h.dialog.begin(_DEVICE, "Eva", replace_id="profile", replace_revision=3)
         job = h.dialog._jobs[_DEVICE].task
         for n in range(1, 5):
             await _answer_next(satellite, f"Recognition {n}")

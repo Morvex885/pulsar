@@ -309,6 +309,13 @@ async def test_speaker_token_errors_and_voice_status_do_not_expose_private_data(
     }
     initial = await result(client, f"{DOMAIN}/speaker_status", entry_id=entry.entry_id)
     assert initial["profiles"][0]["name"] == "Eva"
+    logger = logging.getLogger("homeassistant.components.websocket_api.http.connection")
+    frame = json.dumps(initial, separators=(",", ":")).encode()
+    logger.error("%s queue full (%s): %s", "test", 42, frame)
+    logger.debug("Already closed: %s", frame)
+    assert "test queue full (42): [pulsar/speaker_status]" in caplog.text
+    assert "Already closed: [pulsar/speaker_status]" in caplog.text
+    assert "Eva" not in caplog.text
     assert "embedding" not in json.dumps(initial)
     assert initial["profiles"][0]["linked"] is False
 

@@ -8,6 +8,30 @@ use std::ptr::NonNull;
 use std::sync::LazyLock;
 
 use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_NOW, Symbol};
+use pulsar_core::i18n::language;
+
+pulsar_core::messages! {
+    load_error(path: &std::path::Display<'_>) {
+        Ru => "не удалось загрузить {path}",
+        En => "cannot load {path}"
+    }
+    resolver_error {
+        Ru => "нет обработчика операций TFLite",
+        En => "no TFLite op resolver"
+    }
+    interpreter_error(path: &std::path::Display<'_>) {
+        Ru => "не удалось создать интерпретатор для {path}",
+        En => "no interpreter for {path}"
+    }
+    shape_error(shape: &[i32]) {
+        Ru => "ожидался тензор float32 {shape:?}",
+        En => "expected float32 {shape:?}"
+    }
+    status_error(step: &str, status: c_int) {
+        Ru => "{step}: код {status}",
+        En => "{step}: status {status}"
+    }
+}
 
 pub(super) const TFLITE: &str = "/system/vendor/quasar/libs/libtflite.so";
 // "custom-opresolver-tag" в конфиге модели. В этой сборке библиотеки у TfLiteInterpreterCreate
@@ -99,13 +123,13 @@ impl Interp {
         let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
         // SAFETY: c_path — строка с NUL, живёт весь вызов.
         let model = NonNull::new(unsafe { (api.model_create)(c_path.as_ptr()) })
-            .ok_or_else(|| format!("cannot load {}", path.display()))?;
+            .ok_or_else(|| load_error(language(), &path.display()).to_string())?;
         // SAFETY: тег — статическая строка с NUL.
         let Some(resolver) = NonNull::new(unsafe { (api.resolver_create)(RESOLVER_TAG.as_ptr()) })
         else {
             // SAFETY: создан выше, удаляется один раз.
             unsafe { (api.model_delete)(model.as_ptr()) };
-            return Err("no TFLite op resolver".into());
+            return Err(resolver_error(language()).into());
         };
         // SAFETY: без предусловий; null проверяется ниже.
         let opts = unsafe { (api.opts_create)() };
@@ -127,7 +151,7 @@ impl Interp {
                 (api.resolver_delete)(resolver.as_ptr());
                 (api.model_delete)(model.as_ptr());
             }
-            return Err(format!("no interpreter for {}", path.display()));
+            return Err(interpreter_error(language(), &path.display()).to_string());
         };
         Ok(Interp {
             api,
@@ -157,7 +181,7 @@ impl Interp {
                         .zip(shape)
                         .any(|(i, &d)| (self.api.dim)(tensor, i) != d)
                 {
-                    return Err(format!("expected float32 {shape:?}"));
+                    return Err(shape_error(language(), shape).to_string());
                 }
             }
             Ok(())
@@ -166,7 +190,7 @@ impl Interp {
             if status == 0 {
                 Ok(())
             } else {
-                Err(format!("{step}: status {status}"))
+                Err(status_error(language(), step, status).to_string())
             }
         };
         // SAFETY: it жив; dims и буферы живут весь вызов, их длины в байтах переданы вместе с

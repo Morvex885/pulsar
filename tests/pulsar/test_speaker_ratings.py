@@ -1,15 +1,20 @@
 """Маршрутизация сердечек и приватное хранение токенов Music Assistant."""
 
 import logging
+import socket
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 import music_assistant_client
+from music_assistant_client.exceptions import CannotConnect, ConnectionClosed
 from music_assistant_models.errors import AuthenticationFailed
 import pytest
 from homeassistant.components.conversation import ConversationInput
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context
+from homeassistant.helpers.aiohttp_client import HomeAssistantTCPConnector
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.pulsar import ratings
@@ -109,6 +114,8 @@ async def rig(hass, monkeypatch):
 
     async def read_queue(player, context):
         assert any(row.player == player for row in stations)
+        if hook := hooks.get("before_queue"):
+            await hook()
         return active["queue"]
 
     async def feedback_call(domain, service, context, **data):
@@ -130,7 +137,7 @@ async def rig(hass, monkeypatch):
         await tokens.replace(profile or name, music, binding)
 
     async def short_like():
-        await rater.handle(stations, station, EVENT, URI, context)
+        await rater.handle(stations, station, EVENT, rater._playing(station), context)
 
     yield SimpleNamespace(
         tokens=tokens, profiles=profiles, bind=bind, short_like=short_like, mass=mass,
@@ -169,6 +176,81 @@ async def test_token_rejected_before_connecting_to_unsupported_server(rig, versi
     assert not rig.connections
 
 
+@pytest.mark.parametrize("case", ["matching", "redirect", "different_server"])
+async def test_private_ma_local_hostname_checks_server_before_auth(hass, monkeypatch, socket_enabled, case):
+    async def resolve(_connector, host):
+        assert host == "music-assistant-addon"
+        return [{
+            "hostname": host, "host": "127.0.0.1", "port": 0,
+            "family": socket.AF_INET, "proto": socket.IPPROTO_TCP, "flags": 0,
+        }]
+
+    monkeypatch.setattr(HomeAssistantTCPConnector, "async_resolve_host", resolve)
+    auth_frames = []
+    redirects = []
+
+    async def ws(request):
+        if case == "redirect":
+            raise web.HTTPFound("/other")
+        connection = web.WebSocketResponse()
+        await connection.prepare(request)
+        await connection.send_json({
+            "server_id": "test", "server_version": "2.11.0", "schema_version": 133,
+            "min_supported_schema_version": 28,
+        })
+        if case == "different_server":
+            message = await connection.receive()
+            if message.type == web.WSMsgType.TEXT:
+                auth_frames.append(message.data)
+            await connection.close()
+            return connection
+        frame = await connection.receive_json()
+        auth_frames.append((frame["command"], frame["args"]))
+        await connection.send_json({"message_id": frame["message_id"], "result": True})
+        await connection.close()
+        return connection
+
+    async def other(request):
+        redirects.append(request.path)
+        return web.Response()
+
+    app = web.Application()
+    app.router.add_get("/ws", ws)
+    app.router.add_get("/other", other)
+    async with TestServer(app) as server:
+        url = str(server.make_url("/").with_host("music-assistant-addon"))
+        tokens = SpeakerTokens(hass)
+        if case == "redirect":
+            with pytest.raises(CannotConnect, match="Music Assistant redirect"):
+                async with tokens._connect(url, "fixture-secret", "test"):
+                    pytest.fail("Редирект не должен доходить до авторизации")
+            assert not redirects and not auth_frames
+        elif case == "different_server":
+            with pytest.raises(AuthenticationFailed, match="Unexpected Music Assistant server"):
+                async with tokens._connect(url, "fixture-secret", "original"):
+                    pytest.fail("Другому серверу нельзя передавать токен")
+            assert not auth_frames
+        else:
+            async with tokens._connect(url, "fixture-secret", "test") as client:
+                assert client.server_info.server_id == "test"
+                with pytest.raises(ConnectionClosed):
+                    await client.connection.receive_message()
+            assert auth_frames == [("auth", {"token": "fixture-secret"})]
+
+
+async def test_private_ma_requires_tls_for_public_dns_result(hass, monkeypatch, socket_enabled):
+    async def resolve(_connector, host):
+        return [{
+            "hostname": host, "host": "192.0.2.1", "port": 0,
+            "family": socket.AF_INET, "proto": socket.IPPROTO_TCP, "flags": 0,
+        }]
+
+    monkeypatch.setattr(HomeAssistantTCPConnector, "async_resolve_host", resolve)
+    with pytest.raises(CannotConnect, match="requires TLS outside private networks"):
+        async with SpeakerTokens(hass)._connect("http://ma.example.invalid", "fixture-secret", "test"):
+            pytest.fail("На внешнем адресе открытый WebSocket недопустим")
+
+
 @pytest.mark.parametrize(
     ("owner", "selected"), [("eva-uid", "eva-uid"), (None, "ha-uid"), ("ha-uid", "ha-uid"),
                             ("unlinked-uid", None)],
@@ -183,6 +265,29 @@ async def test_short_like_uses_only_verified_queue_account(rig, owner, selected)
     else:
         assert not rig.writes
         assert rig.feedback == [("led", {"effect": "", "color": "#FFAA00", "seconds": 2})]
+
+
+@pytest.mark.parametrize("view", ["cache", "attribute"])
+async def test_short_like_does_not_switch_accounts_before_first_queue_reply(hass, rig, view):
+    await rig.bind("eva")
+    rig.active["queue"] = queue(owner="ha-uid")
+    if view == "cache":
+        rig.mass.player_queues = {"station": SimpleNamespace(
+            current_item=SimpleNamespace(queue_item_id="first"),
+        )}
+    else:
+        hass.states.async_set(PLAYER, "playing", {
+            "media_content_id": URI, "active_queue": "station", "queue_item_id": "first",
+        })
+
+    async def switch():
+        rig.active["queue"] = queue("next", "eva-uid")
+
+    rig.hooks["before_queue"] = switch
+    await rig.short_like()
+
+    assert not rig.writes
+    assert rig.feedback == [("led", {"effect": "", "color": "#FFAA00", "seconds": 2})]
 
 
 @pytest.mark.parametrize(

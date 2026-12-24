@@ -1,14 +1,20 @@
 """Токены личных аккаунтов MA не входят в реестр профилей или его снимки."""
 
 import asyncio
+import errno
 import logging
+import socket
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
+from ipaddress import IPv6Address, ip_address, ip_network
 
+from aiohttp import ClientError, ClientSession, TCPConnector
+from aiohttp.abc import AbstractResolver
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from packaging.version import InvalidVersion, Version
+from yarl import URL
 
 from .music import MA
 from .speaker_api import SpeakerError
@@ -16,6 +22,83 @@ from .speaker_api import SpeakerError
 MIN_VERSION = Version("2.11.0")
 MIN_SCHEMA = 101
 _PRIVATE_MA_TRACE = ContextVar("pulsar_private_ma_trace", default=False)
+_TRUSTED_MA_NETWORKS = tuple(
+    ip_network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
+)
+
+
+class _MAResolver(AbstractResolver):
+    def __init__(self, connector):
+        self._connector = connector
+
+    async def resolve(self, host, port=0, family=socket.AF_UNSPEC):
+        records = await self._connector.async_resolve_host(host)
+        return [
+            dict(record, port=port) for record in records
+            if family in (socket.AF_UNSPEC, record["family"])
+        ]
+
+    async def close(self):
+        # Резолвером (включая mDNS и DNS Supervisor) владеет HA.
+        pass
+
+
+def _private_ma_socket(addr_info):
+    family, kind, proto, _, addr = addr_info
+    ip = ip_address(addr[0])
+    if isinstance(ip, IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    # Проверяем адрес именно этого соединения, а не отдельный ответ DNS:
+    # имя MA, в том числе имя приложения Supervisor, не доказывает локальность.
+    if not ip.is_loopback and not any(ip in network for network in _TRUSTED_MA_NETWORKS):
+        raise OSError(errno.EACCES, "Music Assistant requires TLS outside private networks")
+    return socket.socket(family, kind, proto)
+
+
+class _PrivateWebSocket:
+    def __init__(self, session):
+        self._session = session
+
+    def ws_connect(self, url, **kwargs):
+        # Личный запрос ограничен 10 с. Heartbeat MA через 55 с не нужен,
+        # а aiohttp может запланировать его заново при получении ответа на CLOSE.
+        kwargs["heartbeat"] = None
+        kwargs["max_msg_size"] = 4 * 1024 * 1024
+        return self._session.ws_connect(url, **kwargs)
+
+
+@asynccontextmanager
+async def _private_ma_session(hass, url):
+    try:
+        base = URL(url)
+        scheme = {"http": "ws", "https": "wss", "ws": "ws", "wss": "wss"}.get(base.scheme)
+        if not scheme or base.user is not None or base.query_string or base.fragment:
+            raise ValueError
+        origin = base.with_scheme(scheme).origin()
+    except ValueError:
+        raise SpeakerError("unavailable") from None
+
+    async def check_handshake(request, handler):
+        # MA 1.8.1 меняет "http" во всей строке, а aiohttp.ws_connect
+        # по умолчанию следует редиректам. Не доверяем ни одному новому адресу.
+        if request.url.origin() != origin or (scheme == "wss" and request.ssl is not True):
+            raise ClientError("Unexpected Music Assistant transport")
+        response = await handler(request)
+        if 300 <= response.status < 400:
+            response.close()
+            raise ClientError("Unexpected Music Assistant redirect")
+        return response
+
+    ha_connector = async_get_clientsession(hass).connector
+    local = scheme == "ws"
+    connector = (
+        TCPConnector(resolver=_MAResolver(ha_connector), socket_factory=_private_ma_socket)
+        if local else ha_connector
+    )
+    async with ClientSession(
+        connector=connector, connector_owner=local, middlewares=(check_handshake,),
+    ) as session:
+        yield _PrivateWebSocket(session)
 
 
 def loaded_mass(hass, entry_id):
@@ -149,7 +232,7 @@ class SpeakerTokens:
             raise SpeakerError("invalid")
         server_id, url = mass.server_info.server_id, mass.server_url
         try:
-            async with asyncio.timeout(10), self._connect(url, token) as client:
+            async with asyncio.timeout(10), self._connect(url, token, server_id) as client:
                 if not supports_personal(client) or client.server_info.server_id != server_id:
                     raise SpeakerError("invalid")
                 user = await client.auth.get_current_user()
@@ -191,8 +274,19 @@ class SpeakerTokens:
         )
 
     @asynccontextmanager
-    async def _connect(self, url, token):
+    async def _connect(self, url, token, server_id):
         from music_assistant_client import MusicAssistantClient
+        from music_assistant_client.exceptions import CannotConnect
+
+        class BoundClient(MusicAssistantClient):
+            async def send_command(self, command, *args, **kwargs):
+                # MA объявляет server_id до auth внутри __aenter__. По прежнему URL
+                # уже мог запуститься другой экземпляр: не отдаём ему токен.
+                if command == "auth" and (
+                    not supports_personal(self) or self.server_info.server_id != server_id
+                ):
+                    raise CannotConnect("Unexpected Music Assistant server")
+                return await super().send_command(command, *args, **kwargs)
 
         # Клиент 1.8.1 выводит полный auth-кадр в DEBUG. Не меняем уровни логгеров
         # HA и отключаем трассировку кадров только у этого приватного запроса.
@@ -201,26 +295,27 @@ class SpeakerTokens:
         def keep_other_traces(record):
             return record.levelno != logging.DEBUG or not _PRIVATE_MA_TRACE.get()
 
-        client = MusicAssistantClient(url, async_get_clientsession(self.hass), token=token)
-        logger.addFilter(keep_other_traces)
-        marker = _PRIVATE_MA_TRACE.set(True)
-        entered = False
-        try:
-            async with client:
-                entered = True
-                yield client
-        finally:
+        async with _private_ma_session(self.hass, url) as session:
+            client = BoundClient(url, session, token=token)
+            logger.addFilter(keep_other_traces)
+            marker = _PRIVATE_MA_TRACE.set(True)
+            entered = False
             try:
-                # __aexit__ не вызывается при ошибке или таймауте в __aenter__.
-                if not entered:
-                    await client.disconnect()
+                async with client:
+                    entered = True
+                    yield client
             finally:
-                _PRIVATE_MA_TRACE.reset(marker)
-                logger.removeFilter(keep_other_traces)
+                try:
+                    # __aexit__ не вызывается при ошибке или таймауте в __aenter__.
+                    if not entered:
+                        await client.disconnect()
+                finally:
+                    _PRIVATE_MA_TRACE.reset(marker)
+                    logger.removeFilter(keep_other_traces)
 
     @asynccontextmanager
     async def verified_client(self, account):
-        async with self._connect(account.server_url, account.token) as client:
+        async with self._connect(account.server_url, account.token, account.server_id) as client:
             if not supports_personal(client) or client.server_info.server_id != account.server_id:
                 raise SpeakerError("unavailable")
             user = await client.auth.get_current_user()

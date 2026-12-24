@@ -13,6 +13,18 @@ fn start_speaker(
     (h, events, port)
 }
 
+fn provisioned_key(dir: &TmpDir) -> PathBuf {
+    let path = dir.path().join("api_key");
+    std::fs::write(&path, format!("{KEY_B64}\n")).unwrap();
+    path
+}
+
+async fn secured_peer(port: u16) -> Peer {
+    Peer::noise(port, &crate::key::decode_psk(KEY_B64.as_bytes()).unwrap())
+        .await
+        .unwrap()
+}
+
 fn request(call: u32, payload: &[u8]) -> Writer {
     let mut arg = Writer::new();
     arg.bytes(4, payload, true);
@@ -35,7 +47,6 @@ async fn error(p: &mut Peer, call: u32, code: &str) {
 async fn accepted(
     events: &mut UnboundedReceiver<ApiEvent>,
     call: u32,
-    protected: bool,
     expected_payload: &[u8],
 ) -> u64 {
     let ApiEvent::SpeakerRequest {
@@ -48,7 +59,7 @@ async fn accepted(
         panic!("expected speaker request");
     };
     assert_eq!(call_id, call);
-    assert_eq!(encrypted, protected);
+    assert!(encrypted);
     assert_eq!(payload.as_bytes(), expected_payload);
     client
 }
@@ -57,9 +68,10 @@ async fn accepted(
 async fn speaker_calls_follow_voice_events_and_replies_stay_with_the_owner_epoch() {
     local()
         .run_until(async {
-            let (h, mut rx, port) = start_speaker(true, None);
-            let mut a = Peer::connect(port).await;
-            let mut b = Peer::connect(port).await;
+            let dir = TmpDir::new("speaker-rpc-owner");
+            let (h, mut rx, port) = start_speaker(true, Some(provisioned_key(&dir)));
+            let mut a = secured_peer(port).await;
+            let mut b = secured_peer(port).await;
             a.hello("Assist A").await;
             b.hello("Assist B").await;
             event(&mut rx).await;
@@ -84,7 +96,7 @@ async fn speaker_calls_follow_voice_events_and_replies_stay_with_the_owner_epoch
                     ..
                 }
             ));
-            let a_id = accepted(&mut rx, 1, false, payload).await;
+            let a_id = accepted(&mut rx, 1, payload).await;
             a.send(42, &current).await;
             assert!(a.sync().await.is_empty());
             assert!(rx.try_recv().is_err());
@@ -114,7 +126,7 @@ async fn speaker_calls_follow_voice_events_and_replies_stay_with_the_owner_epoch
                 assert!(b.sync().await.is_empty());
                 assert!(rx.try_recv().is_err());
                 a.send(42, &request(call, payload)).await;
-                assert_eq!(accepted(&mut rx, call, false, payload).await, a_id);
+                assert_eq!(accepted(&mut rx, call, payload).await, a_id);
             }
             b.subscribe_voice(true).await;
             assert_eq!(event(&mut rx).await, ApiEvent::VoiceSubscribed(false));
@@ -125,7 +137,7 @@ async fn speaker_calls_follow_voice_events_and_replies_stay_with_the_owner_epoch
             assert!(b.sync().await.is_empty());
             for (call, payload) in operations {
                 b.send(42, &request(call, payload)).await;
-                let b_id = accepted(&mut rx, call, false, payload).await;
+                let b_id = accepted(&mut rx, call, payload).await;
                 assert_ne!(b_id, a_id);
                 h.speaker_reply(b_id, call, Ok(b"{}".to_vec()));
                 let reply = b.expect(131).await;
@@ -140,11 +152,11 @@ async fn speaker_calls_follow_voice_events_and_replies_stay_with_the_owner_epoch
             h.speaker_reply(a_id, 3, Ok(b"{}".to_vec()));
             assert!(a.sync().await.is_empty());
             a.send(42, &request(4, payload)).await;
-            assert_eq!(accepted(&mut rx, 4, false, payload).await, a_id);
+            assert_eq!(accepted(&mut rx, 4, payload).await, a_id);
             h.speaker_reply(a_id, 4, Err("stale".into()));
             error(&mut a, 4, "stale").await;
             a.send(42, &request(5, sample)).await;
-            assert_eq!(accepted(&mut rx, 5, false, sample).await, a_id);
+            assert_eq!(accepted(&mut rx, 5, sample).await, a_id);
             h.speaker_reply(a_id, 5, Err("cancelled".into()));
             error(&mut a, 5, "cancelled").await;
         })
@@ -156,8 +168,9 @@ async fn speaker_question_marker_and_interruption_preserve_the_announcement_prot
     local()
         .run_until(async {
             const TOKEN: &str = "0123456789abcdef0123456789abcdef";
-            let (h, mut rx, port) = start_speaker(true, None);
-            let mut p = Peer::connect(port).await;
+            let dir = TmpDir::new("speaker-rpc-question");
+            let (h, mut rx, port) = start_speaker(true, Some(provisioned_key(&dir)));
+            let mut p = secured_peer(port).await;
             p.hello("HA").await;
             event(&mut rx).await;
             p.subscribe_voice(true).await;
@@ -166,14 +179,14 @@ async fn speaker_question_marker_and_interruption_preserve_the_announcement_prot
             for (call, op) in [(1, "question_open"), (2, "question_cancel")] {
                 let payload = format!(r#"{{"op":"{op}","token":"{TOKEN}"}}"#);
                 p.send(42, &request(call, payload.as_bytes())).await;
-                let id = accepted(&mut rx, call, false, payload.as_bytes()).await;
+                let id = accepted(&mut rx, call, payload.as_bytes()).await;
                 h.speaker_reply(id, call, Ok(b"{}".to_vec()));
                 assert!(field(&p.expect(131).await, 2).unwrap().boolean());
             }
 
             let payload = format!(r#"{{"op":"question_open","token":"{TOKEN}"}}"#);
             p.send(42, &request(3, payload.as_bytes())).await;
-            let id = accepted(&mut rx, 3, false, payload.as_bytes()).await;
+            let id = accepted(&mut rx, 3, payload.as_bytes()).await;
             h.speaker_reply(id, 3, Ok(b"{}".to_vec()));
             assert!(field(&p.expect(131).await, 2).unwrap().boolean());
             h.speaker_question_interrupted(id, TOKEN.into());
@@ -226,8 +239,10 @@ async fn speaker_question_marker_and_interruption_preserve_the_announcement_prot
 async fn speaker_rpc_rejects_bad_envelopes_payloads_and_unsupported_stations() {
     local()
         .run_until(async {
-            let (h, mut rx, port) = start_speaker(true, None);
-            let mut p = Peer::connect(port).await;
+            let dir = TmpDir::new("speaker-rpc-payloads");
+            let key_path = provisioned_key(&dir);
+            let (h, mut rx, port) = start_speaker(true, Some(key_path.clone()));
+            let mut p = secured_peer(port).await;
             p.hello("HA").await;
             event(&mut rx).await;
             p.subscribe_voice(true).await;
@@ -289,6 +304,22 @@ async fn speaker_rpc_rejects_bad_envelopes_payloads_and_unsupported_stations() {
                 (18, &br#"{"op":"verify_open"}"#[..]),
                 (19, &br#"{"op":"verify_result","token":1}"#[..]),
                 (20, &br#"{"op":"status"}"#[..]),
+                (
+                    21,
+                    &br#"{"op":"begin","name":"Anna","session":"s","replace_id":"p"}"#[..],
+                ),
+                (
+                    22,
+                    &br#"{"op":"begin","name":"Anna","session":"s","replace_revision":1}"#[..],
+                ),
+                (
+                    23,
+                    &br#"{"op":"begin","name":"Anna","session":"s","replace_id":"p","replace_revision":0}"#[..],
+                ),
+                (
+                    24,
+                    &br#"{"op":"begin","name":"Anna","session":"s","replace_id":"p","replace_revision":true}"#[..],
+                ),
             ] {
                 p.send(42, &request(call, invalid)).await;
                 error(&mut p, call, "invalid").await;
@@ -296,12 +327,16 @@ async fn speaker_rpc_rejects_bad_envelopes_payloads_and_unsupported_stations() {
             assert!(rx.try_recv().is_err());
             let begin = r#"{"op":"begin","name":"Мама","session":"s"}"#.as_bytes();
             p.send(42, &request(17, begin)).await;
-            let client = accepted(&mut rx, 17, false, begin).await;
+            let client = accepted(&mut rx, 17, begin).await;
             h.speaker_reply(client, 17, Ok(large));
             error(&mut p, 17, "invalid").await;
 
-            let (_h, mut rx, port) = start_speaker(false, None);
-            let mut p = Peer::connect(port).await;
+            let replace = br#"{"op":"begin","name":"Anna","session":"s","replace_id":"p","replace_revision":1}"#;
+            p.send(42, &request(25, replace)).await;
+            assert_eq!(accepted(&mut rx, 25, replace).await, client);
+
+            let (_h, mut rx, port) = start_speaker(false, Some(key_path));
+            let mut p = secured_peer(port).await;
             p.hello("HA").await;
             event(&mut rx).await;
             p.subscribe_voice(true).await;
@@ -314,11 +349,13 @@ async fn speaker_rpc_rejects_bad_envelopes_payloads_and_unsupported_stations() {
 }
 
 #[tokio::test]
-async fn speaker_transfers_require_a_provisioned_noise_key() {
+async fn speaker_rpc_requires_a_provisioned_noise_key() {
     local()
         .run_until(async {
             let export = br#"{"op":"export","id":"example","revision":1}"#;
             let import = br#"{"op":"import","embedding":[0.25,0.75]}"#;
+            let status = br#"{"op":"status","offset":0}"#;
+            let forget = br#"{"op":"forget","id":"example","revision":1}"#;
             let dir = TmpDir::new("speaker-rpc");
             let key_path = dir.path().join("api_key");
             let (_h, mut rx, port) = start_speaker(true, Some(key_path.clone()));
@@ -330,30 +367,38 @@ async fn speaker_transfers_require_a_provisioned_noise_key() {
                 p.subscribe_voice(true).await;
                 p.sync().await;
                 while rx.try_recv().is_ok() {}
-                for (call, payload) in [(1, export.as_slice()), (2, import.as_slice())] {
+                for (call, payload) in [
+                    (1, export.as_slice()),
+                    (2, import.as_slice()),
+                    (3, status.as_slice()),
+                    (4, forget.as_slice()),
+                ] {
                     p.send(42, &request(call, payload)).await;
                     error(p, call, "encryption_required").await;
                 }
                 assert!(rx.try_recv().is_err());
+                assert!(p.sync().await.is_empty());
             }
 
-            std::fs::write(&key_path, format!("{KEY_B64}\n")).unwrap();
-            let (h, mut rx, port) = start_speaker(true, Some(key_path));
-            let psk = std::array::from_fn(|i| i as u8);
-            let mut secured = Peer::noise(port, &psk).await.unwrap();
+            let (h, mut rx, port) = start_speaker(true, Some(provisioned_key(&dir)));
+            let mut secured = secured_peer(port).await;
             secured.hello("HA").await;
             event(&mut rx).await;
             secured.subscribe_voice(true).await;
             assert_eq!(event(&mut rx).await, ApiEvent::VoiceSubscribed(true));
             secured.send(42, &request(1, export)).await;
-            let client = accepted(&mut rx, 1, true, export).await;
+            let client = accepted(&mut rx, 1, export).await;
             let vector = br#"{"embedding":[0.25,0.75]}"#;
             h.speaker_reply(client, 1, Ok(vector.to_vec()));
             let reply = secured.expect(131).await;
             assert!(field(&reply, 2).unwrap().boolean());
             assert_eq!(field(&reply, 4).unwrap().data, vector);
             secured.send(42, &request(2, import)).await;
-            assert_eq!(accepted(&mut rx, 2, true, import).await, client);
+            assert_eq!(accepted(&mut rx, 2, import).await, client);
+            secured.send(42, &request(3, status)).await;
+            assert_eq!(accepted(&mut rx, 3, status).await, client);
+            secured.send(42, &request(4, forget)).await;
+            assert_eq!(accepted(&mut rx, 4, forget).await, client);
         })
         .await;
 }

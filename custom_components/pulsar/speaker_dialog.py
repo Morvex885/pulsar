@@ -200,6 +200,8 @@ class Dialog:
         )
         if match is None:
             return unavailable
+        if match[1]["available"] and not match[1]["encrypted"]:
+            return replies["encryption_required"]
         try:
             job = self._reserve(*match, context, language)
         except SpeakerError as err:
@@ -280,6 +282,10 @@ class Dialog:
                 unsubscribe()
             self._release(job)
 
+    @property
+    def active(self) -> bool:
+        return bool(self._jobs)
+
     def naming(self, station: str) -> dict | None:
         job = self._jobs.get(station)
         if not job or not job.naming or not self._live() or not self._same_connection(job):
@@ -289,16 +295,22 @@ class Dialog:
             "note": "naming", "prompt": None, "attempt": 1,
         }
 
-    async def begin(self, station: str, name: str | None = None, replace_id: str | None = None) -> None:
+    async def begin(
+        self, station: str, name: str | None = None, *, replace_id: str | None = None,
+        replace_revision: int | None = None,
+    ) -> None:
         name = _optional_name(name)
-        if name is None and replace_id is not None:
-            raise SpeakerError("invalid")
+        replacement = None
+        if replace_id is not None or replace_revision is not None:
+            if name is None or replace_id is None or not _integer(replace_revision, 1):
+                raise SpeakerError("invalid")
+            replacement = (replace_id, replace_revision)
         if (target := stations(self.hass).get(station)) is None:
             raise SpeakerError("unavailable")
         job = self._reserve(station, target, Context(), language_code(self.hass.config.language))
         started = asyncio.get_running_loop().create_future()
         job.task = self.entry.async_create_background_task(
-            self.hass, self._run(job, name, replace_id, started), "pulsar_panel_enrollment"
+            self.hass, self._run(job, name, replacement, started), "pulsar_panel_enrollment"
         )
         try:
             error = await asyncio.shield(started)
@@ -755,7 +767,8 @@ class Dialog:
         if _STOP_ANSWER.fullmatch(_answer_words(answer)):
             return None
         name = _spoken_name(answer, replies["name_prefix"])
-        sharing = self.registry.share_default
+        # Начатая до диалога запись настроек дома могла ещё не завершиться.
+        sharing = await self.registry.sharing_for_enrollment()
         answers = [{"id": key, "sentences": [replies[key]]} for key in ("yes", "no")]
         for key in ("confirm_name", "confirm_retry"):
             question = replies[key].format(name=name)
@@ -775,14 +788,14 @@ class Dialog:
                 return None
         return None
 
-    async def _begin(self, job: _Job, name: str, replace_id: str | None) -> None:
+    async def _begin(self, job: _Job, name: str, replacement: tuple[str, int] | None) -> None:
         self._idle(job)
         # Станция может принять begin, даже если HA не получил ответ.
         job.begin_sent = True
         job.needs_cancel = True
         fields = {"session": job.session, "name": name}
-        if replace_id is not None:
-            fields["replace_id"] = replace_id
+        if replacement is not None:
+            fields["replace_id"], fields["replace_revision"] = replacement
         if (await self._rpc(job, "begin", **fields)).get("session") != job.session:
             raise SpeakerError("stale")
 
@@ -857,7 +870,7 @@ class Dialog:
         await self._cleanup(job)
         await self._refresh_uncertain(job)
 
-    async def _run(self, job: _Job, name: str | None = None, replace_id: str | None = None,
+    async def _run(self, job: _Job, name: str | None = None, replacement: tuple[str, int] | None = None,
                    started: asyncio.Future | None = None, *, voice: bool = False) -> None:
         saved = False
         ask_name = name is None
@@ -883,7 +896,7 @@ class Dialog:
                     return
             if not self.registry.available:
                 raise SpeakerError("unavailable")
-            await self._begin(job, name, replace_id)
+            await self._begin(job, name, replacement)
             if started is not None and not started.done():
                 started.set_result(None)
             outcome = await self._drive(job)

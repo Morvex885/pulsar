@@ -22,6 +22,7 @@ enum Op {
         name: String,
         session: String,
         replace_id: Option<String>,
+        replace_revision: Option<u64>,
     },
     SampleOpen {
         token: String,
@@ -49,12 +50,6 @@ enum Op {
     VerifyResult {
         token: String,
     },
-}
-
-impl Op {
-    fn needs_encryption(&self) -> bool {
-        matches!(self, Self::Export | Self::Import)
-    }
 }
 
 fn argument(bytes: &[u8]) -> Option<&str> {
@@ -109,7 +104,7 @@ impl Server {
     pub(super) fn on_speaker_request(&mut self, id: u64, r: Reader<'_>) {
         let Some(owner) = self
             .voice_owner()
-            .filter(|c| c.id == id && c.read_end.is_none())
+            .filter(|c| c.id == id && c.read_end.is_none() && !c.close_after_flush)
         else {
             return;
         };
@@ -119,8 +114,11 @@ impl Server {
         if owner.speaker_calls.iter().any(|&(call, _)| call == call_id) {
             return;
         }
-        let encrypted = self.key.has_key && owner.proto == Proto::Noise;
         let result = (|| {
+            // До установки ключа Noise может работать с общеизвестным нулевым PSK.
+            if !self.key.has_key || owner.proto != Proto::Noise {
+                return Err("encryption_required");
+            }
             if !self.cfg.has_speaker_id {
                 return Err("unsupported");
             }
@@ -128,8 +126,15 @@ impl Server {
                 .filter(|s| s.trim_start().starts_with('{'))
                 .ok_or("invalid")?;
             let op: Op = serde_json::from_str(payload).map_err(|_| "invalid")?;
-            if op.needs_encryption() && !encrypted {
-                return Err("encryption_required");
+            if let Op::Begin {
+                replace_id,
+                replace_revision,
+                ..
+            } = op
+                && (replace_id.is_some() != replace_revision.is_some()
+                    || replace_revision == Some(0))
+            {
+                return Err("invalid");
             }
             if owner.speaker_calls.len() >= MAX_CALLS {
                 return Err("busy");
@@ -145,7 +150,7 @@ impl Server {
                 self.emit(ApiEvent::SpeakerRequest {
                     client: id,
                     call_id,
-                    encrypted,
+                    encrypted: true,
                     payload: payload.to_owned(),
                 });
             }
@@ -188,7 +193,14 @@ impl Server {
     }
 
     pub(super) fn speaker_question_interrupted(&mut self, id: u64, token: &str) {
-        if self.voice_client() == Some(id) {
+        if self.key.has_key
+            && self.voice_owner().is_some_and(|c| {
+                c.id == id
+                    && c.proto == Proto::Noise
+                    && c.read_end.is_none()
+                    && !c.close_after_flush
+            })
+        {
             // call_id=0 зарезервирован для уведомления, а не ответа на запрос.
             // AnnounceFinished здесь мог бы завершить другое объявление HA.
             let message = format!("pulsar:speaker-question-cancelled:{token}");

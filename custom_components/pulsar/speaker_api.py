@@ -1,5 +1,6 @@
 """Приватные запросы через существующее соединение ESPHome."""
 
+from base64 import b64decode
 import json
 import logging
 import re
@@ -60,7 +61,15 @@ def _enrollment(value) -> dict | None:
 
 
 def _encrypted(entry, client) -> bool:
-    return bool((key := client.noise_psk) and entry.data.get("noise_psk") == key)
+    key = client.noise_psk
+    if not isinstance(key, str) or entry.data.get("noise_psk") != key:
+        return False
+    try:
+        # Нулевой PSK используется для подключения до установки ключа.
+        decoded = b64decode(key, validate=True)
+    except ValueError:
+        return False
+    return len(decoded) == 32 and any(decoded)
 
 
 def _station(hass: HomeAssistant, items: list[er.RegistryEntry]) -> dict | None:
@@ -115,21 +124,32 @@ def stations(hass: HomeAssistant) -> dict[str, dict]:
 
 
 def _private_packet(record: logging.LogRecord) -> bool:
-    # aioesphomeapi в debug журналирует protobuf целиком. Ответ может прийти
-    # и после timeout, поэтому скрываем экспорт по полю контракта, не по waiter.
+    # Ответ может прийти после timeout. Определяем приватные данные по форме
+    # ответа, чтобы не скрывать ответы на обычные ESPHome-сервисы.
     if not isinstance(record.args, tuple) or len(record.args) < 3:
         return True
     kind, packet = record.args[1], record.args[-1]
     if kind == "ExecuteServiceRequest":
         key = packet.get("key") if isinstance(packet, dict) else packet.key
         return key != _SERVICE_KEY
-    if kind == "ExecuteServiceResponse":
-        # На Windows MessageToDict представляет bytes как base64.
-        return (
-            "responseData" not in packet if isinstance(packet, dict)
-            else b'"embedding"' not in packet.response_data
-        )
-    return True
+    if kind != "ExecuteServiceResponse":
+        return True
+    try:
+        if isinstance(packet, dict):
+            # На Windows MessageToDict представляет bytes как base64.
+            data = b64decode(packet.get("responseData", ""), validate=True)
+        else:
+            data = packet.response_data
+        if not data:
+            return True
+        payload = json.loads(data)
+    except (ValueError, RecursionError):
+        return True
+    return not isinstance(payload, dict) or not (
+        "embedding" in payload
+        or ("profiles" in payload and "generation" in payload)
+        or ("profile_id" in payload and "seq" in payload and "name" in payload)
+    )
 
 
 def _private_frame(record: logging.LogRecord) -> bool:
@@ -170,9 +190,9 @@ async def request(runtime, op: str, **fields) -> dict:
 
     if (entry := loaded_entry()) is None:
         raise SpeakerError("unavailable")
-    transfer = op in ("export", "import")
-    if transfer and not _encrypted(entry, client):
+    if not _encrypted(entry, client):
         raise SpeakerError("encryption_required")
+    psk = client.noise_psk
 
     try:
         payload = json.dumps({"op": op, **fields}, allow_nan=False, separators=(",", ":"))
@@ -204,7 +224,10 @@ async def request(runtime, op: str, **fields) -> dict:
     finally:
         unsubscribe()
 
-    if disconnected or loaded_entry() is not entry or (transfer and not _encrypted(entry, client)):
+    if (
+        disconnected or loaded_entry() is not entry
+        or entry.data.get("noise_psk") != psk or client.noise_psk != psk
+    ):
         raise SpeakerError("stale")
     if response is None:
         raise SpeakerError("unavailable")

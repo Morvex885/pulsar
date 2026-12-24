@@ -63,6 +63,7 @@ SPEAKER_REPLIES = {
     "unknown": "I couldn't recognize your voice.",
     "unavailable": "Voice recording isn't available on this speaker.",
     "unsupported": "This speaker doesn't support voice recording.",
+    "encryption_required": "Set up ESPHome encryption to use voice profiles.",
     "busy": "This speaker is busy. Please try again later.",
     "conflict": "That name is already in use. Choose another name, or re-record from the profile panel.",
     "invalid": "That name isn't valid. Use one to thirty-two characters.",

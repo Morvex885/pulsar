@@ -47,8 +47,8 @@ async def house(hass, hass_storage, monkeypatch):
     auth = SimpleNamespace(hook=None, calls=[])
 
     @asynccontextmanager
-    async def connect(_tokens, url, token):
-        assert url == mass.server_url
+    async def connect(_tokens, url, token, server_id):
+        assert url == mass.server_url and server_id == info.server_id
         auth.calls.append(token)
 
         async def identify():
@@ -75,7 +75,7 @@ async def house(hass, hass_storage, monkeypatch):
         return entry.runtime_data["speakers"]
 
     yield SimpleNamespace(registry=registry, gallery=gallery, music=music, mass=mass, auth=auth,
-                          storage=hass_storage, reload=reload)
+                          storage=hass_storage, reload=reload, station=devices["home"])
     ma.mock_state(hass, ConfigEntryState.NOT_LOADED)
 
 
@@ -145,15 +145,16 @@ async def test_confirmed_deletion_revokes_token_before_disk_recovers(house, monk
     match = {"name": "Eva", "profile_id": _ID, "revision": 1}
     original = speakers.request
 
-    async def request(runtime, op, **fields):
-        result = await original(runtime, op, **fields)
-        if lost_reply and op == "forget":
-            raise SpeakerError("unavailable")
-        return result
-
     with monkeypatch.context() as patch:
+        async def request(runtime, op, **fields):
+            result = await original(runtime, op, **fields)
+            if op == "forget":
+                _reject_writes(patch, registry._store, _REGISTRY)
+                if lost_reply:
+                    raise SpeakerError("unavailable")
+            return result
+
         patch.setattr(speakers, "request", request)
-        _reject_writes(patch, registry._store, _REGISTRY)
         with pytest.raises(SpeakerError, match="unavailable" if lost_reply else "storage"):
             await registry.delete_by_voice(registry.revision, "home", match, lambda: None)
         await registry.hass.async_block_till_done(wait_background_tasks=True)
@@ -164,6 +165,44 @@ async def test_confirmed_deletion_revokes_token_before_disk_recovers(house, monk
     await registry.refresh()
     assert not house.storage[_TOKENS]["data"]
     assert not (await house.reload()).profiles
+
+
+@pytest.mark.parametrize("new_revision", [False, True])
+async def test_lost_forget_reply_hides_token_until_source_confirms_survival(house, monkeypatch, new_revision):
+    registry = house.registry
+    original = speakers.request
+    match = {"name": "Eva", "profile_id": _ID, "revision": 1}
+    before = deepcopy(house.storage[_TOKENS])
+    forgets = 0
+
+    async def request(runtime, op, **fields):
+        nonlocal forgets
+        if op == "forget":
+            forgets += 1
+            house.station["available"] = False
+            raise SpeakerError("unavailable")
+        return await original(runtime, op, **fields)
+
+    monkeypatch.setattr(speakers, "request", request)
+    with pytest.raises(SpeakerError, match="unavailable"):
+        await registry.delete_by_voice(registry.revision, "home", match, lambda: None)
+    registry = await house.reload()
+    pending = (await registry.status())["profiles"][0]
+    assert pending["deleting"] and not pending["music"] and not pending["linked"]
+    assert not registry.allows(_ID, "home", None)
+    assert not registry.tokens.linked(_ID)
+    assert registry.tokens.profile_for_user(house.mass, "eva-uid") is None
+    assert house.storage[_TOKENS] == before
+
+    if new_revision:
+        house.gallery[_ID]["revision"] += 1
+    house.station["available"] = True
+    restored = (await registry.status())["profiles"][0]
+    assert restored["linked"] and restored["music"] == house.music
+    assert restored["revision"] == (2 if new_revision else 1)
+    assert registry.tokens.for_profile(_ID, house.music, house.music["server"], house.mass).token == _OLD
+    assert house.storage[_TOKENS] == before
+    assert forgets == 1
 
 
 async def test_voice_deletion_removes_personal_music_and_persisted_token(house):

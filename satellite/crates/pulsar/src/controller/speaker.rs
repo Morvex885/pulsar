@@ -431,8 +431,16 @@ impl Controller {
             Operation::Begin {
                 name,
                 replace_id,
+                replace_revision,
                 session,
-            } => self.begin_enrollment(t, name, replace_id, session),
+            } => {
+                let replace = match (replace_id, replace_revision) {
+                    (None, None) => None,
+                    (Some(id), Some(revision)) if revision > 0 => Some((id, revision)),
+                    _ => return self.reply(t, Err("invalid")),
+                };
+                self.begin_enrollment(t, name, replace, session);
+            }
             Operation::Cancel { session } => {
                 if !self.recording.owns(t.client, &session) || !self.try_cancel_enrollment(false) {
                     return self.reply(t, Err("stale"));
@@ -484,7 +492,7 @@ impl Controller {
         &mut self,
         t: Ticket,
         name: String,
-        replace: Option<String>,
+        replace: Option<(String, u64)>,
         session: String,
     ) {
         if self.enroll_active
