@@ -76,6 +76,22 @@ export class SpeakerSetup {
     const title = el("label", this.t(label), "editor-label");
     title.htmlFor = control.id = `speaker-field-${suffix}`;
     wrapper.append(title, control);
+    control.removeAttribute("aria-invalid");
+    control.removeAttribute("aria-describedby");
+    if (this.invalidField === control.id) {
+      const message = el("p", this.t(`error_${this.error}`), "editor-error");
+      message.id = `${control.id}-error`;
+      message.setAttribute("role", "alert");
+      control.setAttribute("aria-invalid", "true");
+      control.setAttribute("aria-describedby", message.id);
+      wrapper.append(message);
+      wrapper.addEventListener("input", () => {
+        this.invalidField = this.error = null;
+        control.removeAttribute("aria-invalid");
+        control.removeAttribute("aria-describedby");
+        message.remove();
+      }, { once: true });
+    }
     return wrapper;
   }
 
@@ -205,7 +221,7 @@ export class SpeakerSetup {
     const opener = this.panel.shadowRoot.activeElement?.id;
     const frame = this.path.at(-1);
     this.busy = true;
-    this.error = this.notice = null;
+    this.error = this.notice = this.invalidField = null;
     this.panel.render();
     try {
       const data = await this.panel.request(command, { ...fields, revision });
@@ -218,11 +234,16 @@ export class SpeakerSetup {
       if (!this.active || token !== this.epoch) return;
       this.error = command === "speaker_token" && error.code === "invalid" ? "token_invalid" :
         error.code || "unavailable";
+      if (this.error === "token_invalid" && fields.token) this.invalidField = "speaker-field-token";
+      if (this.error === "invalid" && fields.values?.name) {
+        if (fields.action === "begin") this.invalidField = "speaker-field-name";
+        if (fields.action === "rename") this.invalidField = "speaker-field-rename";
+      }
     } finally {
       if (this.active && token === this.epoch) {
         this.busy = false;
-        if (opener && this.path.at(-1) === frame) {
-          this.restore = { opener, scroll: this.dialog?.querySelector(".ui-body").scrollTop };
+        if ((this.invalidField || opener) && this.path.at(-1) === frame) {
+          this.restore = { opener: this.invalidField || opener, scroll: this.dialog?.querySelector(".ui-body").scrollTop };
         }
         this.panel.render();
         if (["conflict", "stale"].includes(this.error)) this.load();
@@ -492,6 +513,7 @@ export class SpeakerSetup {
     root.append(this.field("name", rename, "rename"));
     if (stale) root.append(el("p", this.t("error_stale"), "editor-warning"), actions(this.action("reset", () => {
       this.resetName(profile);
+      this.invalidField = this.error = null;
       this.panel.render();
     })));
     if (!usable(origin)) root.append(el("p", this.stationStatus(origin), "ui-hint"));
@@ -651,7 +673,7 @@ export class SpeakerSetup {
 
   push(key, opener) {
     this.path.push({ key, opener, scroll: this.dialog?.querySelector(".ui-body")?.scrollTop ?? 0 });
-    this.error = this.notice = null;
+    this.error = this.notice = this.invalidField = null;
   }
 
   open(key, opener) {
@@ -663,7 +685,7 @@ export class SpeakerSetup {
     const frame = this.path.pop();
     if (frame.key === "playlist") this.picker.close();
     if (frame.key === "likes") this.clearPassword();
-    this.error = this.notice = null;
+    this.error = this.notice = this.invalidField = null;
     this.restore = frame;
     if (render) this.panel.render();
   }
@@ -688,13 +710,13 @@ export class SpeakerSetup {
     const { opener } = this.path[0];
     if (this.dirty && !(await this.waitForConfirmation(this.panel.confirmDiscard()))) return;
     this.dismiss();
-    this.error = this.notice = null;
+    this.error = this.notice = this.invalidField = null;
     this.panel.render();
     (this.panel.shadowRoot.getElementById(opener) ?? this.panel.shadowRoot.getElementById("speaker-add"))?.focus();
   }
 
   feedback(root) {
-    for (const error of new Set([this.connectionError, this.error])) {
+    for (const error of new Set([this.connectionError, this.invalidField ? null : this.error])) {
       if (!error) continue;
       const alert = el("p", this.label("error", error, "error_unavailable"), "editor-error");
       alert.setAttribute("role", "alert");
@@ -767,6 +789,9 @@ export class SpeakerSetup {
         control.setSelectionRange(...selection);
       }
       if (!this.panel.dialog) control.focus({ preventScroll: true });
+      if (this.restore && this.invalidField === control.id) {
+        control.parentElement.scrollIntoView({ block: "nearest" });
+      }
     } else if (!this.panel.dialog) h2.focus({ preventScroll: true });
     this.restore = null;
     const message = announcement || (this.notice ? this.t(this.notice) : "");

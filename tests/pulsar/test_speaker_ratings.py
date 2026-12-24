@@ -62,6 +62,7 @@ async def rig(hass, monkeypatch):
     mass = SimpleNamespace(
         server_url="https://ma.example.invalid",
         server_info=info,
+        player_queues={"station": SimpleNamespace(current_item=SimpleNamespace(queue_item_id="first"))},
         auth=SimpleNamespace(get_current_user=AsyncMock(return_value=user("ha-uid", "ha"))),
         music=SimpleNamespace(add_item_to_favorites=add_ha),
         send_command=get_active_queue,
@@ -267,15 +268,13 @@ async def test_short_like_uses_only_verified_queue_account(rig, owner, selected)
         assert rig.feedback == [("led", {"effect": "", "color": "#FFAA00", "seconds": 2})]
 
 
-@pytest.mark.parametrize("view", ["cache", "attribute"])
+@pytest.mark.parametrize("view", ["cache", "attribute", "missing"])
 async def test_short_like_does_not_switch_accounts_before_first_queue_reply(hass, rig, view):
     await rig.bind("eva")
     rig.active["queue"] = queue(owner="ha-uid")
-    if view == "cache":
-        rig.mass.player_queues = {"station": SimpleNamespace(
-            current_item=SimpleNamespace(queue_item_id="first"),
-        )}
-    else:
+    if view != "cache":
+        rig.mass.player_queues.clear()
+    if view == "attribute":
         hass.states.async_set(PLAYER, "playing", {
             "media_content_id": URI, "active_queue": "station", "queue_item_id": "first",
         })

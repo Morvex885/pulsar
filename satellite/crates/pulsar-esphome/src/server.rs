@@ -567,7 +567,7 @@ impl Client {
     }
 
     fn subscribes_states(&self) -> bool {
-        self.hello && self.states && self.read_end.is_none()
+        self.hello && self.states && self.read_end.is_none() && !self.close_after_flush
     }
 
     fn backlog(&self) -> usize {

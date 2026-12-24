@@ -13,7 +13,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.helpers.storage import Store
 
 from .speaker_api import SpeakerError, _enrollment, _integer, request, stations
@@ -27,6 +27,8 @@ _PAGE = 32
 # Запас для чтения и очистки старых галерей сверх лимита записи в 1024 профиля.
 _MAX_PAGES = 64
 _SNAPSHOT_TIMEOUT = 6
+_REMOVAL_RETRY_SECONDS = 60
+_TRANSIENT = {"busy", "unavailable", "storage", "timeout", "stale"}
 _MUSIC_FIELDS = frozenset({
     "server", "username", "wave", "wave_server", "favorites", "favorites_server",
     "default", "default_server",
@@ -253,6 +255,7 @@ class Speakers:
         self._state_unsubscribe = None
         self._watched: set[str] = set()
         self._job = None
+        self._cancel_retry: Callable[[], None] | None = None
         self._dirty = False
         self._scan = 0
         self._closed = False
@@ -308,6 +311,9 @@ class Speakers:
         self.tokens.close()
         if self._job is not None:
             self._job.cancel()
+        if self._cancel_retry is not None:
+            self._cancel_retry()
+            self._cancel_retry = None
         if self._state_unsubscribe is not None:
             self._state_unsubscribe()
         for remove in self._listeners:
@@ -367,6 +373,40 @@ class Speakers:
                 eager_start=False,
             )
 
+    @callback
+    def _retry_removal(self, _now) -> None:
+        self._cancel_retry = None
+        self._schedule()
+
+    def _plan_removal_retry(self, *, interrupted=False) -> None:
+        # Доступность может не измениться после сбоя RPC. Один таймер на весь дом;
+        # повторяем сверку, а не команду с устаревшей ревизией.
+        def failed(key, device):
+            return (
+                interrupted or self._station_errors.get(device) in _TRANSIENT
+                or self._copy_errors.get((key, device)) in _TRANSIENT
+            )
+
+        def pending():
+            if self._token_removals or self._pending_save:
+                return True
+            for rows in (self._deleting, self._voice_deleting, self.profiles):
+                for key, row in rows.items():
+                    if (rows is self._voice_deleting or row.get("forget")) and failed(key, row["origin"]):
+                        return True
+                    if rows is not self._deleting and self._shared(row):
+                        continue
+                    if any(failed(key, device) for device in row["targets"]):
+                        return True
+            return False
+
+        if pending():
+            if self._cancel_retry is None and self.available:
+                self._cancel_retry = async_call_later(self.hass, _REMOVAL_RETRY_SECONDS, self._retry_removal)
+        elif self._cancel_retry is not None:
+            self._cancel_retry()
+            self._cancel_retry = None
+
     async def _scheduled_refresh(self) -> None:
         try:
             while self._dirty and not self._closed:
@@ -374,7 +414,7 @@ class Speakers:
                 try:
                     await self.refresh()
                 except SpeakerError:
-                    # После временного сбоя панель может повторить опрос.
+                    # Повтор незавершённого отзыва уже запланирован при сверке.
                     pass
         finally:
             self._job = None
@@ -588,6 +628,15 @@ class Speakers:
 
     async def _refresh_locked(self) -> None:
         self._check()
+        try:
+            await self._reconcile()
+        except (SpeakerError, CancelledError):
+            self._plan_removal_retry(interrupted=True)
+            raise
+        self._plan_removal_retry()
+        self._scan += 1
+
+    async def _reconcile(self) -> None:
         if self._pending_save:
             await self._save()
         await self._cleanup_tokens()
@@ -622,7 +671,6 @@ class Speakers:
         await self._discover()
         await self._export()
         await self._replicate()
-        self._scan += 1
 
     async def _discover(self) -> None:
         """До отправки изменений на станции сверяем реестр с оригиналами."""

@@ -2,6 +2,7 @@
 
 from asyncio import CancelledError, Event
 from copy import deepcopy
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, PropertyMock
 
@@ -10,9 +11,10 @@ from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED
 from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.util import dt as dt_util
 from homeassistant.util.file import WriteError
 import pytest
-from pytest_homeassistant.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.pulsar import speakers
 from custom_components.pulsar.speaker_api import SpeakerError
@@ -261,6 +263,31 @@ async def test_names_use_lowercase_not_casefold(house):
     assert set(house.galleries["destination"][1]) == {_EVA, _DAN}
 
 
+@pytest.mark.parametrize("failure", ["status", "drop"])
+async def test_reconnected_copy_retries_revocation_without_panel(house, failure):
+    house.add("source", {_EVA: _voice("Eva")})
+    house.add("copy")
+    registry = await house.open()
+    await house.hass.async_block_till_done(wait_background_tasks=True)
+    house.devices["copy"]["available"] = False
+    await registry.change(registry.revision, "sharing", {"id": _EVA, "sharing": "never"})
+    house.devices["copy"]["available"] = True
+    house.reject["copy", failure] = "busy"
+    async_dispatcher_send(house.hass, SIGNAL_CONFIG_ENTRY_CHANGED, "updated", SimpleNamespace(domain="esphome"))
+    await house.hass.async_block_till_done(wait_background_tasks=True)
+    assert _EVA in house.galleries["copy"][1]
+    assert registry.profiles[_EVA]["targets"] == ["copy"]
+    del house.reject["copy", failure]
+    async_fire_time_changed(house.hass, dt_util.utcnow() + timedelta(seconds=5))
+    await house.hass.async_block_till_done(wait_background_tasks=True)
+    assert _EVA in house.galleries["copy"][1]
+    async_fire_time_changed(house.hass, dt_util.utcnow() + timedelta(seconds=65))
+    await house.hass.async_block_till_done(wait_background_tasks=True)
+    assert not house.galleries["copy"][1]
+    assert _EVA in house.galleries["source"][1]
+    assert not registry.profiles[_EVA]["targets"]
+
+
 async def test_import_without_reply_still_revokes_on_reconnect(house):
     house.add("source", {_EVA: _voice("Eva")})
     registry = await house.open()
@@ -393,6 +420,32 @@ async def test_voice_delete_does_not_drop_copies_until_source_confirms(house, mo
     assert len(called) == 1
 
 
+async def test_lost_voice_delete_reply_retries_status_not_forget(house, monkeypatch):
+    house.add("source", {_EVA: _voice("Eva")})
+    house.add("copy")
+    registry = await house.open()
+    await house.hass.async_block_till_done(wait_background_tasks=True)
+
+    async def lose_reply(runtime, op, **fields):
+        result = await house.request(runtime, op, **fields)
+        if op == "forget":
+            house.reject["source", "status"] = "busy"
+            raise SpeakerError("unavailable")
+        return result
+
+    monkeypatch.setattr(speakers, "request", lose_reply)
+    match = {"profile_id": _EVA, "name": "Eva", "revision": 1}
+    with pytest.raises(SpeakerError, match="unavailable"):
+        await registry.delete_by_voice(registry.revision, "source", match, lambda: None)
+    await house.hass.async_block_till_done(wait_background_tasks=True)
+    assert _EVA in house.galleries["copy"][1]
+    del house.reject["source", "status"]
+    async_fire_time_changed(house.hass, dt_util.utcnow() + timedelta(seconds=65))
+    await house.hass.async_block_till_done(wait_background_tasks=True)
+    assert not house.galleries["copy"][1]
+    assert house.calls.count(("source", "forget", _EVA)) == 1
+
+
 @pytest.mark.parametrize("cancelled", [False, True])
 async def test_voice_delete_reconciles_missing_forget_reply(house, monkeypatch, cancelled):
     house.add("source", {_EVA: _voice("Eva")})
@@ -486,7 +539,9 @@ async def test_voice_delete_disk_error_cannot_redistribute_when_origin_offline(h
         assert not registry.allows(_EVA, "copy", None)
         house.devices["source"]["available"] = False
         house.add("new")
-    await registry.refresh()
+    async_fire_time_changed(house.hass, dt_util.utcnow() + timedelta(seconds=65))
+    await house.hass.async_block_till_done(wait_background_tasks=True)
+    assert house.calls.count(("source", "forget", _EVA)) == 1
     assert not house.galleries["new"][1] and not house.galleries["copy"][1]
     assert not house.storage[_STORE]["data"]["profiles"]
 

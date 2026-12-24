@@ -1737,25 +1737,46 @@ async fn eof_with_pending_batch_still_answers_everything() {
         .await;
 }
 
+async fn subscribe(server: &mut Server, port: u16, name: &str) -> (u64, Peer) {
+    let mut p = Peer::connect(port).await;
+    let (stream, addr) = server.listener.accept().await.unwrap();
+    stream.writable().await.unwrap();
+    server.on_accept(stream, addr);
+    let id = server.next_client;
+    let mut hello = Writer::new();
+    hello.str(1, name, false);
+    let input = &mut server.client(id).unwrap().rbuf;
+    append_plain(input, msg::HELLO_REQ, hello.data());
+    append_plain(input, msg::SUBSCRIBE_STATES_REQ, &[]);
+    append_plain(input, msg::PING_REQ, &[]);
+    server.process(id, None);
+    while p.recv().await.expect("нет ответа на ping").0 != msg::PING_RESP {}
+    (id, p)
+}
+
+#[tokio::test]
+async fn provisioning_does_not_send_speaker_state_after_disconnect_request() {
+    let dir = TmpDir::new("speaker-key-reload");
+    let key_path = dir.path().join("api_key");
+    let mut cfg = config(Some(key_path.clone()));
+    cfg.has_speaker_id = true;
+    let listener = bind(0).unwrap();
+    let port = listener.port();
+    let (mut s, _handle) = new_server(identity(), cfg, listener);
+    let (id, mut plain) = subscribe(&mut s, port, "plain").await;
+    std::fs::write(key_path, KEY_B64).unwrap();
+    // Удерживаем DISCONNECT_REQ в буфере, как при временной неготовности сокета.
+    s.batch = Some(id);
+    s.reload_key();
+    s.publish(Publish::TextSensor(TextSensorId::Speaker, "Eva".into()));
+    s.batch = None;
+    s.flush(id);
+    plain.expect(msg::DISCONNECT_REQ).await;
+    assert!(plain.closed().await.is_empty());
+}
+
 #[tokio::test]
 async fn eof_batch_drains_voice_in_order_without_broadcasting_to_closed_peer() {
-    async fn subscribe(server: &mut Server, port: u16, name: &str) -> (u64, Peer) {
-        let mut p = Peer::connect(port).await;
-        let (stream, addr) = server.listener.accept().await.unwrap();
-        stream.writable().await.unwrap();
-        server.on_accept(stream, addr);
-        let id = server.next_client;
-        let mut hello = Writer::new();
-        hello.str(1, name, false);
-        let input = &mut server.client(id).unwrap().rbuf;
-        append_plain(input, msg::HELLO_REQ, hello.data());
-        append_plain(input, msg::SUBSCRIBE_STATES_REQ, &[]);
-        append_plain(input, msg::PING_REQ, &[]);
-        server.process(id, None);
-        while p.recv().await.expect("нет ответа на ping").0 != msg::PING_RESP {}
-        (id, p)
-    }
-
     for (already_subscribed, unsubscribe) in [(true, false), (true, true), (false, false)] {
         let (id, cfg) = selftest("now");
         let listener = bind(0).unwrap();

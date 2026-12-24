@@ -240,7 +240,8 @@ class Ratings:
             queues = getattr(mass, "player_queues", None)
             if queues is not None and (queue := queues.get(queue_id)) and queue.current_item:
                 item_id = queue.current_item.queue_item_id
-        # Без позиции ближайшая точка привязки — первый ответ MA, не команда.
+        # Без позиции нельзя выбрать личный аккаунт по владельцу трека:
+        # до первого ответа MA тот же URI может начаться от другого пользователя.
         return _Playback(uri, queue_id, item_id)
 
     async def result(self, target, liked, context):
@@ -411,7 +412,7 @@ class Ratings:
                     await mass.music.add_item_to_favorites(uri)
                     return True
                 if (
-                    not personal_write or tokens is None
+                    not playback.item_id or not personal_write or tokens is None
                     or (profile_id := tokens.profile_for_user(mass, userid)) is None
                 ):
                     return False
