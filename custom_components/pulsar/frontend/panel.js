@@ -503,6 +503,7 @@ class PulsarPanel extends HTMLElement {
       if (binding.unavailable === unavailable) continue;
       binding.unavailable = unavailable;
       if (binding.key === "currency" && !unavailable) this.refreshRatesChoice(binding);
+      if (!this.settings[binding.key]) continue;
       sections ??= this.sections();
       this.updateSkillLink(binding, sections);
     }
@@ -530,6 +531,7 @@ class PulsarPanel extends HTMLElement {
     choice.format = fresh.format;
     choice.codes = fresh.codes;
     updateEditorStates(this);
+    if (!this.settings.currency) return;
     const sections = this.sections();
     this.updateSkillLink(binding, sections);
     if (this.view === "home") this.updateOverview(sections);
@@ -549,7 +551,8 @@ class PulsarPanel extends HTMLElement {
       const field = key === "weather" ? "weather_entity" : "rates_sensor";
       const choice = this.choices[field].find(item => item.id === s[field]);
       const builtin = key === "currency" && s.rates_builtin;
-      const entityId = s[key] && !builtin && choice?.entity_id;
+      // Сохранённый сенсор нужен редактору и при выключенном навыке.
+      const entityId = !builtin && choice?.entity_id;
       const unavailable = entityId && this.sourceUnavailable(entityId);
       const issue = !s[key] || builtin ? null : !choice ? "editor_binding_missing" :
         unavailable ? "editor_binding_unavailable" :
@@ -618,10 +621,14 @@ class PulsarPanel extends HTMLElement {
     return root;
   }
   updateOverview(sections) {
-    const focused = this.shadowRoot.activeElement?.dataset.issue;
+    const active = this.shadowRoot.activeElement;
+    const focused = active?.dataset.issue;
     const next = this.overview(sections);
     this.page.querySelector(".detail").replaceWith(next);
-    if (focused) (next.querySelector(`[data-issue="${focused}"]`) || next.querySelector("h1")).focus({ preventScroll: true });
+    if (focused || active?.tagName === "H1") {
+      const target = focused && next.querySelector(`[data-issue="${focused}"]`);
+      (target || next.querySelector("h1")).focus({ preventScroll: true });
+    }
   }
   updateVoiceSummary() {
     if (!this.settings || !this.resources) return;

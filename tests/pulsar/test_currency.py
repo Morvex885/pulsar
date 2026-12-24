@@ -888,6 +888,7 @@ async def test_currency_calculation_error_does_not_call_agent(hass, sensor, monk
         "Включи свет и пересчитай сто песо в рублях", "сто UſD в рублях",
         "Минус сто мексиканских песо в рублях", "сто мексиканских включи свет песо в рублях",
         "сто KZT в рублях", "сто рублей в KZT",
+        "Сто долларов в мексиканских рублях", "Включи свет и переведи сто рублей в чилийских песо",
     ):
         assert await handler(request("convert", sentence), Context()) == UNKNOWN, sentence
     assert await handler(

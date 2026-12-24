@@ -91,7 +91,13 @@ _ISO = {code.lower() for code in ACTIVE_CURRENCIES}
 _NAMES.update({code: code.upper() for code in _ISO})
 # Неоднозначную валюту передаём агенту только после разбора всей фразы.
 _PESO = "песо"
-_NAMES[_PESO] = _PESO
+_PESO_NAMES = {
+    f"{stem}{ending} песо"
+    for stem in ("мексиканск", "аргентинск", "чилийск", "колумбийск", "кубинск",
+                 "доминиканск", "филиппинск", "уругвайск")
+    for ending in ("ий", "их", "ого", "ом", "ие", "им", "ими", "ому")
+} | {_PESO}
+_NAMES.update(dict.fromkeys(_PESO_NAMES, _PESO))
 _NAMES.update({
     "иену": "JPY", "йену": "JPY", "лиру": "TRY", "турецкую лиру": "TRY",
     "гривну": "UAH", "рупию": "INR", "вону": "KRW", "чешскую крону": "CZK",
@@ -106,10 +112,6 @@ _AMOUNT_QUALIFIER = {
     "южнокорейск": "KRW", "азербайджанск": "AZN", "вьетнамск": "VND", "российск": "RUB",
 }
 _QUALIFIER = re.compile(r"\b(" + "|".join(_AMOUNT_QUALIFIER) + r")[а-я]*$")
-_PESO_QUALIFIER = re.compile(
-    r"\b(?:мексиканск|аргентинск|чилийск|колумбийск|кубинск|доминиканск|"
-    r"филиппинск|уругвайск)(?:ий|их|ого|ом|ие|им|ими)$"
-)
 
 
 def _options(names: set[str]) -> str:
@@ -132,9 +134,9 @@ _SUFFIX = f"[по [(текущему|сегодняшнему|нынешнему
 _QUESTION = "[это] сколько [это] [(будет|получится|выйдет|составит)]"
 _MINOR = {"цент", "цента", "центов", "центе", "центах", "копейка", "копейки", "копейку", "копеек", "копейке", "копейках"}
 _UNITS = set(_NAMES)
-_TARGET_NAMES = {word for _, forms in _FORMS for word in forms[7:]} | _ISO | {_PESO}
+_TARGET_NAMES = {word for _, forms in _FORMS for word in forms[7:]} | _ISO | _PESO_NAMES
 _TARGET = _options(_TARGET_NAMES)
-_COUNTED = _options({forms[2] for _, forms in _FORMS} | _ISO | {_PESO})
+_COUNTED = _options({forms[2] for _, forms in _FORMS} | _ISO | _PESO_NAMES)
 _END = _boundary(_UNITS | _MINOR, after_slot=True)
 _START = _boundary(_UNITS, after_slot=False)
 _SIGN = _options(set(_CURRENCY_SYMBOLS))
@@ -180,9 +182,9 @@ def _reverse_conversions() -> list[str]:
 
 _RATE_START = f"{_INTRO} [(какой|какие)] [{_DATE}] [будет] [официальный] (курс|курсы) [{_BANK}] [у]"
 _RATE_END = f"[по {_BANK}] [будет] [{_DATE}]"
-_RATE_NAMES = {word for _, forms in _FORMS for word in (forms[0], forms[3])} | _ISO | {"песо"}
+_RATE_NAMES = {word for _, forms in _FORMS for word in (forms[0], forms[3])} | _ISO | _PESO_NAMES
 _RATE_NAME = _options(_RATE_NAMES)
-_DATIVE = {forms[5] for _, forms in _FORMS} | _ISO | {"юани", _PESO}
+_DATIVE = {forms[5] for _, forms in _FORMS} | _ISO | {"юани"} | _PESO_NAMES
 _FIRST = _boundary(_RATE_NAMES, after_slot=False)
 _LAST = _boundary(_UNITS, after_slot=True)
 
@@ -443,9 +445,7 @@ def parse(trigger: dict) -> CurrencyQuery | None:
     else:
         raise InvalidAmount
     before, after = text[:start].lower().strip(), text[end:].lower().strip()
-    if base == _PESO:
-        before = _PESO_QUALIFIER.sub("", before).rstrip()
-    elif qualifier := _QUALIFIER.search(before):
+    if qualifier := _QUALIFIER.search(before):
         if _AMOUNT_QUALIFIER[qualifier[1]] != base:
             raise InvalidAmount
         before = before[:qualifier.start()].rstrip()
