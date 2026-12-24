@@ -23,7 +23,7 @@ from homeassistant.setup import async_setup_component
 from homeassistant.util.dt import utcnow
 from pytest_homeassistant.common import MockConfigEntry, MockUser
 
-from custom_components.pulsar import ratings
+from custom_components.pulsar import music_setup, ratings
 from custom_components.pulsar.const import DOMAIN
 from custom_components.pulsar.music_setup import resolve_player, speakers
 from custom_components.pulsar.settings import music_setup_defaults
@@ -720,10 +720,212 @@ async def test_playlist_must_belong_to_current_server(hass, music_setup_house, o
     assert actions.played() == [{"entity_id": pa, "media_id": uri, "enqueue": "replace"}]
 
 
+def install_music_profiles(monkeypatch, entry, **profiles):
+    registry = SimpleNamespace(
+        profiles={key: {"music": value} for key, value in profiles.items()},
+        allows=lambda key, device, satellite: key in profiles,
+        shutdown=entry.runtime_data["speakers"].shutdown,
+    )
+    monkeypatch.setitem(entry.runtime_data, "speakers", registry)
+    entry.runtime_data["music_setup"].refresh_profiles()
+    return registry.profiles
+
+
+async def test_personal_music_uses_this_turn_and_inherits_home_slots(
+    hass, music_setup_house, hass_admin_user, monkeypatch,
+):
+    entry, actions, (a, b, _), (pa, pb, group) = music_setup_house
+    entities = er.async_get(hass)
+    (ma,) = hass.config_entries.async_entries("music_assistant")
+    wave = "library://playlist/home-wave"
+    favorites = "library://playlist/home-favorites"
+    await configure_music_setup(
+        hass, entry, wave=wave, favorites=favorites, default="wave",
+        everywhere=entities.async_get(group).id,
+    )
+    install_music_profiles(
+        monkeypatch, entry,
+        eva={"server": ma.entry_id, "username": "eva-account",
+             "wave": "library://playlist/eva", "wave_server": ma.entry_id},
+        daniel={"server": ma.entry_id, "default": "favorites",
+                "favorites": "library://playlist/daniel", "favorites_server": ma.entry_id},
+    )
+
+    by_context = {}
+
+    async def identify(hass, satellite, device, context):
+        assert device == entities.async_get(satellite).device_id
+        source, profile_id = by_context.pop(context.id)
+        assert satellite == source
+        return {"profile_id": profile_id} if profile_id else None
+
+    contexts = []
+
+    async def play(call):
+        contexts.append(call.context)
+        await actions.handle(call)
+
+    monkeypatch.setattr(music_setup, "current_profile", identify)
+    hass.services.async_register("music_assistant", "play_media", play)
+    await hass.async_block_till_done()
+
+    for phrase, sat, profile, destination, uri, user in (
+        ("play music", a, "eva", pa, "library://playlist/eva", "eva-account"),
+        ("play music", b, "daniel", pb, "library://playlist/daniel", None),
+        ("play music", a, None, pa, wave, None),
+        ("play my favorites", a, "eva", pa, favorites, "eva-account"),
+        ("play music everywhere", b, "daniel", group, "library://playlist/daniel", None),
+    ):
+        context = Context(user_id=hass_admin_user.id)
+        by_context[context.id] = sat, profile
+        result = await async_converse(
+            hass, phrase, None, context, language="en", satellite_id=sat
+        )
+        assert result.as_dict()["response"]["speech"]["plain"]["speech"] == "Done."
+        expected = {"entity_id": destination, "media_id": uri, "enqueue": "replace"}
+        if user:
+            expected["username"] = user
+        assert actions.played() == [expected]
+        assert contexts == [context]
+        assert not by_context
+        actions.calls.clear()
+        contexts.clear()
+
+
+async def test_personal_only_commands_refresh_named_routes_and_stop_on_unload(
+    hass, music_setup_house, monkeypatch,
+):
+    entry, actions, (a, b, _), (_, pb, _) = music_setup_house
+    async_expose_entity(hass, conversation.DOMAIN, pb, True)
+    await configure_music_setup(hass, entry)
+    (ma,) = hass.config_entries.async_entries("music_assistant")
+    uri = "library://playlist/personal-only"
+    profiles = install_music_profiles(
+        monkeypatch, entry,
+        eva={"server": ma.entry_id, "default": "favorites",
+             "favorites": uri, "favorites_server": ma.entry_id},
+    )
+    setup = entry.runtime_data["music_setup"]
+    setup.refresh_profiles()
+    await hass.async_block_till_done()
+
+    async def identify(hass, satellite, device, context):
+        return {"profile_id": "eva"} if satellite == a else None
+
+    monkeypatch.setattr(music_setup, "current_profile", identify)
+    for phrase, player in (
+        ("play music in the Office", pb), ("play my favorites in the Office", pb),
+    ):
+        assert await speak(hass, phrase, a, language="en") == "Done."
+        assert actions.played() == [{"entity_id": player, "media_id": uri, "enqueue": "replace"}]
+        actions.calls.clear()
+    assert await speak(hass, "play music", b, language="en") == (
+        "I couldn't recognize your voice. Please repeat the command."
+    )
+    assert not actions.calls
+
+    profiles.clear()
+    setup.refresh_profiles()
+    await hass.async_block_till_done()
+    for phrase in ("play music in the Office", "play my favorites"):
+        assert await speak(hass, phrase, a, language="en") != (
+            "I couldn't recognize your voice. Please repeat the command."
+        )
+    assert not actions.calls
+
+    profiles["eva"] = {"music": {"server": ma.entry_id, "wave": uri, "wave_server": ma.entry_id}}
+    setup.refresh_profiles()
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    setup.refresh_profiles()
+    await hass.async_block_till_done()
+    await speak(hass, "play my wave", a, language="en")
+    assert not actions.calls
+
+
+@pytest.mark.parametrize("change", ["room", "server"])
+async def test_personal_music_does_not_redirect_after_identification(
+    hass, music_setup_house, monkeypatch, change,
+):
+    entry, actions, (sat, _, _), _ = music_setup_house
+    (ma,) = hass.config_entries.async_entries("music_assistant")
+    await configure_music_setup(hass, entry, default="library://playlist/home")
+    install_music_profiles(monkeypatch, entry, eva={"server": ma.entry_id, "username": "eva"})
+
+    async def identify(hass, satellite, device, context):
+        if change == "server":
+            ma.runtime_data = SimpleNamespace(mass=SimpleNamespace(players={}))
+        else:
+            devices = dr.async_get(hass)
+            office = ar.async_get(hass).async_get_area_by_name("Office")
+            devices.async_update_device(device, area_id=office.id)
+        return {"profile_id": "eva"}
+
+    monkeypatch.setattr(music_setup, "current_profile", identify)
+    assert await speak(hass, "play music", sat, language="en") == (
+        "The Music Assistant player is unavailable."
+    )
+    assert not actions.calls
+
+
+async def test_revoked_voice_uses_only_home_music(hass, music_setup_house, monkeypatch):
+    entry, actions, (sat, _, _), (player, _, _) = music_setup_house
+    (ma,) = hass.config_entries.async_entries("music_assistant")
+    await configure_music_setup(hass, entry, default="library://playlist/home")
+    install_music_profiles(
+        monkeypatch, entry,
+        eva={"server": ma.entry_id, "username": "eva", "default": "library://playlist/private",
+             "default_server": ma.entry_id},
+    )
+    entry.runtime_data["speakers"].allows = lambda *_: False
+
+    async def identify(*args):
+        return {"profile_id": "eva"}
+
+    monkeypatch.setattr(music_setup, "current_profile", identify)
+    assert await speak(hass, "play music", sat, language="en") == "Done."
+    assert actions.played() == [
+        {"entity_id": player, "media_id": "library://playlist/home", "enqueue": "replace"}
+    ]
+
+
+async def test_personal_music_does_not_use_account_on_another_server(
+    hass, music_setup_house, monkeypatch,
+):
+    entry, actions, (sat, _, _), _ = music_setup_house
+    await configure_music_setup(hass, entry, default="library://playlist/home")
+    install_music_profiles(monkeypatch, entry, eva={"server": "previous-server", "username": "eva"})
+
+    async def identify(*args):
+        return {"profile_id": "eva"}
+
+    monkeypatch.setattr(music_setup, "current_profile", identify)
+    assert await speak(hass, "play music", sat, language="en") == (
+        "Select the playlist again in the Pulsar music settings."
+    )
+    assert not actions.calls
+
+
+@pytest.mark.parametrize("personal", [False, True])
 @pytest.mark.parametrize("failure", [TimeoutError, HomeAssistantError])
-async def test_music_setup_shortcut_never_retries_failed_playback(hass, music_setup_house, failure):
+async def test_music_setup_shortcut_never_retries_failed_playback(
+    hass, music_setup_house, monkeypatch, failure, personal,
+):
     entry, actions, (a, _, _), (pa, _, _) = music_setup_house
     await configure_music_setup(hass, entry, default="spotify://playlist/mine")
+    expected = {"entity_id": pa, "media_id": "spotify://playlist/mine", "enqueue": "replace"}
+    if personal:
+        (ma,) = hass.config_entries.async_entries("music_assistant")
+        install_music_profiles(
+            monkeypatch, entry,
+            eva={"server": ma.entry_id, "username": "eva", "default": "library://playlist/eva",
+                 "default_server": ma.entry_id},
+        )
+        expected.update(media_id="library://playlist/eva", username="eva")
+
+        async def identify(*args):
+            return {"profile_id": "eva"}
+
+        monkeypatch.setattr(music_setup, "current_profile", identify)
 
     async def fail(call):
         await actions.handle(call)
@@ -731,9 +933,7 @@ async def test_music_setup_shortcut_never_retries_failed_playback(hass, music_se
 
     hass.services.async_register("music_assistant", "play_media", fail)
     assert await speak(hass, "play music", a, language="en") == "I couldn't complete the command."
-    assert actions.played() == [{
-        "entity_id": pa, "media_id": "spotify://playlist/mine", "enqueue": "replace"
-    }]
+    assert actions.played() == [expected]
 
 
 async def test_music_setup_resolves_live_rooms_names_and_conflicting_macs(hass, music_setup_house):
@@ -832,6 +1032,7 @@ async def music_setup_ratings(hass, music_setup_house):
     devices.async_update_device(foreign.device_id, area_id=None)
     esp.runtime_data = SimpleNamespace(
         available=True, main_device_entry_id=sat.device_id,
+        client=SimpleNamespace(is_connected=False, noise_psk=None),
         device_info=SimpleNamespace(name="den-speaker", project_name="pulsar.satellite"),
         services={key: SimpleNamespace(name=key) for key in ("led_show", "clock_show_face")},
     )

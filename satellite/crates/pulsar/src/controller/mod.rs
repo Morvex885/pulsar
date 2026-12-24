@@ -6,6 +6,8 @@
 mod entities;
 mod logic;
 mod media;
+mod speaker;
+mod speaker_start;
 mod speech_numbers;
 mod thinking;
 mod voice;
@@ -17,11 +19,12 @@ use std::path::{Path, PathBuf};
 
 use log::{debug, error, info, warn};
 use pulsar_audio::FrontendEvent;
+use pulsar_audio::speaker::SpeakerEvent;
 use pulsar_bt::{BtEvent, BtHandle};
 use pulsar_core::i18n::{Language, language};
 use pulsar_core::model::Model;
 use pulsar_core::{ClockShot, Timers, UiState, now_ms};
-use pulsar_esphome::{ApiConfig, ApiEvent, ApiHandle, WakeWordInfo};
+use pulsar_esphome::{AnnounceRoute, ApiConfig, ApiEvent, ApiHandle, WakeWordInfo};
 use pulsar_hw::{InputEvent, InputHandle, LedsHandle, Rgb};
 use pulsar_lan::arbiter::{self, ArbiterEvent, ArbiterHandle};
 use pulsar_lan::mdns::{self, MdnsHandle, MdnsService};
@@ -56,6 +59,9 @@ fn wake_model_id(dir: &Path) -> String {
 }
 
 const DUCK_GAIN: f32 = 0.15;
+const SPEAKER_UNKNOWN: &str = "unknown";
+/// Отдельный файл: откат на .prev его не трогает.
+const SPEAKER_STORE: &str = "speakers.conf";
 const TIMER_RING_MAX_MS: i64 = 15 * 60 * 1000;
 // Longest wait for the next pipeline event before the dialog is given up locally. HA's voice
 // command segmenter ends speech capture after at most 15 s of audio. Between INTENT_START and
@@ -99,6 +105,9 @@ enum Tk {
     /// В follow-up-реплике речь не началась за окно.
     FollowupWait,
     ThinkingCue,
+    EnrollExpire,
+    SpeakerCurrent,
+    SpeakerVerify,
     /// The shown running HA timer runs out.
     TimerTick,
     /// Next round of the timer ring.
@@ -119,7 +128,13 @@ enum Pending {
     /// Error / cancel earcon number `seq`.
     Earcon { seq: u64 },
     /// HA (assist satellite) announcement number `seq`.
-    Announce { conv: bool, seq: u64 },
+    Announce {
+        conv: bool,
+        seq: u64,
+        voice_run: u64,
+        route: AnnounceRoute,
+        question: bool,
+    },
     /// Media player announcement number `seq`.
     MediaAnnounce { seq: u64 },
     /// A round of the timer ring.
@@ -137,6 +152,7 @@ struct Rx {
     sendspin: Option<UnboundedReceiver<SendspinEvent>>,
     zigbee: Option<UnboundedReceiver<ZigbeeEvent>>,
     bt: Option<UnboundedReceiver<BtEvent>>,
+    speaker: Option<UnboundedReceiver<SpeakerEvent>>,
     updater: Option<UnboundedReceiver<UpdateEvent>>,
 }
 
@@ -165,6 +181,16 @@ pub struct Controller {
     mixer: Mixer,
     player: PlayerHandle,
     mic: pulsar_audio::FrontendHandle,
+    speaker: Option<pulsar_audio::speaker::SpeakerHandle>,
+    identity: speaker::Identity,
+    verification: Option<speaker::Verification>,
+    recording: speaker::Session,
+    /// Сигнал начала реплики ещё звучит: его остаток после эхоподавления не голос говорящего.
+    speaker_hold: Option<PlayId>,
+    /// После сигнала звук в узнавание идёт с этого момента (хвост сигнала в комнате).
+    speaker_resume_ms: i64,
+    enroll_active: bool,
+    enroll_view: Option<pulsar_audio::speaker::EnrollView>,
     mdns: Option<MdnsHandle>,
     api: ApiHandle,
     rx: Rx,
@@ -221,6 +247,7 @@ pub struct Controller {
     /// when nothing plays here, and that report is still to be sent (`send_tts_report`).
     tts_report_owed: bool,
     followup: logic::Followup,
+    question: Option<voice::Question>,
     /// An HA announcement (assist or media player) plays on ANNOUNCE.
     announcing: bool,
     ducked: bool,
@@ -381,6 +408,13 @@ impl Controller {
             }
         };
         let bluetooth = bt.is_some();
+        let (speaker, speaker_rx) = match speaker_start::start(dir.join(SPEAKER_STORE)).await {
+            Ok((handle, rx)) => (Some(handle), Some(rx)),
+            Err(reason) => {
+                warn!("{}", messages::speaker_unavailable(language(), reason));
+                (None, None)
+            }
+        };
         let cfg = ApiConfig {
             wake_words: wake_names.into_iter().map(wake_word_info).collect(),
             active_wake_words: Vec::new(),
@@ -415,6 +449,7 @@ impl Controller {
             has_hw_mic_mute: !model.mute_input.is_empty() || model.mute_gpio != 0,
             has_buttons: model.has_button_events(),
             led_layout: model.led_layout,
+            has_speaker_id: speaker.is_some(),
             key_path: Some(logic::in_dir(&dir, "api_key")),
             has_auto_brightness: lux_rx.is_some(),
         };
@@ -614,11 +649,20 @@ impl Controller {
             mixer,
             player,
             mic,
+            speaker,
+            identity: speaker::Identity::default(),
+            verification: None,
+            recording: speaker::Session::default(),
+            speaker_hold: None,
+            speaker_resume_ms: 0,
+            enroll_active: false,
+            enroll_view: None,
             mdns,
             api,
             rx: Rx {
                 api: Some(api_rx),
                 frontend: Some(mic_rx),
+                speaker: speaker_rx,
                 player: Some(player_rx),
                 arbiter: Some(arbiter_rx),
                 input: Some(input_rx),
@@ -664,6 +708,7 @@ impl Controller {
             thinking: thinking::ThinkingSound::default(),
             tts_report_owed: false,
             followup: logic::Followup::default(),
+            question: None,
             announcing: false,
             ducked: false,
             closing_earcon: false,
@@ -754,13 +799,19 @@ impl Controller {
                     Some(ev) => self.on_api(ev),
                     None => self.rx.api = None,
                 },
+                // «Стоп» на границе сигнала нужен до Done: открытие
+                // микрофона сбрасывает поколение уже распознанных команд.
+                ev = recv(&mut self.rx.frontend) => match ev {
+                    Some(ev) => self.on_frontend(ev),
+                    None => self.rx.frontend = None,
+                },
                 ev = recv(&mut self.rx.player) => match ev {
                     Some(ev) => self.on_player(ev),
                     None => self.rx.player = None,
                 },
-                ev = recv(&mut self.rx.frontend) => match ev {
-                    Some(ev) => self.on_frontend(ev),
-                    None => self.rx.frontend = None,
+                ev = recv(&mut self.rx.speaker) => match ev {
+                    Some(ev) => self.on_speaker(ev),
+                    None => self.speaker_lost(),
                 },
                 ev = recv(&mut self.rx.arbiter) => match ev {
                     Some(ArbiterEvent::Decided { claim_id, won, best, peers }) => {
@@ -825,6 +876,9 @@ impl Controller {
                 self.end_silent_followup();
             }
             Tk::ThinkingCue => self.play_thinking_cue(),
+            Tk::EnrollExpire => self.cancel_enrollment(true),
+            Tk::SpeakerCurrent => self.current_timeout(),
+            Tk::SpeakerVerify => self.cancel_verification(),
             Tk::TimerTick => self.show_timers(),
             Tk::RingTick => self.ring_timer(),
             Tk::UpdateCheck => self.check_update(),
@@ -878,6 +932,7 @@ impl Controller {
                 if self.music_play_id == Some(id) {
                     self.music_play_id = None;
                 }
+                self.speaker_sound_done(id, outcome == PlayOutcome::Played);
                 if let Some(p) = self.pending.remove(&id) {
                     self.play_done(p, outcome == PlayOutcome::Played);
                 }
@@ -906,6 +961,11 @@ impl Controller {
                     return;
                 }
                 if self.phase == Phase::Listening {
+                    if self.speaker_hears()
+                        && let Some(speaker) = &mut self.speaker
+                    {
+                        speaker.audio(&pcm);
+                    }
                     self.api.voice_send_audio(pcm);
                 } else if self.arbitrating && self.arb_captures_voice {
                     // The request goes on with what was said right after the wake word.

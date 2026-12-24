@@ -171,6 +171,7 @@ impl Field<'_> {
     }
 }
 
+#[derive(Clone)]
 pub struct Reader<'a> {
     p: &'a [u8],
     pos: usize,

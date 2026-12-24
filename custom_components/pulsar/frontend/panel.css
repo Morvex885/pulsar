@@ -230,6 +230,7 @@ nav .ui-row small { font-size: 12.5px; }
 .ui-fold > .ui-stack { padding: 20px; border-top: var(--line); }
 .purple { --accent: light-dark(#7253ba, #b5a2ff); }
 .green { --accent: var(--success-color); }
+.pink { --accent: light-dark(#bf3c6b, #ff91ad); }
 .yellow, .overview.warning { --accent: var(--warning-color); }
 .warning small, .ui-badge.warn { color: var(--warning-color); }
 .ui-badge.muted { color: var(--secondary-text-color); }
@@ -247,6 +248,24 @@ nav .ui-caption { font-size: 14px; }
 .ui-body :is(.editor-preview, pre) { margin: 0; white-space: pre-wrap; background: var(--primary-background-color); }
 .ui-body .editor-preview { font: 14px/1.5 ui-monospace, monospace; }
 .ui-body p:empty { display: none; }
+.ui-body .speaker-persona {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 0;
+  border: none;
+  font-size: 19px;
+}
+.speaker-avatar {
+  display: grid;
+  place-items: center;
+  width: 50px;
+  height: 50px;
+  flex: none;
+  color: light-dark(#7253ba, #b5a2ff);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  border-radius: 50%;
+}
 .ui-kv {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);

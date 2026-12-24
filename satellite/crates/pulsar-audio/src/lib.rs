@@ -9,6 +9,7 @@
 pub mod engine;
 mod frontend;
 mod messages;
+pub mod speaker;
 mod spectrum;
 
 pub use frontend::{FrontendEvent, FrontendHandle, FrontendStats, ModelId, VoiceEpoch, spawn};

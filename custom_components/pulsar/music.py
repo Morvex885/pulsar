@@ -97,7 +97,8 @@ class Music:
         await self.call(MEDIA, "media_seek", context, entity_id=player, seek_position=0)
         return "done"
 
-    async def start(self, player, uri, context):
-        await self.call(
-            MA, "play_media", context, entity_id=player, media_id=uri, enqueue="replace"
-        )
+    async def start(self, player, uri, context, *, username: str | None = None):
+        data = {"entity_id": player, "media_id": uri, "enqueue": "replace"}
+        if username is not None:
+            data["username"] = username
+        await self.call(MA, "play_media", context, **data)

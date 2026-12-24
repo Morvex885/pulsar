@@ -9,6 +9,8 @@ publish.workspace = true
 libc = { workspace = true }
 log = { workspace = true }
 pulsar-core = { path = "../pulsar-core" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 snow = { workspace = true }
 socket2 = { workspace = true }
 tokio = { workspace = true }

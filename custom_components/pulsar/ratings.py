@@ -7,7 +7,9 @@ from dataclasses import dataclass
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryState
+from homeassistant.auth.permissions.const import POLICY_CONTROL
+from homeassistant.components.conversation import ConversationInput
+from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
@@ -17,12 +19,15 @@ from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.util.dt import parse_datetime, utcnow
 
 from .const import entity_id
-from .music import MA
+from .sentences import async_can_read
+from .speaker_api import SpeakerError, current_profile
+from .speaker_tokens import loaded_mass, supports_personal
 
 if TYPE_CHECKING:
     from .music_setup import MusicSetup
 
 DEDUP_SECONDS = 2.5
+QUEUE_USERID_SCHEMA = 133
 
 
 @dataclass(slots=True)
@@ -33,6 +38,7 @@ class RatingStation:
     ma_id: str | None
     event: str | None
     actions: dict[str, str]
+    satellite_id: str | None = None
 
 
 def timestamp(state):
@@ -80,8 +86,7 @@ class Ratings:
             target = next((row for row in stations if row.event == state.entity_id), None)
             if target is None:
                 return
-            player = self.music.state(target.player)
-            uri = player.attributes.get("media_content_id") if player and player.state == "playing" else None
+            uri = self.playing_uri(target)
             self.busy = True
             self.until = now + DEDUP_SECONDS
             self.entry.async_create_background_task(
@@ -150,7 +155,8 @@ class Ratings:
             liked = False
             if uri and self.music.current():
                 with suppress(HomeAssistantError, TimeoutError):
-                    liked = await self.favorite(stations, target, binding, uri, context)
+                    async with asyncio.timeout(10):
+                        liked = await self.favorite(stations, target, binding, uri, context)
             source = entity_id(self.hass, binding)
             if not source or not self.music.current():
                 return
@@ -159,14 +165,69 @@ class Ratings:
             )
             if target is None:
                 return
-            await self.feedback(
-                target, "led_show", context, effect="",
-                color="#00FF44" if liked else "#FFAA00", seconds=2,
-            )
-            if liked:
-                await self.feedback(target, "clock_show_face", context, face="Love", seconds=2)
+            await self.result(target, liked, context)
         finally:
             self.busy = False
+
+    async def personal(self, user_input: ConversationInput) -> bool | None:
+        """Лайк своим голосом не использует владельца музыкальной очереди."""
+        if not self.music.current() or not self.music.options.get("like"):
+            return False
+        satellite, device, context = (
+            user_input.satellite_id, user_input.device_id, user_input.context
+        )
+        if not satellite:
+            return None
+        if self.busy or monotonic() < self.until:
+            return False
+        stations = self.music.rating_stations()
+        target = next((row for row in stations if row.satellite_id == satellite), None)
+        uri = self.playing_uri(target)
+        self.busy = True
+        self.until = monotonic() + DEDUP_SECONDS
+        try:
+            # Сначала фиксируем плеер и URI, но запрос личности не ждёт очереди MA.
+            profile = await current_profile(self.hass, satellite, device, context)
+            speakers = self.entry.runtime_data.get("speakers")
+            if (
+                not profile or not (profile_id := profile.get("profile_id"))
+                or not speakers or not speakers.allows(profile_id, device, satellite)
+            ):
+                return None
+            if not target or not uri:
+                return False
+            liked = False
+            with suppress(HomeAssistantError, TimeoutError):
+                async with asyncio.timeout(10):
+                    if await self.can_control(target, context):
+                        liked = await self.favorite(
+                            stations, target, None, uri, context, profile_id=profile_id, speaker_device=device
+                        )
+            if target in self.music.rating_stations():
+                await self.result(target, liked, context)
+            return liked
+        finally:
+            self.busy = False
+
+    async def can_control(self, target, context):
+        if not await async_can_read(self.hass, context, target.satellite_id):
+            return False
+        if context.user_id is None:
+            return True
+        user = await self.hass.auth.async_get_user(context.user_id)
+        return bool(user and user.is_active and user.permissions.check_entity(target.player, POLICY_CONTROL))
+
+    def playing_uri(self, row):
+        player = self.music.state(row.player) if row and row.player else None
+        return player.attributes.get("media_content_id") if player and player.state == "playing" else None
+
+    async def result(self, target, liked, context):
+        await self.feedback(
+            target, "led_show", context, effect="",
+            color="#00FF44" if liked else "#FFAA00", seconds=2,
+        )
+        if liked:
+            await self.feedback(target, "clock_show_face", context, face="Love", seconds=2)
 
     def queue_identity(self, row, queue):
         state = self.music.state(row.player)
@@ -209,66 +270,140 @@ class Ratings:
             None,
         )
 
-    async def favorite(self, stations, target, binding, uri, context):
-        queue = await self.music.queue(target.player, context)
-        item = (queue.get("current_item") or {}).get("media_item") or {}
-        if item.get("uri") != uri:
+    async def favorite(self, stations, target, binding, uri, context, *, profile_id=None, speaker_device=None):
+        from music_assistant_client.exceptions import MusicAssistantClientException
+        from music_assistant_models.errors import MusicAssistantError
+
+        if not self.music.current() or self.playing_uri(target) != uri:
             return False
-        initial = self.queue_identity(target, queue)
+        active_queue = self.music.state(target.player).attributes.get("active_queue")
+        queue = await self.music.queue(target.player, context)
         if (
-            not initial
-            or not (leader := self.leader(stations, initial))
-            or not leader.player
+            self.queue_uri(queue) != uri
+            or not (initial := self.queue_identity(target, queue))
+            or (active_queue and (queue_id := queue.get("queue_id")) and active_queue != queue_id)
         ):
+            return False
+        leader = self.leader(stations, initial)
+        if not leader or not leader.player:
             return False
         playing = self.playing(stations)
         if target.player not in playing:
             return False
-        for row in stations:
-            if row.player in playing and row is not target and row is not leader:
-                current = self.queue_identity(
-                    row, await self.music.queue(row.player, context)
-                )
-                if initial != current:
+        server = leader.config_entry
+        mass = loaded_mass(self.hass, server)
+        if mass is None:
+            return False
+        speakers = self.entry.runtime_data.get("speakers")
+        tokens = speakers.tokens if speakers is not None else None
+
+        def fresh():
+            if (
+                not self.music.current()
+                or self.playing_uri(target) != uri
+                or self.music.state(target.player).attributes.get("active_queue") != active_queue
+                or loaded_mass(self.hass, server) is not mass
+                or (binding is not None and entity_id(self.hass, binding) != target.event)
+            ):
+                return False
+            current = self.music.rating_stations()
+            return (
+                target in current
+                and self.leader(current, initial) == leader
+                and self.playing(current) == playing
+            )
+
+        def account_for(profile_id):
+            if tokens is None or (profile := speakers.profiles.get(profile_id)) is None:
+                return None
+            if spoken and not speakers.allows(profile_id, speaker_device, target.satellite_id):
+                return None
+            return tokens.for_profile(profile_id, profile["music"], server, mass)
+
+        # Соседи могут играть только одну и ту же групповую очередь. Ведущего
+        # и ведомого перечитываем последними: оба могли сменить очередь.
+        checks = [row for row in stations if row.player in playing and row not in (target, leader)]
+        checks.append(leader)
+        if target is not leader:
+            checks.append(target)
+
+        async def recheck():
+            for row in checks:
+                queue = await self.music.queue(row.player, context)
+                if initial != self.queue_identity(row, queue) or self.queue_uri(queue) != uri:
                     return False
-        # Пока проверяли группу, ведущий мог сменить трек.
-        latest = self.queue_identity(
-            leader, await self.music.queue(leader.player, context)
-        )
-        if initial != latest:
-            return False
-        # Ведомый мог перейти на свою очередь, не переставая играть.
-        if target is not leader and initial != self.queue_identity(
-            target, await self.music.queue(target.player, context)
-        ):
-            return False
-        # Ответ очереди может отставать от состояния целевого плеера в HA.
-        player = self.music.state(target.player)
-        if not player or player.attributes.get("media_content_id") != uri:
-            return False
-        current = self.music.rating_stations()
-        if (
-            not self.music.current()
-            or entity_id(self.hass, binding) != target.event
-            or target not in current
-            or self.leader(current, initial) != leader
-            or self.playing(current) != playing
-        ):
-            return False
-        server = self.hass.config_entries.async_get_entry(leader.config_entry)
-        if not server or server.domain != MA or server.state is not ConfigEntryState.LOADED:
-            return False
+            return fresh()
 
-        from music_assistant_client.exceptions import MusicAssistantClientException
-        from music_assistant_models.errors import MusicAssistantError
+        async def owner():
+            # HA теряет userid при декодировании. Запрашиваем сырую очередь
+            # самой станции: ведущий мог продолжить играть после её выхода из группы.
+            if not target.ma_id:
+                raise SpeakerError("stale")
+            queue = await mass.send_command(
+                "player_queues/get_active_queue", require_schema=QUEUE_USERID_SCHEMA,
+                player_id=target.ma_id,
+            )
+            if (
+                not queue
+                or not queue.get("queue_id")
+                or self.queue_identity(target, queue) != initial
+                or self.queue_uri(queue) != uri
+            ):
+                raise SpeakerError("stale")
+            return queue["current_item"].get("userid")
 
-        # Кнопка favorite_now_playing выбрала бы трек заново уже на сервере MA.
+        async def recheck_owner(userid):
+            return await recheck() and await owner() == userid and fresh()
+
         try:
-            async with asyncio.timeout(10):
-                await server.runtime_data.mass.music.add_item_to_favorites(uri)
-        except (MusicAssistantClientException, MusicAssistantError, OSError):
+            spoken = profile_id is not None
+            personal_write = supports_personal(mass)
+            info = getattr(mass, "server_info", None)
+            # В 2.11.0rc13 уже можно читать userid, но личная запись разрешена
+            # только на стабильной версии.
+            if info is None or info.schema_version < QUEUE_USERID_SCHEMA:
+                if spoken or personal_write or (tokens is not None and tokens.has_for_server(server)):
+                    return False
+                if not await recheck():
+                    return False
+                await mass.music.add_item_to_favorites(uri)
+                return True
+
+            if spoken and not personal_write:
+                return False
+            userid = await owner()
+            if not spoken:
+                ha_user = await mass.auth.get_current_user() if userid is not None else None
+                if userid is None or userid == ha_user.user_id:
+                    if not await recheck_owner(userid):
+                        return False
+                    await mass.music.add_item_to_favorites(uri)
+                    return True
+                if (
+                    not personal_write or tokens is None
+                    or (profile_id := tokens.profile_for_user(mass, userid)) is None
+                ):
+                    return False
+            account = account_for(profile_id)
+            if account is None or not fresh() or (not spoken and account.user_id != userid):
+                return False
+
+            # Кнопка favorite_now_playing выбрала бы трек заново уже на сервере MA.
+            async with tokens.verified_client(account) as client:
+                if (
+                    (spoken and not await self.can_control(target, context))
+                    or not await recheck_owner(userid)
+                    or account_for(profile_id) is not account
+                ):
+                    return False
+                await client.music.add_item_to_favorites(uri)
+        except (MusicAssistantClientException, MusicAssistantError, OSError, SpeakerError):
             return False
         return True
+
+    @staticmethod
+    def queue_uri(queue):
+        return ((queue.get("current_item") or {}).get("media_item") or {}).get("uri")
 
     def playing(self, stations):
         return {

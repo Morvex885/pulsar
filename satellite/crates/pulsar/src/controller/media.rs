@@ -17,7 +17,7 @@ impl Controller {
             self.phase,
             self.announcing,
             self.timer_ringing,
-            self.closing_earcon,
+            self.closing_earcon || self.enroll_active,
             self.thinking.is_playing(),
         );
         if want == self.ducked {
@@ -89,6 +89,8 @@ impl Controller {
     pub(super) fn set_muted(&mut self, m: bool) {
         self.st.muted = m;
         if m {
+            self.cancel_enrollment(false);
+            self.discard_question();
             self.interrupt_thinking_cue();
         }
         self.mixer.set_muted(m);
@@ -135,7 +137,7 @@ impl Controller {
             self.arbitrating,
             self.announcing,
             self.timer_ringing,
-            self.closing_earcon,
+            self.closing_earcon || self.enroll_active,
         ) {
             return;
         }
@@ -151,6 +153,7 @@ impl Controller {
             || self.announcing
             || self.timer_ringing
             || self.closing_earcon
+            || self.enroll_active
             || self.player.state(Channel::Announce) != PlayState::Idle
         {
             return;
@@ -192,6 +195,8 @@ impl Controller {
     pub(super) fn on_media_command(&mut self, cmd: MediaCommandRequest) {
         if let Some(url) = cmd.media_url {
             if cmd.announcement == Some(true) {
+                self.cancel_enrollment(false);
+                self.discard_question();
                 // Media-player announcements report completion through state only.
                 self.announcing = true;
                 self.announce_seq += 1;

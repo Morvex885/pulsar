@@ -17,20 +17,52 @@ from .const import DOMAIN
 from .language import PACKS, message, translation_errors
 from .llm import _profile_text
 from .music import MA
-from .music_panel import async_music_playlists, async_music_status
+from .music_mcp import loaded_servers
+from .music_panel import async_music_playlists, async_music_status, validate_profile_music
 from .settings import SettingsError, apply_change, revision, snapshot, validate_template
 from .skill_tools import async_agent_guide, available_tools
 from .skills import SKILLS, render_response
+from .speaker_api import SpeakerError
 from .voice import VoiceError, async_start_voice, async_voice_status
 
 _LOGGER = logging.getLogger(__name__)
 _FRONTEND = Path(__file__).parent / "frontend"
 _SAVING = f"{DOMAIN}_panel_saving"
+_NULLABLE_TEXT = p.Any(None, str)
+_PROFILE_ACCOUNT = {p.Optional(key): _NULLABLE_TEXT for key in ("server", "username")}
+_PROFILE_MUSIC = p.Schema({
+    **_PROFILE_ACCOUNT,
+    **{p.Optional(key): _NULLABLE_TEXT for slot in ("wave", "favorites", "default")
+       for key in (slot, f"{slot}_server")},
+})
+_SPEAKER_ACTIONS = {
+    "begin": p.Schema({p.Required("station"): str, p.Optional("name"): str}),
+    "cancel": p.Schema({p.Required("station"): str, p.Required("session"): str}),
+    "rename": p.Schema({p.Required("id"): str, p.Required("name"): str}),
+    "rerecord": p.Schema({p.Required("id"): str}),
+    "delete": p.Schema({p.Required("id"): str}),
+    "delete_conflict": p.Schema({
+        p.Required("id"): str, p.Required("name"): str,
+        p.Required("profile_revision"): p.All(int, p.Range(min=1)),
+    }),
+    "sharing": p.Schema({
+        p.Required("id"): str, p.Required("sharing"): p.In(("inherit", "always", "never")),
+    }),
+    "defaults": p.Schema({p.Required("share_default"): bool, p.Required("llm_enabled"): bool}),
+    "music": p.Schema({p.Required("id"): str, p.Required("music"): _PROFILE_MUSIC}),
+}
+_SPEAKER_ERRORS = frozenset({
+    "unsupported", "busy", "invalid", "conflict", "not_found", "unavailable",
+    "encryption_required", "storage", "stale", "tts", "timeout", "already_saved",
+})
 
 
 def _build_id() -> str:
     digest = hashlib.sha256()
-    for name in ("panel.js", "elements.js", "editors.js", "music-setup.js", "voice.js", "panel.css"):
+    for name in (
+        "panel.js", "elements.js", "editors.js", "music-setup.js", "speakers.js",
+        "voice.js", "panel.css",
+    ):
         digest.update((_FRONTEND / name).read_bytes())
     return digest.hexdigest()[:16]
 
@@ -47,6 +79,9 @@ async def async_register_panel(hass: HomeAssistant) -> None:
         _voice_remove,
         _music_status,
         _music_playlists,
+        _speaker_status,
+        _speaker_change,
+        _speaker_token,
     ):
         websocket_api.async_register_command(hass, handler)
     build = await hass.async_add_executor_job(_build_id)
@@ -144,6 +179,87 @@ async def _voice_status(hass, connection, msg):
         connection.send_result(msg["id"], await async_voice_status(hass, entry))
 
 
+async def _speaker_response(hass, connection, msg, operation, *args):
+    if not (entry := _entry(hass, connection, msg)):
+        return
+    speakers = entry.runtime_data.get("speakers")
+    try:
+        if speakers is None:
+            raise SpeakerError("unavailable")
+        snapshot = await getattr(speakers, operation)(*args)
+        if (
+            hass.config_entries.async_get_entry(entry.entry_id) is not entry
+            or entry.state is not ConfigEntryState.LOADED
+            or entry.runtime_data.get("speakers") is not speakers
+        ):
+            raise SpeakerError("stale")
+    except SpeakerError as err:
+        code = err.code if err.code in _SPEAKER_ERRORS else "unavailable"
+        key = "token_invalid" if operation == "token" and code == "invalid" else code
+        connection.send_error(msg["id"], code, message(hass, f"speaker_error_{key}"))
+        return
+    connection.send_result(msg["id"], {
+        **snapshot,
+        "servers": [
+            {"entry_id": server.entry_id, "title": server.title}
+            for server in loaded_servers(hass) if not server.disabled_by
+        ],
+    })
+
+
+@websocket_api.websocket_command(
+    {p.Required("type"): f"{DOMAIN}/speaker_status", p.Required("entry_id"): str}
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def _speaker_status(hass, connection, msg):
+    await _speaker_response(hass, connection, msg, "status")
+
+
+@websocket_api.websocket_command(
+    {
+        p.Required("type"): f"{DOMAIN}/speaker_change",
+        p.Required("entry_id"): str,
+        p.Required("revision"): p.All(int, p.Range(min=0)),
+        p.Required("action"): p.In(tuple(_SPEAKER_ACTIONS)),
+        p.Required("values"): dict,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def _speaker_change(hass, connection, msg):
+    try:
+        if type(msg["revision"]) is not int:
+            raise p.Invalid("Expected integer revision")
+        values = _SPEAKER_ACTIONS[msg["action"]](msg["values"])
+        if msg["action"] == "delete_conflict" and type(values["profile_revision"]) is not int:
+            raise p.Invalid("Expected integer profile revision")
+    except p.Invalid:
+        connection.send_error(msg["id"], "invalid_format", message(hass, "speaker_error_invalid"))
+        return
+    await _speaker_response(hass, connection, msg, "change", msg["revision"], msg["action"], values)
+
+
+@websocket_api.websocket_command(
+    {
+        p.Required("type"): f"{DOMAIN}/speaker_token",
+        p.Required("entry_id"): str,
+        p.Required("revision"): p.All(int, p.Range(min=0)),
+        p.Required("profile_id"): str,
+        p.Required("token"): p.Any(None, p.All(str, p.Length(min=1, max=8192))),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def _speaker_token(hass, connection, msg):
+    if type(msg["revision"]) is not int:
+        connection.send_error(msg["id"], "invalid_format", message(hass, "speaker_error_invalid"))
+        return
+    await _speaker_response(
+        hass, connection, msg, "token", msg["revision"], msg["profile_id"], msg["token"]
+    )
+
+
 @websocket_api.websocket_command(
     {
         p.Required("type"): f"{DOMAIN}/music_status",
@@ -172,6 +288,8 @@ async def _music_status(hass, connection, msg):
         p.Required("server"): str,
         p.Required("search"): p.All(str, p.Length(max=128)),
         p.Required("offset"): object,
+        p.Optional("profile_id"): str,
+        p.Optional("account"): p.Schema(_PROFILE_ACCOUNT),
     }
 )
 @websocket_api.require_admin
@@ -181,7 +299,7 @@ async def _music_playlists(hass, connection, msg):
     if type(offset) is not int or offset < 0:
         connection.send_error(msg["id"], "invalid_format", message(hass, "playlist_offset"))
         return
-    if not _entry(hass, connection, msg):
+    if not (entry := _entry(hass, connection, msg)):
         return
     server = hass.config_entries.async_get_entry(msg["server"])
     if (
@@ -193,15 +311,53 @@ async def _music_playlists(hass, connection, msg):
         )
         return
 
+    profile_id = msg.get("profile_id")
+    speakers = entry.runtime_data.get("speakers")
+    profile = None
+    music = None
+    username = None
+    if profile_id is not None:
+        profile = speakers and speakers.profiles.get(profile_id)
+        if not profile:
+            connection.send_error(msg["id"], "not_found", message(hass, "speaker_error_not_found"))
+            return
+        music = profile["music"]
+        try:
+            account = validate_profile_music(hass, msg.get("account", {
+                "server": music.get("server"), "username": music.get("username"),
+            }))
+            if account.get("server") != server.entry_id:
+                raise SpeakerError("invalid")
+        except SpeakerError:
+            connection.send_error(msg["id"], "invalid_format", message(hass, "speaker_error_invalid"))
+            return
+        username = account.get("username")
+    elif "account" in msg:
+        connection.send_error(msg["id"], "invalid_format", message(hass, "speaker_error_invalid"))
+        return
+
     from music_assistant_models.errors import MusicAssistantError
 
     try:
         playlists = await async_music_playlists(
-            hass, server.entry_id, msg["search"], offset, connection.context(msg)
+            hass, server.entry_id, msg["search"], offset, connection.context(msg),
+            username=username,
         )
     except (HomeAssistantError, MusicAssistantError, ClientError, OSError):
         connection.send_error(msg["id"], "playlist_failed", message(hass, "playlist_failed"))
     else:
+        if profile is not None and (
+            hass.config_entries.async_get_entry(entry.entry_id) is not entry
+            or entry.state is not ConfigEntryState.LOADED
+            or entry.runtime_data.get("speakers") is not speakers
+            or not (current := speakers.profiles.get(profile_id))
+            or current["music"] != music
+            or hass.config_entries.async_get_entry(server.entry_id) is not server
+            or server.state is not ConfigEntryState.LOADED
+            or server.disabled_by
+        ):
+            connection.send_error(msg["id"], "stale", message(hass, "speaker_error_stale"))
+            return
         connection.send_result(msg["id"], playlists)
 
 

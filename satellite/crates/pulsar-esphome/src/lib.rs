@@ -78,11 +78,21 @@ impl ApiHandle {
     /// (1, 2, …) that `VoiceStartFailed` and `VoiceAudioOverflow` carry when they happen
     /// during this run.
     pub fn voice_request_start(&self, wake_word_phrase: impl Into<String>) -> u64 {
+        self.request_start(wake_word_phrase.into(), None)
+    }
+
+    /// Подтверждает объявление и открывает микрофон только для его владельца.
+    pub fn voice_request_start_after(&self, route: AnnounceRoute) -> u64 {
+        self.request_start(String::new(), Some(route))
+    }
+
+    fn request_start(&self, phrase: String, announce: Option<AnnounceRoute>) -> u64 {
         let run = self.shared.run_seq.get() + 1;
         self.shared.run_seq.set(run);
         self.send(Cmd::VoiceRequestStart {
             run,
-            phrase: wake_word_phrase.into(),
+            phrase,
+            announce,
         });
         run
     }
@@ -98,9 +108,9 @@ impl ApiHandle {
         self.send(Cmd::VoiceSendAudio(pcm));
     }
 
-    /// VoiceAssistantAnnounceFinished for an HA announcement.
-    pub fn voice_announce_finished(&self, success: bool) {
-        self.send(Cmd::VoiceAnnounceFinished(success));
+    /// Завершает объявление, не отправляя подтверждение новому владельцу Assist.
+    pub fn voice_announce_finished(&self, route: AnnounceRoute, success: bool) {
+        self.send(Cmd::VoiceAnnounceFinished { route, success });
     }
 
     /// The same message for the current run's TTS answer (HA stays "responding" from TTS_START
@@ -108,6 +118,20 @@ impl ApiHandle {
     /// next `voice_request_start`: it belongs to the previous owner's run.
     pub fn voice_answer_finished(&self, success: bool) {
         self.send(Cmd::VoiceAnswerFinished(success));
+    }
+
+    /// Снимает перехват вопроса в HA, если объявление ещё не пришло.
+    pub fn speaker_question_interrupted(&self, client: u64, token: String) {
+        self.send(Cmd::SpeakerQuestionInterrupted { client, token });
+    }
+
+    /// Завершает запрос, если клиент всё ещё владеет тем же сеансом Assist.
+    pub fn speaker_reply(&self, client: u64, call_id: u32, result: Result<Vec<u8>, String>) {
+        self.send(Cmd::SpeakerReply {
+            client,
+            call_id,
+            result,
+        });
     }
 
     /// Публикует фактические слова активации и при необходимости добавляет восстановленную модель.

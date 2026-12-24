@@ -71,9 +71,10 @@
 **Try it:** with «Алиса» selected, say “Алиса, what time is it?” in the language of your pipeline.
 If the ring flashes red, check the HA connection and the selected assistant.
 
-**Next, we recommend [setting up the Pulsar integration](#pulsar-integration)** on Home Assistant
-2026.12.2 or later. It adds music control, weather forecasts and exchange rates to Assist.
-You can also set up Alisa’s Russian voice there.
+ESPHome is enough for basic Assist commands. [Set up the Pulsar integration](#pulsar-integration)
+to configure Alisa’s Russian voice, control Music Assistant, and ask about the weather and
+exchange rates. You can also record voice profiles on compatible speakers. Add the integration
+once for all speakers in your home. It requires Home Assistant 2026.12.2 or later.
 
 <details>
 <summary>Terminal commands and Windows/macOS notes</summary>
@@ -159,6 +160,7 @@ the [model](#model-specific-notes).
 | Entity | What it does |
 |---|---|
 | Assist satellite | Voice assistant: wake word selection, timers, announcements (`assist_satellite.announce`), and conversation follow-up |
+| Sensor “Speaker” | The name from the last utterance or `unknown`. Use the integration, not a stored sensor value, for the current command |
 | Switch “Microphones” | On means the speaker listens; off means it does not (muted in HA or with the button). Previously named “Mute microphones” with the opposite polarity. Turning it off sets the HA mute; turning it on clears it if the button mute is not active. If muted only in HA, press the mute button twice: the first press sets the button mute; the second clears both mutes. See [Mini](#mini) and [Lite](#lite) for those models |
 | Number “Follow-up duration” | How long to wait for the next utterance when HA continues the conversation after a reply: 0–10 s, default 10; 0 disables follow-up listening |
 | Number “Command start offset” | Keeps the beginning of a command spoken without pausing after the wake word («Алиса который час», “Alisa, what time is it?”). The request includes audio from the wake word detection point, adjusted by this offset in milliseconds: −100…200, default 0. If the transcript includes the tail of the wake word, increase it by 10–20; if the start of the command gets cut off, decrease it. Increasing it beyond the time the speaker takes to confirm the wake word (usually 150–250 ms) has no further effect: the request starts at confirmation. Persists across restarts. Replaces “Command right after wake word”; after updating, you can delete that switch if HA still shows it as unavailable |
@@ -295,15 +297,15 @@ If “Nearest station answers” is off, or packets cannot get through (for exam
 
 ## Pulsar integration
 
-For **Home Assistant 2026.12.2 or later**, we recommend setting up the Pulsar integration.
-It adds three Assist skills and lets Alisa read replies aloud in Russian.
-Set it up once for all the speakers in your home.
+The integration requires **Home Assistant 2026.12.2 or later**. Set it up once for all the
+speakers in your home.
 
 | Feature | Example | Requirements |
 |---|---|---|
 | <img src="docs/assets/assist-music.svg" width="18" align="absmiddle" alt="">&nbsp; **Music** | “Play music” | Music Assistant |
 | <img src="docs/assets/assist-weather.svg" width="18" align="absmiddle" alt="">&nbsp; **Weather** | “Do I need an umbrella tomorrow?” | Weather in HA |
 | <img src="docs/assets/assist-rates.svg" width="18" align="absmiddle" alt="">&nbsp; **Exchange rates** | “What's the exchange rate for dollars?” | Central bank or your sensor |
+| **Voice profiles** | “Remember my voice” | Compatible speaker and Assist STT and TTS |
 | <img src="docs/assets/assist-voice.svg" width="18" align="absmiddle" alt="">&nbsp; **Alisa voice** | Spoken replies in Russian | [Pulsar Voices](https://github.com/Morvex885/pulsar-voices) and Supervisor |
 
 ### Set up Pulsar from Marketplace
@@ -362,6 +364,28 @@ Select an agent to override the default. Choose **Use default mode** to follow t
 </details>
 
 <details>
+<summary>Voice profiles</summary>
+
+The speaker may confuse similar voices or recognize your voice in a recording. **Do not rely on voice recognition for access control**, such as unlocking a door. Voice profiles do not change Home Assistant permissions.
+
+The speaker checks the recognition model in its firmware before enabling profiles. Support is experimental on devices we haven’t tested. If the speaker doesn’t recognize you, reduce background noise and try a longer question.
+
+Recording requires the [Pulsar integration](#pulsar-integration) and Assist speech recognition and synthesis. Without the integration, the regular HA agent handles “Remember my voice” and no profile is created on the speaker.
+
+- Say “Remember my voice”. Wait for the tone before saying your name, then for the next tone before answering yes or no. If the answer is unclear, the speaker asks once more.
+- Or open **Pulsar → Voice profiles → Add voice**, choose a speaker and select **Start voice recording**. Leave the name blank to answer the same questions by voice, or enter a name to start with the first phrase. Use this panel to re-record or delete a profile.
+- Repeat each phrase **after the tone**, without a wake word. The tone plays even if **Wake sound** is off. Say “Stop” or “Enough”, or cancel in the panel. The original remains in use until the replacement is saved. To check recognition, ask “Who am I?”.
+- One person should say five phrases without music. You have **12 attempts**, including retries. Recording stops after two consecutive attempts with too little speech or five minutes of inactivity.
+- To delete your own profile, say “Forget my voice”, “Delete my voice” or “Forget me”. Check the name the speaker reads out. After the tone, say **“Yes, delete my voice”** or “No”. “Yes” alone may be too short for the second voice check. Both utterances must match the same profile. You can’t select someone else’s profile by name.
+- Deletion removes the original, all copies, personal music settings and the Music Assistant token stored in Pulsar. The original speaker must be online for voice deletion. Offline speakers remove their copies when they reconnect. If voice verification fails, open the profile in the panel and select **Delete everywhere**.
+- Assist sends your spoken name, confirmation and every phrase you repeat to the speech recognition service you selected. If you use a cloud service, it receives the audio. Assist does not run these answers as commands. The speaker creates and compares voiceprints locally. It saves only profile data and voiceprints in `speakers.conf`. The name from the **Speaker** sensor may appear in HA history.
+- By default, Pulsar syncs new and existing voice profiles across compatible speakers. This requires ESPHome encryption and matching recognition models. In **Voice profiles**, you can turn off sharing for the household or for individual profiles. Updates preserve your settings. Turning off sharing keeps the original on the speaker where you recorded it. Offline speakers delete copies when they reconnect.
+- HA stores shared voiceprints and linked Music Assistant tokens in private files without encryption. Backups may include these files.
+- A separate opt-in allows the Assist agent, including cloud agents, to request the current speaker’s name. It is off by default. Conversation history is shared and MCP accounts do not switch.
+
+</details>
+
+<details>
 <summary>Rooms, playlists, likes and AI music control</summary>
 
 In **Pulsar → Music**, open **Speakers**, **AI agent**, **Quick commands** or **Voice likes**. In Speakers, select an area to check which player is matched. In Quick commands, choose a phrase, set its action and select **Done**. Select **Apply** after editing, then **Save settings** below the list. **Voice check** suggests what to say to the speaker without starting playback.
@@ -373,6 +397,8 @@ In **Pulsar → Music**, open **Speakers**, **AI agent**, **Quick commands** or 
 - Name a player exposed to Assist or its area: “Play my music in the office”. Add the spoken form as an area alias in HA if needed. If several players match, name the specific speaker. After the AI asks a follow-up question, Assist may send it your next reply directly. In that case, start a new conversation for a local command.
 - On compatible speakers you can enable local likes and a light response. A like adds the track to the Music Assistant library, not to the playlist selected for “Play my favorites”.
 - For AI requests, connect the **built-in** Music Assistant MCP server using [MCP Client](https://www.home-assistant.io/integrations/mcp/) in HA. In the agent settings, select **Device control (Assist)** and separately **Music Assistant** for the right server. Installing MCP does not select it. Save and click **Check again** in **Pulsar → Music**. If the set is selected but tools are missing, check them on the MCP server. Expose the player to Assist. If you enable the hint in **Music**, agents with that tool set (including cloud agents) can receive the player name and ID when the player is unambiguously identified. The hint requires one Music Assistant server and one available MCP connection to it. Try “What's playing on this speaker?” from the speaker, then explicitly name another room. The original Extended OpenAI Conversation with Functions does not receive HA tool sets.
+
+**Personal music.** Override any of the three sources above in a voice profile, even without a personal account. Empty fields and unknown voices use household settings. To browse and play as a user, set the MA server and username; HA needs `users.impersonate`. Personal likes also require the user’s long-lived token and MA 2.11 or later. A short «лайк» goes to the track owner, or the HA connection account if no owner is set. “Like this track” and “Add this to my playlist” mark a favorite for **the person speaking**, not an editable playlist. Repeat the command if unrecognized. Failed personal writes are never retried under another account.
 
 Local likes require the ESPHome “Voice command” event and matching track URIs in the player and the Music Assistant queue. They are not confirmation that the provider account was updated. With `library_sync_back`, Music Assistant writes changes back in the background; for example, this may like a track in Yandex Music. Write-back is not guaranteed for a track already in the library. You can use the `dislike` event in your own automations.
 
