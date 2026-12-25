@@ -84,7 +84,7 @@ pub struct ApiConfig {
     pub has_speaker_id: bool,
     /// custom_wake доступен: есть каталог `/data/pulsar/custom_wake` с валидным
     /// `phrases.txt` и библиотека с `spotter_conf_set_custom_phrase`. Тогда
-    /// появляется Text-сущность «Custom wake phrases» для правки списка фраз.
+    /// появляется Text-сущность «Custom wake word» для добавления одного слова.
     pub has_custom_wake: bool,
     /// File holding the Noise encryption key (base64 of 32 bytes, as ESPHome's `api: encryption:
     /// key`). Missing or empty file: plaintext (and provisioning with the all-zeros key). HA may

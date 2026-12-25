@@ -433,14 +433,13 @@ detector: memory and load time grow linearly, up to 32 phrases. This mode is unt
 1. Place `flags.txt`, `background.ckwsbg`, `ctc_head_fp32.tflite`, `lexicon.txt`,
    `model.tflite`, `text_embedder_fp32.tflite` and `words.txt` in
    `/data/pulsar/custom_wake`. Restrict write access to trusted users.
-2. Create a UTF-8 `phrases.txt` in that directory with one to 32 distinct
-   phrases, one per line. Each line must contain 4–18 characters, up to four
-   words in Russian letters separated by single spaces. Case is ignored.
-3. Restart Pulsar and select `custom_wake` in the Home Assistant wake word
-   selector. The detected phrase is sent to HA, so different phrases can
-   start different assistants. The configured text stays
-   on the speaker. To edit the list, select a stock wake word first, then
-   repeat steps 2 and 3.
+2. In Home Assistant, enter one of your own words in the “Custom wake word”
+   text entity (4–18 characters, up to four words in Russian letters, case
+   ignored) and save it: it is appended to `phrases.txt`. Repeat for each
+   word — up to 32. Then restart Pulsar and select `custom_wake` in the
+   wake word selector: the added word works like a regular activation
+   phrase and is sent to HA, so different phrases can start different
+   assistants.
 
 To roll back, select a stock wake word **before** removing the directory.
 If the saved model is unavailable at startup, voice activation may stop working.
