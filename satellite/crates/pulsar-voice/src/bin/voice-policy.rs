@@ -88,6 +88,7 @@ fn gate_parts(
         String,
         Option<&str>,
         Option<Identity>,
+        Option<&str>,
     ),
     Value,
 > {
@@ -95,7 +96,8 @@ fn gate_parts(
     let agent_id = str_field(req, "agent_id").ok_or_else(|| err("field agent_id is required"))?;
     let speaker = opt_str_field(req, "speaker")?;
     let identity = identity_field(req)?;
-    Ok((policy, agent_id.to_string(), speaker, identity))
+    let profile_id = opt_str_field(req, "profile_id")?;
+    Ok((policy, agent_id.to_string(), speaker, identity, profile_id))
 }
 
 fn handle(req: &Value) -> (Value, i32) {
@@ -104,8 +106,9 @@ fn handle(req: &Value) -> (Value, i32) {
     };
     let result: Result<Value, Value> = (|| match op {
         "gate" => {
-            let (policy, agent_id, speaker, identity) = gate_parts(req)?;
-            let (decision, reason) = policy_gate(policy.as_ref(), &agent_id, speaker, identity);
+            let (policy, agent_id, speaker, identity, profile_id) = gate_parts(req)?;
+            let (decision, reason) =
+                policy_gate(policy.as_ref(), &agent_id, speaker, identity, profile_id);
             Ok(json!({ "decision": decision.as_str(), "reason": reason }))
         }
         "confirm_kind" => {
@@ -119,7 +122,7 @@ fn handle(req: &Value) -> (Value, i32) {
         }
         "is_fresh" => Ok(json!({ "fresh": is_fresh(f64_field(req, "age_secs")?) })),
         "evaluate" => {
-            let (policy, agent_id, speaker, identity) = gate_parts(req)?;
+            let (policy, agent_id, speaker, identity, profile_id) = gate_parts(req)?;
             let pending = pending_field(req, false)?;
             let text = str_field(req, "text").ok_or_else(|| err("field text is required"))?;
             let now = f64_field(req, "now")?;
@@ -128,6 +131,7 @@ fn handle(req: &Value) -> (Value, i32) {
                 &agent_id,
                 speaker,
                 identity,
+                profile_id,
                 pending.as_ref(),
                 text,
                 now,
@@ -155,6 +159,7 @@ fn handle(req: &Value) -> (Value, i32) {
             let speaker = opt_str_field(req, "speaker")?;
             let policy = policy_field(req)?;
             let identity = identity_field(req)?;
+            let profile_id = opt_str_field(req, "profile_id")?;
             let now = f64_field(req, "now")?;
             let mut store = PendingStore::new();
             store.insert("conv", pending);
@@ -165,6 +170,7 @@ fn handle(req: &Value) -> (Value, i32) {
                 speaker,
                 policy.as_ref(),
                 identity,
+                profile_id,
                 now,
             );
             Ok(json!({ "status": status, "original": original }))

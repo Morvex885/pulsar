@@ -91,6 +91,11 @@ pub struct Draft {
     pub role: Option<String>,
     #[serde(default)]
     pub assistants: Vec<String>,
+    /// Stable Pulsar profile ids bound to this draft (PR #131). When set,
+    /// a turn with a known `profile_id` matches only its own draft, so two
+    /// profiles sharing a display name never inherit each other's rights.
+    #[serde(default)]
+    pub profile_ids: Vec<String>,
 }
 
 /// Published voice policy: drafts by voice name, matrix by role.
@@ -172,10 +177,29 @@ impl Decision {
 fn draft_for<'a>(
     drafts: &'a BTreeMap<String, Draft>,
     speaker: &str,
+    profile_id: Option<&str>,
 ) -> Option<(&'a str, &'a Draft)> {
     let wanted = speaker.trim().to_lowercase();
     if wanted.is_empty() {
         return None;
+    }
+    // A stable profile id wins over the display name: only the draft that
+    // owns it matches; a name-only draft is a legacy binding.
+    if let Some(pid) = profile_id.filter(|p| !p.trim().is_empty()) {
+        if let Some(found) = drafts
+            .iter()
+            .find(|(_, draft)| draft.profile_ids.iter().any(|p| p == pid))
+        {
+            return Some((found.0.as_str(), found.1));
+        }
+        // Known id but no draft owns it: fall back to the name only for
+        // drafts without explicit profile bindings.
+        return drafts
+            .iter()
+            .find(|(key, draft)| {
+                key.trim().to_lowercase() == wanted && draft.profile_ids.is_empty()
+            })
+            .map(|(key, draft)| (key.as_str(), draft));
     }
     drafts
         .iter()
@@ -241,6 +265,7 @@ pub fn policy_gate(
     agent_id: &str,
     speaker: Option<&str>,
     identity: Option<Identity>,
+    profile_id: Option<&str>,
 ) -> (Decision, String) {
     let Some(policy) = policy else {
         return (Decision::Allow, "Политика не задана.".to_string());
@@ -267,7 +292,7 @@ pub fn policy_gate(
                     "Голос не распознан:",
                 );
             };
-            let Some((_, draft)) = draft_for(&policy.drafts, speaker) else {
+            let Some((_, draft)) = draft_for(&policy.drafts, speaker, profile_id) else {
                 return guest_decision(
                     &policy.drafts,
                     &policy.matrix,
@@ -495,6 +520,7 @@ impl PendingStore {
         speaker: Option<&str>,
         policy: Option<&Policy>,
         identity: Option<Identity>,
+        profile_id: Option<&str>,
         now: f64,
     ) -> (&'static str, Option<String>) {
         let Some(pending) = self.get(conv_id, now).cloned() else {
@@ -522,7 +548,7 @@ impl PendingStore {
             let Some(speaker) = speaker else {
                 return ("pending", None);
             };
-            let confirmed = draft_for(&policy.drafts, speaker)
+            let confirmed = draft_for(&policy.drafts, speaker, profile_id)
                 .is_some_and(|(_, draft)| draft.role.as_deref() == Some("owner"));
             if !confirmed {
                 return ("pending", None);
@@ -580,6 +606,7 @@ pub fn evaluate_turn(
     agent_id: &str,
     speaker: Option<&str>,
     identity: Option<Identity>,
+    profile_id: Option<&str>,
     pending: Option<&Pending>,
     text: &str,
     now: f64,
@@ -588,8 +615,9 @@ pub fn evaluate_turn(
     if let Some(pending) = pending.filter(|p| p.expires_at > now && p.agent_id == agent_id) {
         let mut store = PendingStore::new();
         store.entries.insert("conv".to_string(), pending.clone());
-        let (status, original) =
-            store.confirm("conv", agent_id, text, speaker, policy, identity, now);
+        let (status, original) = store.confirm(
+            "conv", agent_id, text, speaker, policy, identity, profile_id, now,
+        );
         return match status {
             "denied" => TurnOutcome {
                 kind: TurnKind::Denied,
@@ -598,7 +626,8 @@ pub fn evaluate_turn(
                 original_text: None,
             },
             "confirmed" => {
-                let (decision, reason) = policy_gate(policy, agent_id, speaker, identity);
+                let (decision, reason) =
+                    policy_gate(policy, agent_id, speaker, identity, profile_id);
                 if decision == Decision::Deny {
                     TurnOutcome {
                         kind: TurnKind::Deny,
@@ -623,7 +652,7 @@ pub fn evaluate_turn(
             },
         };
     }
-    let (decision, reason) = policy_gate(policy, agent_id, speaker, identity);
+    let (decision, reason) = policy_gate(policy, agent_id, speaker, identity, profile_id);
     let kind = match decision {
         Decision::Allow => TurnKind::Execute,
         Decision::Deny => TurnKind::Deny,
@@ -660,7 +689,7 @@ mod tests {
     }
 
     fn gate(p: &Policy, agent: &str, speaker: Option<&str>, id: Option<Identity>) -> Decision {
-        policy_gate(Some(p), agent, speaker, id).0
+        policy_gate(Some(p), agent, speaker, id, None).0
     }
 
     #[test]
@@ -750,7 +779,7 @@ mod tests {
     #[test]
     fn open_when_no_policy_or_no_drafts() {
         assert_eq!(
-            policy_gate(None, AGENT, Some("Owner Name"), Some(Identity::Fresh)).0,
+            policy_gate(None, AGENT, Some("Owner Name"), Some(Identity::Fresh), None).0,
             Decision::Allow
         );
         let p = Policy::default();
@@ -857,6 +886,7 @@ mod tests {
                 Some("Owner Name"),
                 None,
                 None,
+                None,
                 100.0
             ),
             ("pending", None)
@@ -870,6 +900,7 @@ mod tests {
                 Some("Owner Name"),
                 None,
                 None,
+                None,
                 100.0
             ),
             ("pending", None)
@@ -880,6 +911,7 @@ mod tests {
                 AGENT,
                 "Не подтверждаю!",
                 Some("Owner Name"),
+                None,
                 None,
                 None,
                 100.0
@@ -897,6 +929,7 @@ mod tests {
                 Some("Guest Name"),
                 None,
                 None,
+                None,
                 100.0
             ),
             ("pending", None)
@@ -908,6 +941,7 @@ mod tests {
                 AGENT,
                 "Подтверждаю!",
                 Some("owner name"),
+                None,
                 None,
                 None,
                 100.0
@@ -926,6 +960,7 @@ mod tests {
                 Some("Guest Name"),
                 Some(&p),
                 None,
+                None,
                 100.0
             ),
             ("pending", None)
@@ -938,6 +973,7 @@ mod tests {
                 "подтверждаю",
                 Some("Owner Name"),
                 Some(&p),
+                None,
                 None,
                 100.0
             ),
@@ -963,6 +999,7 @@ mod tests {
             AGENT,
             Some("Owner Name"),
             Some(Identity::Turn),
+            None,
             Some(&pending),
             "включи свет",
             100.0,
@@ -974,6 +1011,7 @@ mod tests {
             AGENT,
             Some("Owner Name"),
             Some(Identity::Turn),
+            None,
             Some(&pending),
             "подтверждаю",
             100.0,
@@ -986,6 +1024,7 @@ mod tests {
             AGENT,
             Some("Owner Name"),
             Some(Identity::Turn),
+            None,
             Some(&pending),
             "нет",
             100.0,
@@ -997,6 +1036,7 @@ mod tests {
             AGENT,
             Some("Owner Name"),
             Some(Identity::Turn),
+            None,
             None,
             "включи свет",
             100.0,
@@ -1051,6 +1091,7 @@ mod tests {
                 Some("Owner Name"),
                 Some(&p),
                 Some(Identity::Stale),
+                None,
                 100.0
             ),
             ("pending", None)
@@ -1064,9 +1105,70 @@ mod tests {
                 Some("Owner Name"),
                 Some(&p),
                 Some(Identity::Turn),
+                None,
                 100.0
             ),
             ("confirmed", Some("открой дверь".to_string()))
+        );
+    }
+}
+
+#[cfg(test)]
+mod profile_id_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn profile_id_disambiguates_same_name() {
+        let p: Policy = serde_json::from_value(json!({
+            "drafts": {
+                "Глеб": {
+                    "role": "owner", "assistants": ["agent-a"], "profile_ids": ["pid-owner"]
+                },
+            },
+            "matrix": { "owner": { "conversations": "allow" } },
+        }))
+        .unwrap();
+        // Same display name, other profile id: not the owner's draft.
+        assert_eq!(
+            policy_gate(
+                Some(&p),
+                "agent-a",
+                Some("Глеб"),
+                Some(Identity::Turn),
+                Some("pid-other")
+            )
+            .0,
+            Decision::Deny
+        );
+        // Own profile id: allowed.
+        assert_eq!(
+            policy_gate(
+                Some(&p),
+                "agent-a",
+                Some("Глеб"),
+                Some(Identity::Turn),
+                Some("pid-owner")
+            )
+            .0,
+            Decision::Allow
+        );
+        // Legacy draft without profile_ids still matches by name.
+        let legacy: Policy = serde_json::from_value(json!({
+            "drafts": { "Глеб": { "role": "owner", "assistants": ["agent-a"] } },
+            "matrix": { "owner": { "conversations": "allow" } },
+        }))
+        .unwrap();
+        assert_eq!(
+            policy_gate(
+                Some(&legacy),
+                "agent-a",
+                Some("Глеб"),
+                Some(Identity::Turn),
+                Some("pid-any")
+            )
+            .0,
+            Decision::Allow
         );
     }
 }
