@@ -61,8 +61,8 @@ const DRAIN_SLACK: Duration = Duration::from_millis(500);
 /// Writer progress of an output item, reported on the GLib thread.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum OutEvent {
-    /// The first samples went to the device.
-    Started(u64),
+    /// PCM открыт и готов к выводу (для первого запуска или подтверждённого Resume).
+    Started(u64, u64),
     /// The last sample has been played.
     PlayedOut(u64),
     /// The PCM could not be opened or failed for good.
@@ -189,8 +189,149 @@ impl Feed {
 
 enum Cmd {
     Start(u64, Arc<Feed>),
+    Pause,
+    Resume(u64),
     Flush,
     Quit,
+}
+
+enum RecentChunk {
+    Audio(VecDeque<u8>),
+    Silence(usize),
+}
+
+/// Буфер последних сырых (до усиления) кадров аудио и вставок тишины, записанных в ALSA,
+/// чтобы при Pause вернуть только непрозвучавшие кадры аудио обратно в начало Feed.
+#[derive(Default)]
+struct RecentAudio {
+    chunks: VecDeque<RecentChunk>,
+    total_frames: usize,
+}
+
+impl RecentAudio {
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.total_frames = 0;
+    }
+
+    fn trim_to(&mut self, max_frames: usize) {
+        let mut excess = self.total_frames.saturating_sub(max_frames);
+        while excess > 0 {
+            let Some(front) = self.chunks.front_mut() else {
+                self.total_frames = 0;
+                return;
+            };
+            match front {
+                RecentChunk::Silence(n) => {
+                    if *n <= excess {
+                        excess -= *n;
+                        self.total_frames -= *n;
+                        self.chunks.pop_front();
+                    } else {
+                        *n -= excess;
+                        self.total_frames -= excess;
+                        excess = 0;
+                    }
+                }
+                RecentChunk::Audio(buf) => {
+                    let frames = buf.len() / FRAME_BYTES;
+                    if frames <= excess {
+                        excess -= frames;
+                        self.total_frames -= frames;
+                        self.chunks.pop_front();
+                    } else {
+                        buf.drain(..excess * FRAME_BYTES);
+                        self.total_frames -= excess;
+                        excess = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_audio(&mut self, bytes: impl ExactSizeIterator<Item = u8>, max_frames: usize) {
+        if max_frames == 0 {
+            self.clear();
+            return;
+        }
+        let incoming_frames = bytes.len() / FRAME_BYTES;
+        if incoming_frames == 0 {
+            return;
+        }
+        let usable_bytes = incoming_frames * FRAME_BYTES;
+        if incoming_frames >= max_frames {
+            self.clear();
+            let skip = (incoming_frames - max_frames) * FRAME_BYTES;
+            let buf: VecDeque<u8> = bytes.take(usable_bytes).skip(skip).collect();
+            self.total_frames = max_frames;
+            self.chunks.push_back(RecentChunk::Audio(buf));
+            return;
+        }
+        match self.chunks.back_mut() {
+            Some(RecentChunk::Audio(buf)) => buf.extend(bytes.take(usable_bytes)),
+            _ => self
+                .chunks
+                .push_back(RecentChunk::Audio(bytes.take(usable_bytes).collect())),
+        }
+        self.total_frames += incoming_frames;
+        self.trim_to(max_frames);
+    }
+
+    fn push_silence(&mut self, frames: usize, max_frames: usize) {
+        if frames == 0 {
+            return;
+        }
+        if max_frames == 0 {
+            self.clear();
+            return;
+        }
+        if frames >= max_frames {
+            self.clear();
+            self.chunks.push_back(RecentChunk::Silence(max_frames));
+            self.total_frames = max_frames;
+            return;
+        }
+        match self.chunks.back_mut() {
+            Some(RecentChunk::Silence(n)) => *n = n.saturating_add(frames),
+            _ => self.chunks.push_back(RecentChunk::Silence(frames)),
+        }
+        self.total_frames += frames;
+        self.trim_to(max_frames);
+    }
+
+    fn restore_unplayed(&mut self, queued_frames: usize, st: &mut FeedState) -> usize {
+        let mut rem = queued_frames.min(self.total_frames);
+        let mut restored = 0;
+        // Обходим историю от самых свежих кадров к более старым: тишину (keep_alive / drain pad)
+        // пропускаем, а непрозвучавшие кадры аудио возвращаем в начало очереди Feed.
+        for chunk in self.chunks.iter().rev() {
+            if rem == 0 {
+                break;
+            }
+            match chunk {
+                RecentChunk::Silence(n) => {
+                    rem = rem.saturating_sub(*n);
+                }
+                RecentChunk::Audio(buf) => {
+                    let avail = buf.len() / FRAME_BYTES;
+                    let take = rem.min(avail);
+                    if take > 0 {
+                        let start = (avail - take) * FRAME_BYTES;
+                        for b in buf.range(start..avail * FRAME_BYTES).rev().copied() {
+                            st.data.push_front(b);
+                        }
+                        restored += take;
+                        rem -= take;
+                    }
+                }
+            }
+        }
+        if restored > 0 {
+            st.limiter = Limiter::default();
+        }
+        self.clear();
+        restored
+    }
 }
 
 struct Item {
@@ -202,6 +343,7 @@ struct Item {
 
 /// Owned by the GLib thread's backend.
 pub(crate) struct Output {
+    tag: &'static str,
     cmds: Sender<Cmd>,
     /// f32 bits of the channel gain the writer applies (playsink's volume would act on PCM that
     /// is already queued, up to ~2 s late).
@@ -214,6 +356,7 @@ impl Output {
     /// Starts the writer thread on the model's playback PCM; `notify` runs on that thread.
     pub(crate) fn spawn(
         model: &'static Model,
+        tag: &'static str,
         notify: Box<dyn Fn(OutEvent) + Send>,
     ) -> Option<Output> {
         let (cmds, rx) = mpsc::channel();
@@ -227,19 +370,23 @@ impl Output {
             cur: None,
             pcm: None,
             phase: Phase::Priming,
+            paused: false,
             started: false,
+            start_seq: 0,
             drain_deadline: None,
             pad_left: 0,
             buffer_frames: 0,
             period_frames: 0,
             silence: Vec::new(),
+            recent: RecentAudio::default(),
         };
         let thread = std::thread::Builder::new()
-            .name("announce-out".into())
+            .name(format!("{tag}-out"))
             .spawn(move || w.run(&rx))
             .inspect_err(|e| error!("{}", messages::announce_thread(language(), e)))
             .ok()?;
         Some(Output {
+            tag,
             cmds,
             gain,
             item: None,
@@ -272,7 +419,7 @@ impl Output {
         });
         let reader_feed = Arc::clone(&feed);
         std::thread::Builder::new()
-            .name("announce-rd".into())
+            .name(format!("{}-rd", self.tag))
             .spawn(move || read_feed(src, &reader_feed))
             .inspect_err(|e| error!("{}", messages::announce_reader_thread(language(), e)))
             .ok()?;
@@ -292,6 +439,16 @@ impl Output {
     pub(crate) fn set_gain(&self, gain: f64) {
         #[allow(clippy::cast_possible_truncation, reason = "a gain 0..1")]
         self.gain.store((gain as f32).to_bits(), Ordering::Relaxed);
+    }
+
+    /// Ставит вывод на паузу: возвращает непрозвучавшие кадры в очередь и закрывает PCM.
+    pub(crate) fn pause(&self) {
+        let _ = self.cmds.send(Cmd::Pause);
+    }
+
+    /// Возобновляет вывод после паузы с токеном подтверждения `seq`.
+    pub(crate) fn resume(&self, seq: u64) {
+        let _ = self.cmds.send(Cmd::Resume(seq));
     }
 
     /// Drops the current item: queued PCM is discarded and the device stops at once.
@@ -359,8 +516,11 @@ struct Writer {
     cur: Option<(u64, Arc<Feed>)>,
     pcm: Option<Pcm>,
     phase: Phase,
-    /// Started was reported for the current item.
+    paused: bool,
+    /// Started was reported for the current open PCM session.
     started: bool,
+    /// Поколение текущего запуска/возобновления для подтверждения в OutEvent::Started.
+    start_seq: u64,
     drain_deadline: Option<Instant>,
     /// Frames of the end pad still to write.
     pad_left: usize,
@@ -369,12 +529,13 @@ struct Writer {
     period_frames: usize,
     /// One period of silence.
     silence: Vec<u8>,
+    recent: RecentAudio,
 }
 
 impl Writer {
     fn run(mut self, rx: &Receiver<Cmd>) {
         loop {
-            let cmd = if self.cur.is_some() {
+            let cmd = if self.cur.is_some() && !self.paused {
                 match rx.recv_timeout(SLICE) {
                     Ok(c) => Some(c),
                     Err(RecvTimeoutError::Timeout) => None,
@@ -392,6 +553,40 @@ impl Writer {
                         Cmd::Start(item, feed) => {
                             self.reset();
                             self.cur = Some((item, feed));
+                        }
+                        Cmd::Pause => {
+                            self.paused = true;
+                            self.started = false;
+                            self.phase = Phase::Priming;
+                            self.drain_deadline = None;
+                            self.pad_left = 0;
+                            if let Some(mut pcm) = self.pcm.take() {
+                                let queued = pcm
+                                    .delay()
+                                    .ok()
+                                    .and_then(|d| usize::try_from(d).ok())
+                                    .or_else(|| {
+                                        pcm.avail_update()
+                                            .ok()
+                                            .map(|a| self.buffer_frames.saturating_sub(a))
+                                    })
+                                    .unwrap_or(0);
+                                if let Some((_, feed)) = self.cur.as_ref() {
+                                    let mut st = feed.lock();
+                                    if !st.cancelled {
+                                        self.recent.restore_unplayed(queued, &mut st);
+                                    }
+                                }
+                                self.recent.clear();
+                                let _ = pcm.drop_frames();
+                                debug!("{}", messages::announce_closed(language()));
+                            } else {
+                                self.recent.clear();
+                            }
+                        }
+                        Cmd::Resume(seq) => {
+                            self.paused = false;
+                            self.start_seq = seq;
                         }
                         Cmd::Flush => self.reset(),
                         Cmd::Quit => {
@@ -418,9 +613,12 @@ impl Writer {
             feed.cancel();
         }
         self.phase = Phase::Priming;
+        self.paused = false;
         self.started = false;
+        self.start_seq = 0;
         self.drain_deadline = None;
         self.pad_left = 0;
+        self.recent.clear();
         if let Some(mut pcm) = self.pcm.take() {
             let _ = pcm.drop_frames();
             debug!("{}", messages::announce_closed(language()));
@@ -433,6 +631,9 @@ impl Writer {
     }
 
     fn service(&mut self) {
+        if self.paused {
+            return;
+        }
         let Some((item, feed)) = self.cur.as_ref().map(|(g, f)| (*g, Arc::clone(f))) else {
             return;
         };
@@ -464,7 +665,7 @@ impl Writer {
                 self.phase = Phase::Playing;
                 if !self.started {
                     self.started = true;
-                    (self.notify)(OutEvent::Started(item));
+                    (self.notify)(OutEvent::Started(item, self.start_seq));
                 }
             } else if st.eof {
                 // Nothing left to write: play out what the device holds, if it is open.
@@ -534,7 +735,10 @@ impl Writer {
             return Ok(());
         }
         match pcm.writei(&self.silence, self.period_frames) {
-            Ok(_) => Ok(()),
+            Ok(w) => {
+                self.recent.push_silence(w, self.buffer_frames);
+                Ok(())
+            }
             Err(e) => self.recover(e),
         }
     }
@@ -599,7 +803,8 @@ impl Writer {
                     } else {
                         st.limiter = Limiter::default();
                     }
-                    st.data.drain(..w * FRAME_BYTES);
+                    self.recent
+                        .push_audio(st.data.drain(..w * FRAME_BYTES), self.buffer_frames);
                     wrote = true;
                 }
                 Err(e) => self.recover(e)?,
@@ -628,7 +833,10 @@ impl Writer {
                 break;
             }
             match pcm.writei(&self.silence[..n * FRAME_BYTES], n) {
-                Ok(w) => self.pad_left -= w,
+                Ok(w) => {
+                    self.pad_left -= w;
+                    self.recent.push_silence(w, self.buffer_frames);
+                }
                 Err(_) => break,
             }
         }
@@ -694,6 +902,8 @@ impl Writer {
                 Err(-1)
             };
             if r.is_err() {
+                // При xrun или неуспешном resume буфер ALSA сбрасывается prepare().
+                self.recent.clear();
                 r = pcm.prepare();
             }
             match r {
@@ -841,5 +1051,89 @@ mod tests {
         assert_eq!(st.writable(4.0), 1);
         st.limiter.plan(&st.data, 4.0);
         assert!(scale(i16::MAX, st.limiter.level(0)).abs_diff(29204) <= 1);
+    }
+
+    fn frame_bytes(ids: &[u16]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(ids.len() * FRAME_BYTES);
+        for &id in ids {
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn pause_restores_unplayed_tail_before_remaining_feed() {
+        let mut recent = RecentAudio::default();
+        let mut st = FeedState::default();
+        st.data.extend(frame_bytes(&[1, 2, 3, 4, 5, 6]));
+        // В ALSA ушли кадры 1..=4, в очереди Feed остались 5..=6.
+        recent.push_audio(st.data.drain(..4 * FRAME_BYTES), 8);
+        // Непрозвучавшими в буфере ALSA остаются последние 2 кадра (3, 4).
+        let restored = recent.restore_unplayed(2, &mut st);
+        assert_eq!(restored, 2);
+        let got: Vec<u8> = st.data.iter().copied().collect();
+        assert_eq!(got, frame_bytes(&[3, 4, 5, 6]));
+    }
+
+    #[test]
+    fn pause_during_drain_restores_unplayed_audio_excluding_pad_silence() {
+        let mut recent = RecentAudio::default();
+        let mut st = FeedState {
+            eof: true,
+            ..FeedState::default()
+        };
+        st.data.extend(frame_bytes(&[10, 11, 12, 13]));
+        recent.push_audio(st.data.drain(..4 * FRAME_BYTES), 8);
+        assert!(st.data.is_empty());
+        // Во время drain дописаны 3 кадра тишины; всего в ALSA остаётся 5 кадров (2 аудио + 3 тишины).
+        recent.push_silence(3, 8);
+        let restored = recent.restore_unplayed(5, &mut st);
+        assert_eq!(restored, 2);
+        let got: Vec<u8> = st.data.iter().copied().collect();
+        assert_eq!(got, frame_bytes(&[12, 13]));
+
+        // Если в ALSA осталась только тишина (queued <= tail_silence), аудио не возвращается.
+        recent.push_audio(frame_bytes(&[20, 21]).into_iter(), 8);
+        recent.push_silence(4, 8);
+        st.data.clear();
+        assert_eq!(recent.restore_unplayed(3, &mut st), 0);
+        assert!(st.data.is_empty());
+    }
+
+    #[test]
+    fn keep_alive_silence_between_audio_chunks_does_not_replay_played_audio() {
+        let mut recent = RecentAudio::default();
+        let mut st = FeedState::default();
+        // Аудио A (4 кадра), затем keep_alive тишина S (2 кадра), затем аудио B (2 кадра).
+        recent.push_audio(frame_bytes(&[1, 2, 3, 4]).into_iter(), 8);
+        recent.push_silence(2, 8);
+        recent.push_audio(frame_bytes(&[5, 6]).into_iter(), 8);
+        // В ALSA остались только S (2) + B (2) = 4 кадра; A уже прозвучало.
+        let restored = recent.restore_unplayed(4, &mut st);
+        assert_eq!(restored, 2);
+        let got: Vec<u8> = st.data.iter().copied().collect();
+        assert_eq!(got, frame_bytes(&[5, 6]));
+
+        // Если осталось 5 кадров (последний кадр A + S + B), восстанавливаются [4, 5, 6] без S.
+        recent.push_audio(frame_bytes(&[1, 2, 3, 4]).into_iter(), 8);
+        recent.push_silence(2, 8);
+        recent.push_audio(frame_bytes(&[5, 6]).into_iter(), 8);
+        st.data.clear();
+        let restored = recent.restore_unplayed(5, &mut st);
+        assert_eq!(restored, 3);
+        let got: Vec<u8> = st.data.iter().copied().collect();
+        assert_eq!(got, frame_bytes(&[4, 5, 6]));
+    }
+
+    #[test]
+    fn recent_audio_caps_retained_history_to_buffer_size() {
+        let mut recent = RecentAudio::default();
+        let mut st = FeedState::default();
+        recent.push_audio(frame_bytes(&[1, 2, 3, 4, 5]).into_iter(), 3);
+        let restored = recent.restore_unplayed(10, &mut st);
+        assert_eq!(restored, 3);
+        let got: Vec<u8> = st.data.iter().copied().collect();
+        assert_eq!(got, frame_bytes(&[3, 4, 5]));
     }
 }

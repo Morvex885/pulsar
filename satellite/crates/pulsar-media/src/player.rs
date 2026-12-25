@@ -147,6 +147,7 @@ pub(crate) enum Msg {
     Eos,
     Error(ErrorInfo),
     Warning(String),
+    #[allow(dead_code, reason = "ignored because both channels use pcm_out")]
     Buffering(i32),
     /// Of the pipeline itself; `new` is the GstState reached.
     StateChanged {
@@ -283,16 +284,16 @@ pub(crate) trait Backend: Send {
     fn now_ms(&self) -> i64;
     /// The pipeline's address (message sources are compared with it).
     fn element(&self, ch: Channel) -> *const c_void;
-    /// ANNOUNCE: item `item` of the PCM output starts (the pipeline is in NULL); false when its
-    /// output could not be set up.
-    fn out_begin(&mut self, item: u64, assist_gain: Option<Arc<AtomicU32>>) -> bool;
-    /// ANNOUNCE reached EOS and its pipeline is in NULL: the output plays the rest, then reports
-    /// PlayedOut.
-    fn out_end(&mut self);
-    /// ANNOUNCE's pipeline is in NULL: the output drops the current item and stops at once.
-    fn out_flush(&mut self);
-    /// MUSIC's pipeline reached PLAYING: its alsasink has the device open.
-    fn music_playing(&mut self);
+    /// Вывод PCM: запуск элемента `item` канала `ch` (конвейер в NULL); false при ошибке открытия.
+    fn out_begin(&mut self, ch: Channel, item: u64, assist_gain: Option<Arc<AtomicU32>>) -> bool;
+    /// Канал дошёл до EOS и переведён в NULL: вывод доигрывает остаток и шлёт PlayedOut.
+    fn out_end(&mut self, ch: Channel);
+    /// Конвейер канала в NULL: вывод сбрасывает текущий элемент и сразу останавливает PCM.
+    fn out_flush(&mut self, ch: Channel);
+    /// Канал на паузе: возвращает непрозвучавшие кадры и закрывает PCM.
+    fn out_pause(&mut self, ch: Channel);
+    /// Возобновляет вывод канала после паузы с токеном подтверждения `seq`.
+    fn out_resume(&mut self, ch: Channel, seq: u64);
 }
 
 struct PendingPlay {
@@ -403,7 +404,11 @@ struct Chan {
     buffering: bool,
     reached_playing: bool,
     music_start_reported: bool,
-    /// ANNOUNCE: the output item of the current url (0 = none).
+    /// Декодер уже дошёл до EOS и переведён в NULL; до PlayedOut активен только Output.
+    decoder_eos: bool,
+    /// Номер текущего запуска/возобновления вывода для проверки подтверждения OutEvent::Started.
+    out_start_seq: u64,
+    /// Элемент вывода PCM текущего URL (0 = нет).
     out_gen: u64,
     all_ok: bool,
     /// Network retries of the current url.
@@ -430,6 +435,8 @@ impl Chan {
             buffering: false,
             reached_playing: false,
             music_start_reported: false,
+            decoder_eos: false,
+            out_start_seq: 0,
             out_gen: 0,
             all_ok: true,
             retries: 0,
@@ -448,8 +455,8 @@ pub(crate) struct Machine {
     backend: Box<dyn Backend>,
     shared: Arc<Shared>,
     chans: [Chan; 2],
-    /// Last ANNOUNCE output item.
-    out_gen: u64,
+    /// Последний элемент вывода PCM для каждого канала.
+    out_gen: [u64; 2],
 }
 
 impl Machine {
@@ -458,7 +465,7 @@ impl Machine {
             backend,
             shared,
             chans: [Chan::new(), Chan::new()],
-            out_gen: 0,
+            out_gen: [0; 2],
         }
     }
 
@@ -499,11 +506,11 @@ impl Machine {
     fn halt(&mut self, ch: Channel, failed: bool) {
         self.cancel_retry(ch);
         self.backend.set_state(ch, GstState::Null);
-        if ch == Channel::Announce {
-            self.backend.out_flush();
-        }
+        self.backend.out_flush(ch);
         let c = &mut self.chans[ch.index()];
         c.out_gen = 0;
+        c.decoder_eos = false;
+        c.out_start_seq = 0;
         c.active = false;
         c.buffering = false;
         c.urls.clear();
@@ -536,27 +543,28 @@ impl Machine {
         );
         self.backend.set_state(ch, GstState::Null);
         // After NULL: the fdsink no longer writes the fd the output closes.
-        if ch == Channel::Announce {
-            self.backend.out_flush();
-        }
+        self.backend.out_flush(ch);
         self.backend.set_uri(ch, &uri);
-        if ch == Channel::Announce {
-            self.out_gen += 1;
-            let item = self.out_gen;
-            self.chans[ch.index()].out_gen = item;
-            if !self.backend.out_begin(item, assist_gain) {
-                error!("{}", messages::no_output(language(), ch.index(), &uri));
-                self.advance(ch, false);
-                return;
-            }
+        self.out_gen[ch.index()] += 1;
+        let item = self.out_gen[ch.index()];
+        self.chans[ch.index()].out_gen = item;
+        if !self.backend.out_begin(ch, item, assist_gain) {
+            error!("{}", messages::no_output(language(), ch.index(), &uri));
+            self.advance(ch, false);
+            return;
         }
         let now = self.backend.now_ms();
         let c = &mut self.chans[ch.index()];
         c.buffering = false;
         c.reached_playing = false;
+        c.decoder_eos = false;
+        c.out_start_seq = 0;
         c.started_ms = now;
         let want = c.want_play;
         self.set_state(ch, self.loading_or_paused(ch));
+        if !want {
+            self.backend.out_pause(ch);
+        }
         let target = if want {
             GstState::Playing
         } else {
@@ -605,9 +613,13 @@ impl Machine {
             self.chans[ch.index()].resume_ns = pos;
         }
         self.backend.set_state(ch, GstState::Null);
+        self.backend.out_flush(ch);
         let c = &mut self.chans[ch.index()];
+        c.out_gen = 0;
         c.buffering = false;
         c.reached_playing = false;
+        c.decoder_eos = false;
+        c.out_start_seq = 0;
         self.set_state(ch, self.loading_or_paused(ch));
         self.chans[ch.index()].retry_src = self.backend.timeout_add(delay, Timer::Retry(ch));
         true
@@ -631,17 +643,33 @@ impl Machine {
             self.set_state(ch, self.loading_or_paused(ch));
             return;
         }
-        let (want, buffering, reached) = (c.want_play, c.buffering, c.reached_playing);
-        let st = if want && !buffering {
-            GstState::Playing
-        } else {
-            GstState::Paused
-        };
-        self.backend.set_state(ch, st);
+        let (want, buffering, reached, eos, seq) = (
+            c.want_play,
+            c.buffering,
+            c.reached_playing,
+            c.decoder_eos,
+            c.out_start_seq,
+        );
+        if !eos {
+            let st = if want && !buffering {
+                GstState::Playing
+            } else {
+                GstState::Paused
+            };
+            self.backend.set_state(ch, st);
+        }
         if !want {
+            self.backend.out_pause(ch);
             self.set_state(ch, PlayState::Paused);
-        } else if buffering || !reached {
-            self.set_state(ch, PlayState::Loading);
+        } else {
+            if !reached {
+                self.backend.out_resume(ch, seq);
+            }
+            if buffering || !reached {
+                self.set_state(ch, PlayState::Loading);
+            } else {
+                self.set_state(ch, PlayState::Playing);
+            }
         }
     }
 
@@ -653,13 +681,11 @@ impl Machine {
         match msg {
             Msg::Eos => {
                 info!("{}", messages::eos(language(), i));
-                if ch == Channel::Announce {
-                    // Done once the output has played the rest (OutEvent::PlayedOut).
-                    self.backend.set_state(ch, GstState::Null);
-                    self.backend.out_end();
-                } else {
-                    self.advance(ch, true);
-                }
+                // Декодер завершил элемент и остаётся в NULL: до PlayedOut паузой и
+                // возобновлением управляет только Output, чтобы fdsink не получил закрытый fd.
+                self.chans[i].decoder_eos = true;
+                self.backend.set_state(ch, GstState::Null);
+                self.backend.out_end(ch);
             }
             Msg::Error(err) => {
                 error!(
@@ -681,18 +707,10 @@ impl Machine {
                 }
             }
             Msg::Warning(message) => warn!("{}", messages::player_warning(language(), i, message)),
-            // ANNOUNCE's output primes itself: queue2 drains into playsink's queue, so after the
-            // start its level does not show what is left to play, and pausing would cost what
-            // the output holds.
-            Msg::Buffering(_) if ch == Channel::Announce => {}
-            Msg::Buffering(pct) => {
-                let buf = pct < 100;
-                if buf != self.chans[i].buffering {
-                    debug!("{}", messages::buffering(language(), i, pct));
-                    self.chans[i].buffering = buf;
-                    self.apply_target_state(ch);
-                }
-            }
+            // Оба канала выводятся через pcm_out, который сам набирает буфер и подмешивает
+            // тишину при просадке сети: queue2 сливается в очередь playsink, поэтому пауза по
+            // Buffering только опустошила бы буфер вывода.
+            Msg::Buffering(_) => {}
             Msg::StateChanged { new } => {
                 if self.chans[i].resume_ns > 0
                     && new >= GstState::Paused as i32
@@ -715,17 +733,11 @@ impl Machine {
                         )
                     );
                 }
-                // ANNOUNCE is PLAYING once its output started (OutEvent::Started).
-                if new == GstState::Playing as i32 && ch == Channel::Music {
-                    self.backend.music_playing();
-                    let c = &mut self.chans[i];
-                    c.reached_playing = true;
-                    if c.want_play && !c.buffering {
-                        self.set_state(ch, PlayState::Playing);
-                    }
-                }
             }
             Msg::ClockLost => {
+                if self.chans[i].decoder_eos {
+                    return;
+                }
                 self.backend.set_state(ch, GstState::Paused);
                 self.apply_target_state(ch);
             }
@@ -733,24 +745,25 @@ impl Machine {
         }
     }
 
-    /// Progress of the ANNOUNCE output; events of an item no longer current are dropped.
-    fn on_out(&mut self, ev: OutEvent) {
-        let ch = Channel::Announce;
-        let (OutEvent::Started(item) | OutEvent::PlayedOut(item) | OutEvent::Failed(item)) = ev;
+    /// Событие вывода PCM канала; события неактуальных элементов отбрасываются.
+    fn on_out(&mut self, ch: Channel, ev: OutEvent) {
+        let (OutEvent::Started(item, _) | OutEvent::PlayedOut(item) | OutEvent::Failed(item)) = ev;
         let c = &mut self.chans[ch.index()];
         if !c.active || item != c.out_gen {
             return;
         }
         match ev {
-            OutEvent::Started(_) => {
-                if c.reached_playing {
+            OutEvent::Started(_, seq) => {
+                if c.reached_playing || seq != c.out_start_seq {
                     return;
                 }
                 c.reached_playing = true;
                 if c.want_play {
                     let id = c.item;
                     self.set_state(ch, PlayState::Playing);
-                    self.shared.send(PlayerEvent::Started { id });
+                    if ch == Channel::Announce {
+                        self.shared.send(PlayerEvent::Started { id });
+                    }
                 }
             }
             OutEvent::PlayedOut(_) => {
@@ -826,6 +839,8 @@ impl Machine {
             return;
         }
         c.want_play = false;
+        // Pause закрывает PCM в Output, поэтому возобновление снова ждёт OutEvent::Started.
+        c.reached_playing = false;
         self.apply_target_state(ch);
     }
 
@@ -836,6 +851,8 @@ impl Machine {
         }
         c.want_play = true;
         c.music_start_reported = false;
+        c.reached_playing = false;
+        c.out_start_seq += 1;
         self.apply_target_state(ch);
     }
 
@@ -903,9 +920,9 @@ pub(crate) fn on_bus(tag: usize, msg: &gst::Message) {
     });
 }
 
-/// ANNOUNCE output event, delivered on the GLib thread.
-fn on_out(ev: OutEvent) {
-    with_machine(|m| m.on_out(ev));
+/// Событие вывода PCM, доставляемое в поток GLib.
+fn on_out(ch: Channel, ev: OutEvent) {
+    with_machine(|m| m.on_out(ch, ev));
 }
 
 /// GLib timeout `tag`; true keeps it.
@@ -918,25 +935,14 @@ pub(crate) fn on_timer(tag: usize) -> bool {
 /// The firmware's GStreamer: one playbin per channel.
 struct GstBackend {
     api: &'static Api,
-    model: &'static Model,
-    // Dropped before `out`: the pipelines are in NULL when the output closes the fdsink's fd.
+    // Удаляются раньше `outs`: конвейеры переводятся в NULL до закрытия fd их fdsink.
     pipes: [Pipeline; 2],
-    out: Output,
+    outs: [Output; 2],
 }
 
 impl Backend for GstBackend {
     fn set_state(&mut self, ch: Channel, s: GstState) -> bool {
-        // MUSIC's alsasink opens the device asynchronously after this call, and dmix may switch
-        // the amplifier off when another client closes meanwhile: the gates go on here and again
-        // in `music_playing`. ANNOUNCE is not played by GStreamer (pcm_out opens the PCM itself).
-        if s == GstState::Playing && ch == Channel::Music {
-            pulsar_alsa::enable_output(self.model);
-        }
         self.pipes[ch.index()].set_state(s as i32)
-    }
-
-    fn music_playing(&mut self) {
-        pulsar_alsa::enable_output(self.model);
     }
 
     fn set_uri(&mut self, ch: Channel, uri: &str) {
@@ -947,11 +953,8 @@ impl Backend for GstBackend {
     }
 
     fn set_volume(&mut self, ch: Channel, v: f64) {
-        match ch {
-            Channel::Music => self.pipes[ch.index()].set_volume(v),
-            // ANNOUNCE's playbin stays at 1.0: its output applies the gain.
-            Channel::Announce => self.out.set_gain(v),
-        }
+        // Оба playbin остаются на 1.0: усиление сразу применяет поток вывода pcm_out.
+        self.outs[ch.index()].set_gain(v);
     }
 
     fn query_position(&mut self, ch: Channel) -> Option<i64> {
@@ -986,20 +989,28 @@ impl Backend for GstBackend {
         self.pipes[ch.index()].addr()
     }
 
-    fn out_begin(&mut self, item: u64, assist_gain: Option<Arc<AtomicU32>>) -> bool {
-        let Some(fd) = self.out.begin(item, assist_gain) else {
+    fn out_begin(&mut self, ch: Channel, item: u64, assist_gain: Option<Arc<AtomicU32>>) -> bool {
+        let Some(fd) = self.outs[ch.index()].begin(item, assist_gain) else {
             return false;
         };
-        self.pipes[Channel::Announce.index()].set_out_fd(fd);
+        self.pipes[ch.index()].set_out_fd(fd);
         true
     }
 
-    fn out_end(&mut self) {
-        self.out.end();
+    fn out_end(&mut self, ch: Channel) {
+        self.outs[ch.index()].end();
     }
 
-    fn out_flush(&mut self) {
-        self.out.flush();
+    fn out_flush(&mut self, ch: Channel) {
+        self.outs[ch.index()].flush();
+    }
+
+    fn out_pause(&mut self, ch: Channel) {
+        self.outs[ch.index()].pause();
+    }
+
+    fn out_resume(&mut self, ch: Channel, seq: u64) {
+        self.outs[ch.index()].resume(seq);
     }
 }
 
@@ -1036,18 +1047,15 @@ impl Drop for GlibThread {
 // The fdsink of ANNOUNCE's output (pcm_out); playsink converts to its caps.
 const OUT_SINK: &CStr = c"pcmout";
 
-fn new_pipeline(api: &'static Api, ch: Channel, model: &'static Model) -> Option<Pipeline> {
-    let sink = match ch {
-        Channel::Music => format!("alsasink device={}", model.playback_pcm),
-        Channel::Announce => format!(
-            "capsfilter caps=\\\"{}\\\" ! fdsink name={} sync=false",
-            pcm_out::CAPS,
-            OUT_SINK.to_string_lossy()
-        ),
-    };
+fn new_pipeline(api: &'static Api, ch: Channel) -> Option<Pipeline> {
+    let sink = format!(
+        "capsfilter caps=\\\"{}\\\" ! fdsink name={} sync=false",
+        pcm_out::CAPS,
+        OUT_SINK.to_string_lossy()
+    );
     let desc = format!("playbin name=ch{} audio-sink=\"{sink}\"", ch.index());
     let mut p = Pipeline::launch(api, &CString::new(desc).ok()?)?;
-    if ch == Channel::Announce && !p.find_out_sink(OUT_SINK) {
+    if !p.find_out_sink(OUT_SINK) {
         error!("{}", messages::no_sink(language(), ch.index()));
         return None;
     }
@@ -1072,21 +1080,24 @@ fn start(shared: &Arc<Shared>, model: &'static Model) -> Option<GlibThread> {
         return None;
     }
     let pipes = [
-        new_pipeline(api, Channel::Music, model)?,
-        new_pipeline(api, Channel::Announce, model)?,
+        new_pipeline(api, Channel::Music)?,
+        new_pipeline(api, Channel::Announce)?,
     ];
-    let out = Output::spawn(
-        model,
-        Box::new(move |ev| gst::idle_add(api, Box::new(move || on_out(ev)))),
-    )?;
+    let outs = [
+        Output::spawn(
+            model,
+            "music",
+            Box::new(move |ev| gst::idle_add(api, Box::new(move || on_out(Channel::Music, ev)))),
+        )?,
+        Output::spawn(
+            model,
+            "announce",
+            Box::new(move |ev| gst::idle_add(api, Box::new(move || on_out(Channel::Announce, ev)))),
+        )?,
+    ];
     let main_loop = Arc::new(MainLoop::new(api)?);
     let machine = Machine::new(
-        Box::new(GstBackend {
-            api,
-            model,
-            pipes,
-            out,
-        }),
+        Box::new(GstBackend { api, pipes, outs }),
         Arc::clone(shared),
     );
     let ml = Arc::clone(&main_loop);
@@ -1467,7 +1478,6 @@ mod tests {
             let mut f = self.0.lock().unwrap();
             !(s != GstState::Null && std::mem::take(&mut f.fail_next_start))
         }
-        fn music_playing(&mut self) {}
         fn set_uri(&mut self, ch: Channel, uri: &str) {
             self.log(format!("ch{} uri {uri}", ch.index()));
         }
@@ -1507,16 +1517,27 @@ mod tests {
         fn element(&self, _: Channel) -> *const c_void {
             std::ptr::null()
         }
-        fn out_begin(&mut self, item: u64, assist_gain: Option<Arc<AtomicU32>>) -> bool {
+        fn out_begin(
+            &mut self,
+            ch: Channel,
+            item: u64,
+            assist_gain: Option<Arc<AtomicU32>>,
+        ) -> bool {
             self.0.lock().unwrap().assist_gain = assist_gain;
-            self.log(format!("out begin {item}"));
+            self.log(format!("ch{} out begin {item}", ch.index()));
             true
         }
-        fn out_end(&mut self) {
-            self.log("out end".into());
+        fn out_end(&mut self, ch: Channel) {
+            self.log(format!("ch{} out end", ch.index()));
         }
-        fn out_flush(&mut self) {
-            self.log("out flush".into());
+        fn out_flush(&mut self, ch: Channel) {
+            self.log(format!("ch{} out flush", ch.index()));
+        }
+        fn out_pause(&mut self, ch: Channel) {
+            self.log(format!("ch{} out pause", ch.index()));
+        }
+        fn out_resume(&mut self, ch: Channel, seq: u64) {
+            self.log(format!("ch{} out resume {seq}", ch.index()));
         }
     }
 
@@ -1570,7 +1591,11 @@ mod tests {
         }
 
         fn out(&self, ev: OutEvent) {
-            with_machine(|m| m.on_out(ev));
+            with_machine(|m| m.on_out(Channel::Announce, ev));
+        }
+
+        fn out_ch(&self, ch: Channel, ev: OutEvent) {
+            with_machine(|m| m.on_out(ch, ev));
         }
 
         fn events(&mut self) -> Vec<PlayerEvent> {
@@ -1638,7 +1663,9 @@ mod tests {
             [
                 "ch0 volume 0.30000001192092896",
                 "ch0 Null",
+                "ch0 out flush",
                 "ch0 uri file:///a.mp3",
+                "ch0 out begin 1",
                 "ch0 Playing"
             ]
         );
@@ -1647,14 +1674,16 @@ mod tests {
         r.state_changed(Music, GstState::Paused);
         assert!(r.events().is_empty());
         let other_audio = pulsar_core::audio_start_order();
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(1, 0));
         assert!(matches!(
             r.events().as_slice(),
             [MusicStarted { id: started, order }] if *started == id && *order > other_audio
         ));
         assert_eq!(r.h.state(Music), Playing);
         r.msg(Music, Msg::Eos);
-        assert_eq!(r.calls(), ["ch0 Null"]);
+        assert_eq!(r.calls(), ["ch0 Null", "ch0 out end"]);
+        assert!(r.events().is_empty());
+        r.out_ch(Music, OutEvent::PlayedOut(1));
         assert_eq!(
             r.events(),
             [
@@ -1678,7 +1707,7 @@ mod tests {
         r.events();
         r.calls();
         let other = pulsar_core::audio_start_order();
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(1, 0));
 
         // Фронт другого источника доставлен раньше MusicStarted, но произошёл раньше.
         assert_eq!(r.h.stop_music_before(other), None);
@@ -1711,7 +1740,7 @@ mod tests {
         let mut r = Rig::new();
         let old = r.h.play(Music, urls(&["/a.mp3"]));
         r.pump();
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(1, 0));
         r.events();
         let other = pulsar_core::audio_start_order();
         let new = r.h.play(Music, urls(&["/b.mp3"]));
@@ -1730,7 +1759,7 @@ mod tests {
 
         let newer = pulsar_core::audio_start_order();
         assert_eq!(r.h.stop_music_before(newer), Some(new));
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(2, 0));
         r.pump();
         assert_eq!(
             r.events(),
@@ -1776,16 +1805,16 @@ mod tests {
             r.calls(),
             [
                 "ch1 Null",
-                "out flush",
+                "ch1 out flush",
                 "ch1 uri file:///a.wav",
-                "out begin 1",
+                "ch1 out begin 1",
                 "ch1 Playing"
             ]
         );
         r.state_changed(Announce, GstState::Playing);
-        r.out(OutEvent::Started(1));
+        r.out(OutEvent::Started(1, 0));
         r.msg(Announce, Msg::Eos);
-        assert_eq!(r.calls(), ["ch1 Null", "out end"]);
+        assert_eq!(r.calls(), ["ch1 Null", "ch1 out end"]);
         // The next url starts once the output has played this one out.
         assert_eq!(
             r.events(),
@@ -1800,9 +1829,9 @@ mod tests {
             r.calls(),
             [
                 "ch1 Null",
-                "out flush",
+                "ch1 out flush",
                 "ch1 uri http://192.168.1.50/b.flac",
-                "out begin 2",
+                "ch1 out begin 2",
                 "ch1 Playing"
             ]
         );
@@ -1815,7 +1844,7 @@ mod tests {
                 Some((7, 5)),
             )),
         );
-        assert_eq!(r.calls(), ["ch1 Null", "out flush"]);
+        assert_eq!(r.calls(), ["ch1 Null", "ch1 out flush"]);
         assert!(r.timers().is_empty());
         assert_eq!(
             r.events(),
@@ -1858,9 +1887,9 @@ mod tests {
             r.calls(),
             [
                 "ch1 Null",
-                "out flush",
+                "ch1 out flush",
                 "ch1 uri file:///answer.wav",
-                "out begin 1",
+                "ch1 out begin 1",
                 "ch1 Playing",
             ]
         );
@@ -1874,7 +1903,7 @@ mod tests {
                 State(Announce, Loading)
             ]
         );
-        r.out(OutEvent::Started(1));
+        r.out(OutEvent::Started(1, 0));
         r.h.stop_announce(cue);
         r.pump();
         assert!(r.calls().is_empty());
@@ -1901,13 +1930,13 @@ mod tests {
         r.h.play(Music, urls(&["/music.mp3"]));
         let cue = r.h.play_idle_announce("/thinking.wav".into()).unwrap();
         r.pump();
-        r.out(OutEvent::Started(1));
+        r.out(OutEvent::Started(1, 0));
         r.calls();
         r.events();
 
         r.h.stop_announce(cue);
         r.pump();
-        assert_eq!(r.calls(), ["ch1 Null", "out flush"]);
+        assert_eq!(r.calls(), ["ch1 Null", "ch1 out flush"]);
         r.out(OutEvent::Failed(1));
         assert_eq!(
             r.events(),
@@ -1942,13 +1971,13 @@ mod tests {
             }]
         );
         r.calls();
-        r.out(OutEvent::Started(1));
+        r.out(OutEvent::Started(1, 0));
         r.out(OutEvent::PlayedOut(1));
         assert!(r.calls().is_empty());
         assert!(r.events().is_empty());
-        r.out(OutEvent::Started(2));
+        r.out(OutEvent::Started(2, 0));
         assert_eq!(r.events(), [State(Announce, Playing), Started { id: b }]);
-        r.out(OutEvent::Started(2));
+        r.out(OutEvent::Started(2, 0));
         assert!(r.events().is_empty());
         r.out(OutEvent::Failed(2));
         assert_eq!(
@@ -1981,7 +2010,7 @@ mod tests {
         assert!((current() - 1.995262).abs() < 0.00001);
         assert!(r.calls().is_empty());
         r.msg(Announce, Msg::Eos);
-        assert_eq!(r.calls(), ["ch1 Null", "out end"]);
+        assert_eq!(r.calls(), ["ch1 Null", "ch1 out end"]);
         r.h.set_assist_gain_db(-6);
         r.pump();
         assert!((current() - 0.501187).abs() < 0.00001);
@@ -2005,7 +2034,7 @@ mod tests {
         assert!(r.fake.lock().unwrap().assist_gain.is_none());
         r.msg(Announce, Msg::Eos);
         r.out(OutEvent::PlayedOut(4));
-        assert!(r.calls().iter().any(|c| c == "out begin 5"));
+        assert!(r.calls().iter().any(|c| c == "ch1 out begin 5"));
         assert!(r.fake.lock().unwrap().assist_gain.is_none());
         r.h.play_speech("/again.wav".into());
         r.pump();
@@ -2035,7 +2064,7 @@ mod tests {
         let mut r = Rig::new();
         let a = r.h.play(Music, urls(&["/a.mp3"]));
         r.pump();
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(1, 0));
         r.events();
         let b = r.h.play(Music, urls(&["/b.mp3"]));
         assert_eq!(b, PlayId(2));
@@ -2050,8 +2079,9 @@ mod tests {
         assert_eq!(r.h.state(Music), Playing);
         r.pump();
         assert_eq!(r.events(), [State(Music, Loading)]);
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(2, 0));
         r.msg(Music, Msg::Eos);
+        r.out_ch(Music, OutEvent::PlayedOut(2));
         assert!(matches!(
             r.events().as_slice(),
             [
@@ -2070,6 +2100,7 @@ mod tests {
         let b = r.h.play(Music, urls(&["/b.mp3"]));
         // The GLib thread ends `a` before it runs the second play().
         r.msg(Music, Msg::Eos);
+        r.out_ch(Music, OutEvent::PlayedOut(1));
         r.pump();
         assert_eq!(
             r.events(),
@@ -2084,6 +2115,7 @@ mod tests {
             ]
         );
         r.msg(Music, Msg::Eos);
+        r.out_ch(Music, OutEvent::PlayedOut(2));
         assert_eq!(
             r.events(),
             [
@@ -2105,7 +2137,7 @@ mod tests {
         assert!(r.events().is_empty());
         let a = r.h.play(Music, urls(&["/a.mp3"]));
         r.pump();
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(1, 0));
         r.events();
         r.calls();
         r.h.stop(Music);
@@ -2118,7 +2150,7 @@ mod tests {
         );
         assert_eq!(r.h.state(Music), Playing);
         r.pump();
-        assert_eq!(r.calls(), ["ch0 Null"]);
+        assert_eq!(r.calls(), ["ch0 Null", "ch0 out flush"]);
         assert_eq!(r.events(), [State(Music, Idle)]);
         r.h.stop(Music);
         r.pump();
@@ -2155,12 +2187,12 @@ mod tests {
         assert!(r.calls().is_empty());
         let id = r.h.play(Music, urls(&["/a.mp3"]));
         r.pump();
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(1, 0));
         r.events();
         r.calls();
         r.h.pause(Music);
         r.pump();
-        assert_eq!(r.calls(), ["ch0 Paused"]);
+        assert_eq!(r.calls(), ["ch0 Paused", "ch0 out pause"]);
         assert_eq!(r.events(), [State(Music, Paused)]);
         r.h.pause(Music);
         r.pump();
@@ -2168,15 +2200,99 @@ mod tests {
         let other = pulsar_core::audio_start_order();
         r.h.resume(Music);
         r.pump();
-        assert_eq!(r.calls(), ["ch0 Playing"]);
+        assert_eq!(r.calls(), ["ch0 Playing", "ch0 out resume 1"]);
+        // До подтверждения от PCM канал остаётся в Loading и не публикует MusicStarted.
+        assert_eq!(r.events(), [State(Music, Loading)]);
+        assert_eq!(r.h.state(Music), Loading);
+        // Устаревший Started от предыдущей сессии PCM игнорируется.
+        r.out_ch(Music, OutEvent::Started(1, 0));
         assert!(r.events().is_empty());
-        assert_eq!(r.h.state(Music), Paused);
-        r.state_changed(Music, GstState::Playing);
+        assert_eq!(r.h.state(Music), Loading);
+        // Подтверждённое открытие PCM переводит в Playing и публикует MusicStarted.
+        r.out_ch(Music, OutEvent::Started(1, 1));
         assert_eq!(r.h.stop_music_before(other), None);
         assert!(matches!(
             r.events().as_slice(),
             [MusicStarted { id: resumed, order }] if *resumed == id && *order > other
         ));
+        assert_eq!(r.h.state(Music), Playing);
+    }
+
+    #[test]
+    fn resume_failure_does_not_report_music_started() {
+        let mut r = Rig::new();
+        let id = r.h.play(Music, urls(&["/a.mp3"]));
+        r.pump();
+        r.out_ch(Music, OutEvent::Started(1, 0));
+        r.h.pause(Music);
+        r.pump();
+        r.events();
+        r.calls();
+
+        r.h.resume(Music);
+        r.pump();
+        assert_eq!(r.calls(), ["ch0 Playing", "ch0 out resume 1"]);
+        assert_eq!(r.events(), [State(Music, Loading)]);
+        // Ошибка повторного открытия PCM завершает элемент без ложного MusicStarted.
+        r.out_ch(Music, OutEvent::Failed(1));
+        assert_eq!(
+            r.events(),
+            [
+                State(Music, PlayState::Error),
+                State(Music, Idle),
+                Done {
+                    id,
+                    outcome: PlayOutcome::Failed,
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn pause_resume_and_clock_lost_after_eos_keep_playbin_in_null() {
+        let mut r = Rig::new();
+        let id = r.h.play(Music, urls(&["/a.mp3"]));
+        r.pump();
+        r.out_ch(Music, OutEvent::Started(1, 0));
+        r.msg(Music, Msg::Eos);
+        r.events();
+        r.calls();
+
+        // После decoder EOS playbin в NULL: пауза, ClockLost и возобновление управляют только Output.
+        r.h.pause(Music);
+        r.pump();
+        assert_eq!(r.calls(), ["ch0 out pause"]);
+        assert_eq!(r.events(), [State(Music, Paused)]);
+
+        r.msg(Music, Msg::ClockLost);
+        assert!(r.calls().is_empty());
+        assert!(r.events().is_empty());
+
+        let other = pulsar_core::audio_start_order();
+        r.h.resume(Music);
+        r.pump();
+        assert_eq!(r.calls(), ["ch0 out resume 1"]);
+        assert_eq!(r.events(), [State(Music, Loading)]);
+
+        r.msg(Music, Msg::ClockLost);
+        assert!(r.calls().is_empty());
+
+        r.out_ch(Music, OutEvent::Started(1, 1));
+        assert!(matches!(
+            r.events().as_slice(),
+            [MusicStarted { id: resumed, order }] if *resumed == id && *order > other
+        ));
+        r.out_ch(Music, OutEvent::PlayedOut(1));
+        assert_eq!(
+            r.events(),
+            [
+                State(Music, Idle),
+                Done {
+                    id,
+                    outcome: PlayOutcome::Played,
+                }
+            ]
+        );
     }
 
     #[test]
@@ -2184,7 +2300,7 @@ mod tests {
         let mut r = Rig::new();
         let id = r.h.play(Music, urls(&["/a.mp3"]));
         r.pump();
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(1, 0));
         r.h.pause(Music);
         r.pump();
         r.events();
@@ -2195,7 +2311,7 @@ mod tests {
         r.h.resume(Music);
         r.pump();
         r.state_changed(Music, GstState::Playing);
-        assert_eq!(r.calls(), ["ch0 Null"]);
+        assert_eq!(r.calls(), ["ch0 Null", "ch0 out flush"]);
         assert_eq!(
             r.events(),
             [
@@ -2216,16 +2332,25 @@ mod tests {
         r.h.pause(Music);
         r.pump();
         r.msg(Music, Msg::Eos);
+        r.out_ch(Music, OutEvent::PlayedOut(1));
         assert_eq!(r.events(), [State(Music, Loading), State(Music, Paused)]);
         assert_eq!(
             r.calls(),
             [
                 "ch0 Null",
+                "ch0 out flush",
                 "ch0 uri file:///a.mp3",
+                "ch0 out begin 1",
                 "ch0 Playing",
                 "ch0 Paused",
+                "ch0 out pause",
                 "ch0 Null",
+                "ch0 out end",
+                "ch0 Null",
+                "ch0 out flush",
                 "ch0 uri file:///b.mp3",
+                "ch0 out begin 2",
+                "ch0 out pause",
                 "ch0 Paused"
             ]
         );
@@ -2237,26 +2362,19 @@ mod tests {
         let id = r.h.play(Music, urls(&["http://192.168.1.50/a.mp3"]));
         r.pump();
         r.calls();
+        // Оба канала используют pcm_out и игнорируют Buffering от queue2, чтобы не рвать поток.
         r.msg(Music, Msg::Buffering(10));
-        assert_eq!(r.calls(), ["ch0 Paused"]);
         r.msg(Music, Msg::Buffering(50));
-        assert!(r.calls().is_empty());
         r.msg(Music, Msg::Buffering(100));
-        assert_eq!(r.calls(), ["ch0 Playing"]);
-        r.state_changed(Music, GstState::Playing);
+        assert!(r.calls().is_empty());
+        r.out_ch(Music, OutEvent::Started(1, 0));
         assert!(matches!(
             r.events().as_slice(),
             [State(Music, Loading), MusicStarted { id: started, .. }] if *started == id
         ));
         r.msg(Music, Msg::Buffering(20));
-        assert_eq!(r.calls(), ["ch0 Paused"]);
-        assert_eq!(r.events(), [State(Music, Loading)]);
-        r.msg(Music, Msg::Buffering(100));
-        assert_eq!(r.calls(), ["ch0 Playing"]);
-        // PLAYING again only once the pipeline says so.
+        assert!(r.calls().is_empty());
         assert!(r.events().is_empty());
-        r.state_changed(Music, GstState::Playing);
-        assert_eq!(r.events(), [State(Music, Playing)]);
     }
 
     #[test]
@@ -2271,24 +2389,30 @@ mod tests {
         };
         let id = r.h.play(Music, urls(&[url]));
         r.pump();
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(1, 0));
         r.events();
         r.calls();
         r.fake.lock().unwrap().position = Some(5_000_000_000);
         r.fake.lock().unwrap().seek_ok = true;
         r.now(10_000);
         r.msg(Music, e500());
-        assert_eq!(r.calls(), ["ch0 position", "ch0 Null"]);
+        assert_eq!(r.calls(), ["ch0 position", "ch0 Null", "ch0 out flush"]);
         assert_eq!(r.events(), [State(Music, Loading)]);
         assert_eq!(r.timers(), [(1000, Timer::Retry(Music))]);
         assert!(!r.fire(Timer::Retry(Music)));
         assert_eq!(
             r.calls(),
-            ["ch0 Null", format!("ch0 uri {url}").as_str(), "ch0 Playing"]
+            [
+                "ch0 Null",
+                "ch0 out flush",
+                format!("ch0 uri {url}").as_str(),
+                "ch0 out begin 2",
+                "ch0 Playing"
+            ]
         );
         r.state_changed(Music, GstState::Paused);
         assert_eq!(r.calls(), ["ch0 seek 5000000000"]);
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(2, 0));
         assert_eq!(r.events(), [State(Music, Playing)]);
         // Further failures of the same outage: 2 s, 4 s, then the url fails.
         r.fake.lock().unwrap().position = None;
@@ -2412,14 +2536,19 @@ mod tests {
             r.calls(),
             [
                 "ch0 Null",
+                "ch0 out flush",
                 "ch0 uri file:///a.mp3",
+                "ch0 out begin 1",
                 "ch0 Playing",
                 "ch0 Null",
+                "ch0 out flush",
                 "ch0 uri file:///b.mp3",
+                "ch0 out begin 2",
                 "ch0 Playing"
             ]
         );
         r.msg(Music, Msg::Eos);
+        r.out_ch(Music, OutEvent::PlayedOut(2));
         assert_eq!(
             r.events(),
             [
@@ -2439,7 +2568,7 @@ mod tests {
         let mut r = Rig::new();
         r.h.play(Music, urls(&["/a.mp3"]));
         r.pump();
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(1, 0));
         r.events();
         r.calls();
         r.msg(Music, Msg::ClockLost);
