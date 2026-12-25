@@ -51,9 +51,9 @@ pulsar_core::messages! {
         Ru => "t={t:3.0}s чанки {chunks:3} аудио {audio:3} музыка {music:3} (доли {beats}, громкость {loudness:.2}) захвачено кадров {captured}, FIFO {fifo} кадров ({fifo_ms:.1} мс), потеряно {dropped}",
         En => "t={t:3.0}s chunks {chunks:3} audio {audio:3} music {music:3} (beats {beats}, loudness {loudness:.2}) captured {captured} frames fifo {fifo} frames ({fifo_ms:.1} ms) dropped {dropped}"
     }
-    done(t: f64, chunks: u64, audio: u64, frame: usize, audio_samples: usize, audio_note: impl std::fmt::Display, music: u64, beats: u64, wakes: u64, commands: u64, captured: u64, dropped: u64) {
-        Ru => "Готово: {t:.1} с, чанков {chunks}, аудио {audio} × {frame} отсчётов (всего {audio_samples}){audio_note}, музыка {music} (доли {beats}), активаций {wakes}, команд {commands}, захвачено кадров {captured}, потеряно {dropped}",
-        En => "done: {t:.1} s, chunks {chunks}, audio {audio} x {frame} samples ({audio_samples} total){audio_note}, music {music} (beats {beats}), wake {wakes}, command {commands}, captured {captured} frames, dropped {dropped} frames"
+    done(t: f64, chunks: u64, audio: u64, frame: usize, audio_samples: usize, audio_note: impl std::fmt::Display, music: u64, beats: u64, wakes: u64, commands: u64, captured: u64, dropped: u64, vqe_us: f64, spotter_us: f64, command_us: f64) {
+        Ru => "Готово: {t:.1} с, чанков {chunks}, аудио {audio} × {frame} отсчётов (всего {audio_samples}){audio_note}, музыка {music} (доли {beats}), активаций {wakes}, команд {commands}, захвачено кадров {captured}, потеряно {dropped}, VQE {vqe_us:.0} мкс/вызов, спотер {spotter_us:.0} мкс/вызов, команды {command_us:.0} мкс/вызов",
+        En => "done: {t:.1} s, chunks {chunks}, audio {audio} x {frame} samples ({audio_samples} total){audio_note}, music {music} (beats {beats}), wake {wakes}, command {commands}, captured {captured} frames, dropped {dropped} frames, VQE {vqe_us:.0} us/call, spotter {spotter_us:.0} us/call, command {command_us:.0} us/call"
     }
     audio_note(frame: usize) {
         Ru => " (не по {frame} отсчётов)",
