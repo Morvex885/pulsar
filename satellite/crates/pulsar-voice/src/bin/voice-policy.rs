@@ -176,6 +176,7 @@ fn handle(req: &Value) -> (Value, i32) {
             let policy = policy_field(req)?;
             let identity = identity_field(req)?;
             let profile_id = opt_str_field(req, "profile_id")?;
+            let satellite = opt_str_field(req, "satellite")?;
             let now = f64_field(req, "now")?;
             let mut store = PendingStore::new();
             store.insert("conv", pending);
@@ -184,6 +185,7 @@ fn handle(req: &Value) -> (Value, i32) {
                 agent_id,
                 text,
                 speaker,
+                satellite,
                 policy.as_ref(),
                 identity,
                 profile_id,

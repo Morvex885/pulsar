@@ -474,6 +474,8 @@ pub struct Pending {
     pub agent_id: String,
     #[serde(default)]
     pub speaker: Option<String>,
+    #[serde(default)]
+    pub satellite: Option<String>,
     pub text: String,
     pub expires_at: f64,
 }
@@ -499,6 +501,7 @@ impl PendingStore {
         conv_id: &str,
         agent_id: &str,
         speaker: Option<&str>,
+        satellite: Option<&str>,
         text: &str,
         now: f64,
     ) {
@@ -511,6 +514,7 @@ impl PendingStore {
             Pending {
                 agent_id: agent_id.to_string(),
                 speaker: speaker.map(str::to_string),
+                satellite: satellite.map(str::to_string),
                 text: text.to_string(),
                 expires_at: now + ASK_TTL_SECS,
             },
@@ -548,6 +552,7 @@ impl PendingStore {
         agent_id: &str,
         text: &str,
         speaker: Option<&str>,
+        satellite: Option<&str>,
         policy: Option<&Policy>,
         identity: Option<Identity>,
         profile_id: Option<&str>,
@@ -558,6 +563,21 @@ impl PendingStore {
         };
         if pending.agent_id != agent_id {
             return ("pending", None);
+        }
+        // A pending request belongs to the column that asked it: a
+        // confirmation from another satellite (same conversation/agent)
+        // must not consume it. Unknown on either side keeps the old
+        // behaviour (legacy pendings without a stored satellite).
+        if let (Some(stored), Some(current)) = (
+            pending
+                .satellite
+                .as_deref()
+                .filter(|v| !v.trim().is_empty()),
+            satellite.filter(|v| !v.trim().is_empty()),
+        ) {
+            if stored != current {
+                return ("pending", None);
+            }
         }
         let Some(kind) = confirmation_kind(text) else {
             return ("pending", None);
@@ -647,7 +667,7 @@ pub fn evaluate_turn(
         let mut store = PendingStore::new();
         store.entries.insert("conv".to_string(), pending.clone());
         let (status, original) = store.confirm(
-            "conv", agent_id, text, speaker, policy, identity, profile_id, now,
+            "conv", agent_id, text, speaker, satellite, policy, identity, profile_id, now,
         );
         return match status {
             "denied" => TurnOutcome {
@@ -916,7 +936,14 @@ mod tests {
     fn pending_confirm_flow() {
         let p = policy();
         let mut store = PendingStore::new();
-        store.set("conv-1", AGENT, Some("Owner Name"), "включи свет", 100.0);
+        store.set(
+            "conv-1",
+            AGENT,
+            Some("Owner Name"),
+            None,
+            "включи свет",
+            100.0,
+        );
         assert!(store.get("conv-1", 100.0).is_some());
         assert_eq!(
             store.confirm(
@@ -924,6 +951,7 @@ mod tests {
                 AGENT,
                 "включи свет",
                 Some("Owner Name"),
+                None,
                 None,
                 None,
                 None,
@@ -941,6 +969,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 100.0
             ),
             ("pending", None)
@@ -954,19 +983,28 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 100.0
             ),
             ("denied", None)
         );
         assert!(store.get("conv-1", 100.0).is_none());
 
-        store.set("conv-2", AGENT, Some("Owner Name"), "открой дверь", 100.0);
+        store.set(
+            "conv-2",
+            AGENT,
+            Some("Owner Name"),
+            None,
+            "открой дверь",
+            100.0,
+        );
         assert_eq!(
             store.confirm(
                 "conv-2",
                 AGENT,
                 "подтверждаю",
                 Some("Guest Name"),
+                None,
                 None,
                 None,
                 None,
@@ -984,6 +1022,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 100.0
             ),
             ("confirmed", Some("открой дверь".to_string()))
@@ -991,13 +1030,21 @@ mod tests {
         assert!(store.get("conv-2", 100.0).is_none());
 
         // Owner rule with policy: guest cannot confirm, owner can.
-        store.set("conv-6", AGENT, Some("Guest Name"), "открой дверь", 100.0);
+        store.set(
+            "conv-6",
+            AGENT,
+            Some("Guest Name"),
+            None,
+            "открой дверь",
+            100.0,
+        );
         assert_eq!(
             store.confirm(
                 "conv-6",
                 AGENT,
                 "подтверждаю",
                 Some("Guest Name"),
+                None,
                 Some(&p),
                 None,
                 None,
@@ -1012,6 +1059,7 @@ mod tests {
                 AGENT,
                 "подтверждаю",
                 Some("Owner Name"),
+                None,
                 Some(&p),
                 None,
                 None,
@@ -1020,7 +1068,14 @@ mod tests {
             ("confirmed", Some("открой дверь".to_string()))
         );
         // Expired pending is gone.
-        store.set("conv-9", AGENT, Some("Owner Name"), "включи свет", 100.0);
+        store.set(
+            "conv-9",
+            AGENT,
+            Some("Owner Name"),
+            None,
+            "включи свет",
+            100.0,
+        );
         assert!(store.get("conv-9", 100.0 + ASK_TTL_SECS).is_none());
     }
 
@@ -1030,6 +1085,7 @@ mod tests {
         let pending = Pending {
             agent_id: AGENT.to_string(),
             speaker: Some("Guest Name".to_string()),
+            satellite: None,
             text: "открой дверь".to_string(),
             expires_at: 200.0,
         };
@@ -1124,6 +1180,7 @@ mod tests {
             "conv-stale",
             AGENT,
             Some("Guest Name"),
+            None,
             "открой дверь",
             100.0,
         );
@@ -1133,6 +1190,7 @@ mod tests {
                 AGENT,
                 "подтверждаю",
                 Some("Owner Name"),
+                None,
                 Some(&p),
                 Some(Identity::Stale),
                 None,
@@ -1147,6 +1205,52 @@ mod tests {
                 AGENT,
                 "подтверждаю",
                 Some("Owner Name"),
+                None,
+                Some(&p),
+                Some(Identity::Turn),
+                None,
+                100.0
+            ),
+            ("confirmed", Some("открой дверь".to_string()))
+        );
+    }
+
+    #[test]
+    fn pending_belongs_to_its_satellite() {
+        let p = policy();
+        let mut store = PendingStore::new();
+        store.set(
+            "conv-sat",
+            AGENT,
+            Some("Guest Name"),
+            Some("assist_satellite.kitchen"),
+            "открой дверь",
+            100.0,
+        );
+        // Confirmation from another column does not consume the pending.
+        assert_eq!(
+            store.confirm(
+                "conv-sat",
+                AGENT,
+                "подтверждаю",
+                Some("Owner Name"),
+                Some("assist_satellite.bedroom"),
+                Some(&p),
+                Some(Identity::Turn),
+                None,
+                100.0
+            ),
+            ("pending", None)
+        );
+        assert!(store.get("conv-sat", 100.0).is_some());
+        // Same column confirms.
+        assert_eq!(
+            store.confirm(
+                "conv-sat",
+                AGENT,
+                "подтверждаю",
+                Some("Owner Name"),
+                Some("assist_satellite.kitchen"),
                 Some(&p),
                 Some(Identity::Turn),
                 None,
@@ -1328,6 +1432,59 @@ mod profile_id_tests {
             )
             .0,
             Decision::Allow
+        );
+    }
+    #[test]
+    fn pending_bound_to_satellite() {
+        let p: Policy = serde_json::from_value(json!({
+            "drafts": {
+                "Owner Name": {"role": "owner", "assistants": ["agent-a"]},
+                "Guest Name": {"role": "guest", "assistants": ["agent-a"]},
+            },
+            "matrix": {
+                "owner": {"conversations": "allow"},
+                "guest": {"conversations": "allow"},
+            },
+        }))
+        .unwrap();
+        let mut store = PendingStore::new();
+        store.set(
+            "conv",
+            "agent-a",
+            Some("Guest Name"),
+            Some("assist_satellite.kitchen"),
+            "включи свет",
+            1000.0,
+        );
+        // Confirmation from another column must not consume the pending.
+        assert_eq!(
+            store.confirm(
+                "conv",
+                "agent-a",
+                "подтверждаю",
+                Some("Owner Name"),
+                Some("assist_satellite.bedroom"),
+                Some(&p),
+                Some(Identity::Turn),
+                None,
+                1001.0,
+            ),
+            ("pending", None)
+        );
+        // The owner's confirmation from the asking column executes it.
+        assert_eq!(
+            store.confirm(
+                "conv",
+                "agent-a",
+                "подтверждаю",
+                Some("Owner Name"),
+                Some("assist_satellite.kitchen"),
+                Some(&p),
+                Some(Identity::Turn),
+                None,
+                1001.0,
+            ),
+            ("confirmed", Some("включи свет".to_string()))
         );
     }
 }
