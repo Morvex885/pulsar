@@ -665,6 +665,8 @@ impl Controller {
         self.wake_dialog = !phrase.is_empty();
         self.tts_url.clear();
         self.tts_played = false;
+        self.speech_end_ms = None;
+        self.first_play_ms = None;
         self.clear_speech_display();
         self.followup = logic::Followup::default();
         self.update_duck();
@@ -756,6 +758,8 @@ impl Controller {
             VaEvent::RunStart => {
                 self.tts_url = get("url").to_owned();
                 self.tts_played = false;
+                self.speech_end_ms = None;
+                self.first_play_ms = None;
             }
             VaEvent::SttStart => {
                 if self.phase == Phase::Listening
@@ -768,6 +772,9 @@ impl Controller {
                 self.timers.cancel(Tk::FollowupWait);
             }
             VaEvent::SttVadEnd | VaEvent::SttEnd => {
+                if self.speech_end_ms.is_none() {
+                    self.speech_end_ms = Some(now_ms());
+                }
                 if ev == VaEvent::SttEnd
                     && matches!(self.phase, Phase::Listening | Phase::Processing)
                     && logic::stt_stop(get("text"))
@@ -843,6 +850,18 @@ impl Controller {
                 }
             }
             VaEvent::RunEnd => {
+                match (self.speech_end_ms, self.first_play_ms) {
+                    (Some(end), Some(first)) => info!(
+                        "dialog timing: speech_end->first_play {} ms (speech_end_ms={} first_play_ms={})",
+                        first - end,
+                        end,
+                        first
+                    ),
+                    _ => debug!(
+                        "dialog timing: incomplete (speech_end_ms={:?} first_play_ms={:?})",
+                        self.speech_end_ms, self.first_play_ms
+                    ),
+                }
                 self.stop_thinking_sound();
                 self.stop_streaming();
                 if !self.tts_played {
@@ -946,6 +965,9 @@ impl Controller {
         self.thinking.disarm(&mut self.timers);
         self.update_duck();
         self.tts_played = true;
+        if self.first_play_ms.is_none() {
+            self.first_play_ms = Some(now_ms());
+        }
         self.phase = Phase::Speaking;
         self.update_ui();
         let url = self.tts_url.clone();
