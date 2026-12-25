@@ -24,6 +24,7 @@ Assistant через ESPHome Native API, Music Assistant через Sendspin, н
 | `add-station-model` | новая модель станции: сбор данных read-only, измерения, `Model`, установщик, `boot.sh`, docs |
 | `zigbee-radio` | сборка и прошивка образов радио Миди, `zigbee_probe`, чтение через `tools/deconz_read.py` |
 | `crash-decode` | расшифровка `=== CRASH` из лога через `addr2line` и `pulsar.debug` |
+| `release-notes` | текст релиза на русском и английском для GitHub и Home Assistant без публикации |
 | `release` | тег `v*` и GitHub release — только по явной просьбе пользователя |
 | `pre-publish-review` | обязательно перед `git push`, `gh pr create` и тегом `v*` |
 
