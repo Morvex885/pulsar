@@ -710,6 +710,7 @@ impl Controller {
         self.mic.set_streaming(self.arbitrating);
         if self.phase == Phase::Listening {
             self.phase = Phase::Processing;
+            self.update_duck();
         }
     }
 

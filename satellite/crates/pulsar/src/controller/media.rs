@@ -7,7 +7,7 @@ use pulsar_esphome::{MediaCommand, MediaCommandRequest};
 use pulsar_media::{Channel, PlayState};
 use pulsar_sendspin::SendspinEvent;
 
-use super::logic::{self, cxx_max, cxx_min};
+use super::logic::{self, Phase, cxx_max, cxx_min};
 use super::{Controller, DUCK_GAIN, Pending, SOUNDS};
 use crate::messages;
 
@@ -20,10 +20,12 @@ impl Controller {
             self.closing_earcon || self.enroll_active,
             self.thinking.is_playing(),
         );
-        if want == self.ducked {
+        let want_listening = self.phase == Phase::Listening;
+        if want == self.ducked && want_listening == self.listening_ducked {
             return;
         }
         self.ducked = want;
+        self.listening_ducked = want_listening;
         self.apply_gains();
     }
 
@@ -32,11 +34,14 @@ impl Controller {
     /// without a usable ALSA master (the Mini) this is also where the master volume is applied.
     pub(super) fn apply_gains(&self) {
         let master = pulsar_core::volume::master_gain(self.model, self.st.volume);
-        let music = if self.st.muted {
-            0.0
-        } else {
-            master * if self.ducked { DUCK_GAIN } else { 1.0 }
-        };
+        let music = logic::music_gain(
+            master,
+            self.st.volume,
+            self.st.muted,
+            self.ducked,
+            self.listening_ducked,
+            DUCK_GAIN,
+        );
         self.player.set_channel_gain(Channel::Music, music);
         self.player
             .set_channel_gain(Channel::Announce, if self.st.muted { 0.0 } else { master });

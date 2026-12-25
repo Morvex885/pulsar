@@ -383,6 +383,13 @@ pub fn media_state(announcing: bool, music: PlayState, sendspin_streaming: bool)
     }
 }
 
+/// Потолок приглушения музыки во время `Phase::Listening` (−40 дБ), чтобы остаток музыки
+/// не мешал распознаванию речи и голосовой идентификации.
+pub const LISTENING_DUCK_GAIN: f32 = 0.01;
+/// На громкости от 70 % музыка во время `Phase::Listening` глушится полностью, так как на высокой
+/// мощности динамика остаток эхоподавления ухудшает качество STT.
+pub const LISTENING_MUTE_VOLUME: f32 = 0.70;
+
 /// Проба звука ожидания приглушает музыку и вне диалога.
 pub fn want_duck(
     phase: Phase,
@@ -392,6 +399,31 @@ pub fn want_duck(
     thinking_sound: bool,
 ) -> bool {
     phase != Phase::Idle || announcing || timer_ringing || closing_earcon || thinking_sound
+}
+
+/// Итоговое программное усиление канала музыки (Music / Sendspin / Bluetooth).
+pub fn music_gain(
+    master: f32,
+    volume: f32,
+    muted: bool,
+    ducked: bool,
+    listening: bool,
+    duck_gain: f32,
+) -> f32 {
+    if muted {
+        return 0.0;
+    }
+    if listening {
+        if volume >= LISTENING_MUTE_VOLUME {
+            0.0
+        } else {
+            master * LISTENING_DUCK_GAIN
+        }
+    } else if ducked {
+        master * duck_gain
+    } else {
+        master
+    }
 }
 
 /// Что вход в LISTENING делает с каналом ANNOUNCE.

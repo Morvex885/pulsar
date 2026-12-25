@@ -251,6 +251,7 @@ pub struct Controller {
     /// An HA announcement (assist or media player) plays on ANNOUNCE.
     announcing: bool,
     ducked: bool,
+    listening_ducked: bool,
     closing_earcon: bool,
     earcon_seq: u64,
     // Completions act only for what is still current: `dialog` changes whenever a dialog starts
@@ -711,6 +712,7 @@ impl Controller {
             question: None,
             announcing: false,
             ducked: false,
+            listening_ducked: false,
             closing_earcon: false,
             earcon_seq: 0,
             dialog: 0,

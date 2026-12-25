@@ -467,6 +467,28 @@ fn ducking() {
 }
 
 #[test]
+fn listening_music_gain_caps_and_mutes_at_high_volume() {
+    assert_eq!(music_gain(1.0, 0.5, true, false, false, 0.15), 0.0);
+    assert_eq!(music_gain(1.0, 0.5, false, false, false, 0.15), 1.0);
+    assert_eq!(music_gain(1.0, 0.5, false, true, false, 0.15), 0.15);
+    assert_eq!(
+        music_gain(1.0, 0.5, false, true, true, 0.15),
+        LISTENING_DUCK_GAIN
+    );
+    assert_eq!(
+        music_gain(0.4, 0.69, false, true, true, 0.15),
+        0.4 * LISTENING_DUCK_GAIN
+    );
+    assert_eq!(
+        music_gain(1.0, LISTENING_MUTE_VOLUME, false, true, true, 0.15),
+        0.0
+    );
+    assert_eq!(music_gain(0.8, 0.9, false, true, true, 0.15), 0.0);
+    // После перехода из Listening в Processing восстанавливается обычное приглушение.
+    assert_eq!(music_gain(1.0, 0.9, false, true, false, 0.15), 0.15);
+}
+
+#[test]
 fn wake_cue_table() {
     assert_eq!(wake_cue(false, true), WakeCue::Sound);
     assert_eq!(wake_cue(false, false), WakeCue::Keep);
