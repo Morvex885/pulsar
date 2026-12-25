@@ -146,6 +146,7 @@ class SpeakerTokens:
         self._store = SpeakerStore(hass, "pulsar.speaker_tokens")
         self._accounts: dict[str, _Account] | None = None
         self._revoked: frozenset[str] = frozenset()
+        self.revision = 0
         self._closed = False
 
     async def load(self, revoked: frozenset[str] = frozenset()) -> None:
@@ -165,7 +166,11 @@ class SpeakerTokens:
         except (AttributeError, TypeError, ValueError):
             raise SpeakerError("storage") from None
         self._revoked = revoked
+        self._publish(accounts)
+
+    def _publish(self, accounts) -> None:
         self._accounts = accounts
+        self.revision += 1
 
     def close(self) -> None:
         self._closed = True
@@ -175,7 +180,9 @@ class SpeakerTokens:
         return self._store.uncertain
 
     def revoke(self, ids: frozenset[str]) -> None:
-        self._revoked = ids
+        if self._revoked != ids:
+            self._revoked = ids
+            self.revision += 1
 
     def linked(self, profile_id: str) -> bool:
         return (
@@ -277,7 +284,7 @@ class SpeakerTokens:
     async def _save(self, accounts):
         await self._store.commit(
             {key: asdict(value) for key, value in accounts.items()},
-            lambda: setattr(self, "_accounts", accounts),
+            lambda: self._publish(accounts),
         )
 
     @asynccontextmanager

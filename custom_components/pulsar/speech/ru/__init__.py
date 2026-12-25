@@ -97,7 +97,6 @@ SPEAKER_REPLIES = {
     "tts": "Не удалось озвучить подсказку.",
     "personal_like_done": "Трек добавлен в избранное.",
     "personal_like_failed": "Не удалось добавить трек в избранное.",
-    "personal_like_unknown": MUSIC_REPLIES["speaker_retry"],
     "personal_like_disabled": "Добавление треков в избранное голосом выключено.",
 }
 

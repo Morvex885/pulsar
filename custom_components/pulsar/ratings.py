@@ -20,7 +20,7 @@ from homeassistant.util.dt import parse_datetime, utcnow
 
 from .const import entity_id
 from .sentences import async_can_read
-from .speaker_api import SpeakerError, current_profile
+from .speaker_api import SpeakerError, active_station, current_profile
 from .speaker_tokens import loaded_mass, supports_personal
 
 if TYPE_CHECKING:
@@ -176,7 +176,7 @@ class Ratings:
         finally:
             self.busy = False
 
-    async def personal(self, user_input: ConversationInput) -> bool | None:
+    async def personal(self, user_input: ConversationInput) -> bool:
         """Без распознанного голоса или личной привязки действует обычный «Лайк»."""
         if not self.music.current() or not self.music.options.get("like"):
             return False
@@ -184,7 +184,7 @@ class Ratings:
             user_input.satellite_id, user_input.device_id, user_input.context
         )
         if not satellite:
-            return None
+            return False
         if self.busy or monotonic() < self.until:
             return False
         stations = self.music.rating_stations()
@@ -195,25 +195,38 @@ class Ratings:
         try:
             if not playback:
                 return False
-            try:
-                profile = await current_profile(self.hass, satellite, device, context, require_active=True)
-            except SpeakerError:
-                return False
-            if not self.music.current():
-                return False
             speakers = self.entry.runtime_data["speakers"]
-            if profile and not speakers.allows(profile["profile_id"], device, satellite):
-                return None
-            # Выбираем маршрут до первого запроса к MA. При ошибке не пробуем другой аккаунт.
-            personal = profile is not None and not speakers.tokens.unlinked(profile["profile_id"])
+            # Завершённый за время распознавания отзыв неотличим от отсутствия привязки.
+            revision = speakers.tokens.revision
             liked = False
-            with suppress(HomeAssistantError, TimeoutError):
+            with suppress(HomeAssistantError, TimeoutError, SpeakerError):
                 async with asyncio.timeout(10):
-                    if await self.can_control(target, context):
-                        liked = await self.favorite(
-                            stations, target, None, playback, context,
-                            voice=profile, personal=personal, speaker_device=device,
+                    if not await self.can_control(target, context):
+                        return False
+                    voice = await current_profile(self.hass, satellite, device, context, require_active=True)
+                    if not self.music.current() or speakers.tokens.revision != revision:
+                        return False
+                    key = voice["profile_id"] if voice else None
+                    if key and not speakers.allows(key, device, satellite):
+                        return False
+
+                    async def authorized():
+                        if not await self.can_control(target, context):
+                            return False
+                        return (
+                            speakers.tokens.revision == revision
+                            and active_station(self.hass, satellite, device, context) is not None
+                            and (not key or (
+                                speakers.allows(key, device, satellite)
+                                and speakers.profiles[key]["revision"] == voice["revision"]
+                            ))
                         )
+
+                    liked = await self.favorite(
+                        stations, target, None, playback, context,
+                        profile_id=key if key and not speakers.tokens.unlinked(key) else None,
+                        authorized=authorized,
+                    )
             if target in self.music.rating_stations():
                 await self.result(target, liked, context)
             return liked
@@ -298,7 +311,7 @@ class Ratings:
         )
 
     async def favorite(
-        self, stations, target, binding, playback, context, *, voice=None, personal=False, speaker_device=None,
+        self, stations, target, binding, playback, context, *, profile_id=None, authorized=None,
     ):
         from music_assistant_client.exceptions import MusicAssistantClientException
         from music_assistant_models.errors import MusicAssistantError
@@ -337,14 +350,6 @@ class Ratings:
         tokens = speakers.tokens if speakers is not None else None
 
         def fresh():
-            if voice is not None:
-                key = voice["profile_id"]
-                if (
-                    not speakers.allows(key, speaker_device, target.satellite_id)
-                    or speakers.profiles[key]["revision"] != voice["revision"]
-                    or (not personal and not tokens.unlinked(key))
-                ):
-                    return False
             if (
                 not self.music.current()
                 or not still_playing(initial[2])
@@ -371,13 +376,15 @@ class Ratings:
         if target is not leader:
             checks.append(target)
 
-        async def recheck():
-            if binding is None and not await self.can_control(target, context):
-                return False
+        async def recheck(*, check_owner=False, userid=None):
             for row in checks:
                 queue = await self.music.queue(row.player, context)
                 if initial != self.queue_identity(row, queue) or self.queue_uri(queue) != uri:
                     return False
+            if check_owner and await owner() != userid:
+                return False
+            if authorized is not None and not await authorized():
+                return False
             return fresh()
 
         async def owner():
@@ -398,10 +405,8 @@ class Ratings:
                 raise SpeakerError("stale")
             return queue["current_item"].get("userid")
 
-        async def recheck_owner(userid):
-            return await recheck() and await owner() == userid and fresh()
-
         try:
+            personal = profile_id is not None
             personal_write = supports_personal(mass)
             info = getattr(mass, "server_info", None)
             # В 2.11.0rc13 уже можно читать userid, но личная запись разрешена
@@ -414,15 +419,13 @@ class Ratings:
                 await mass.music.add_item_to_favorites(uri)
                 return True
 
+            if personal and not personal_write:
+                return False
             userid = await owner()
-            if personal:
-                if not personal_write:
-                    return False
-                profile_id = voice["profile_id"]
-            else:
+            if not personal:
                 ha_user = await mass.auth.get_current_user() if userid is not None else None
                 if userid is None or userid == ha_user.user_id:
-                    if not await recheck_owner(userid):
+                    if not await recheck(check_owner=True, userid=userid):
                         return False
                     await mass.music.add_item_to_favorites(uri)
                     return True
@@ -437,7 +440,7 @@ class Ratings:
 
             # Кнопка favorite_now_playing выбрала бы трек заново уже на сервере MA.
             async with tokens.verified_client(account) as client:
-                if not await recheck_owner(userid) or account_for(profile_id) is not account:
+                if not await recheck(check_owner=True, userid=userid) or account_for(profile_id) is not account:
                     return False
                 await client.music.add_item_to_favorites(uri)
         except (MusicAssistantClientException, MusicAssistantError, OSError, SpeakerError):

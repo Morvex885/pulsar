@@ -232,6 +232,9 @@ async def request(runtime, op: str, **fields) -> dict:
     if response is None:
         raise SpeakerError("unavailable")
     if not response.success:
+        # У current явный отказ станции означает отсутствие движка, в отличие от тайм-аута RPC.
+        if op == "current" and response.error_message == "unavailable":
+            raise SpeakerError("unsupported")
         raise SpeakerError(response.error_message if response.error_message in _ERRORS else "invalid")
     try:
         if len(response.response_data) <= _MAX_PAYLOAD:
@@ -272,7 +275,7 @@ def matches_turn(hass: HomeAssistant, state, device_id: str, context: Context) -
     return found
 
 
-def _active_station(
+def active_station(
     hass: HomeAssistant, satellite_id: str | None, device_id: str | None, context: Context,
 ) -> dict | None:
     registry = er.async_get(hass)
@@ -302,7 +305,7 @@ async def current_profile(
     *, require_active: bool = False,
 ) -> dict | None:
     """Для лайка отсутствие профиля разрешает запись, а устаревшая реплика — нет."""
-    if context is None or (station := _active_station(hass, satellite_id, device_id, context)) is None:
+    if context is None or (station := active_station(hass, satellite_id, device_id, context)) is None:
         if require_active:
             raise SpeakerError("stale")
         return None
@@ -313,10 +316,10 @@ async def current_profile(
     except SpeakerError as err:
         if not require_active:
             return None
-        if err.code not in {"encryption_required", "unsupported", "unavailable"}:
+        if err.code not in {"encryption_required", "unsupported"}:
             raise
         answer = None
-    current = _active_station(hass, station["satellite_id"], device_id, context)
+    current = active_station(hass, station["satellite_id"], device_id, context)
     if current is None or current["runtime"] is not runtime:
         if require_active:
             raise SpeakerError("stale")

@@ -85,7 +85,6 @@ SPEAKER_REPLIES = {
     "tts": "I couldn't play the prompt.",
     "personal_like_done": "Track added to favorites.",
     "personal_like_failed": "I couldn't add this track to favorites.",
-    "personal_like_unknown": MUSIC_REPLIES["speaker_retry"],
     "personal_like_disabled": "Adding tracks to favorites by voice is turned off.",
 }
 

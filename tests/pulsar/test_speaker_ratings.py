@@ -17,7 +17,7 @@ from homeassistant.core import Context
 from homeassistant.helpers.aiohttp_client import HomeAssistantTCPConnector
 from pytest_homeassistant.common import MockConfigEntry
 
-from custom_components.pulsar import ratings
+from custom_components.pulsar import ratings, speaker_api
 from custom_components.pulsar.speaker_api import SpeakerError
 from custom_components.pulsar.speaker_tokens import SpeakerTokens
 
@@ -131,6 +131,9 @@ async def rig(hass, monkeypatch):
     rater = ratings.Ratings(music)
     context = Context()
     conversation = ConversationInput("like this track", context, None, "device", SATELLITE, "en", "agent")
+    turn = {"runtime": object(), "satellite_id": SATELLITE}
+    monkeypatch.setattr(ratings, "active_station", lambda *_: turn)
+    monkeypatch.setattr(speaker_api, "active_station", lambda *_: turn)
 
     async def bind(name, *, profile=None, credential=None):
         music = profiles[name]["music"]
@@ -350,23 +353,27 @@ async def test_spoken_like_uses_speaker_not_queue_owner(rig, monkeypatch):
     rig.active["queue"] = queue(owner="eva-uid")
     resolve = AsyncMock(return_value={"profile_id": "dan", "revision": 1})
     monkeypatch.setattr(ratings, "current_profile", resolve)
+    await rig.short_like()
+    assert rig.writes == [("eva-uid", URI)]
+    rig.rater.until = 0
     assert await rig.rater.personal(rig.conversation) is True
     resolve.assert_awaited_once_with(
         rig.rater.hass, SATELLITE, "device", rig.conversation.context, require_active=True,
     )
-    assert rig.writes == [("dan-uid", URI)]
+    assert rig.writes == [("eva-uid", URI), ("dan-uid", URI)]
 
 
-async def test_revoked_voice_is_unknown_for_personal_like(rig, monkeypatch):
+async def test_revoked_voice_cannot_like(rig, monkeypatch):
     await rig.bind("dan")
     rig.rater.entry.runtime_data["speakers"].allows = lambda *_: False
     monkeypatch.setattr(ratings, "current_profile", AsyncMock(return_value={"profile_id": "dan", "revision": 1}))
-    assert await rig.rater.personal(rig.conversation) is None
+    assert await rig.rater.personal(rig.conversation) is False
     assert not rig.writes
 
 
 async def test_spoken_like_loses_access_if_sharing_revoked_during_auth(rig, monkeypatch):
     await rig.bind("dan")
+    await rig.bind("eva")
     rig.active["queue"] = queue(owner="eva-uid")
     monkeypatch.setattr(ratings, "current_profile", AsyncMock(return_value={"profile_id": "dan", "revision": 1}))
 
@@ -421,11 +428,43 @@ async def test_spoken_owner_like_rechecks_permission(rig, monkeypatch, owner):
     assert not rig.writes
 
 
-async def test_spoken_like_without_any_profiles_uses_home_account(rig, monkeypatch):
+@pytest.mark.parametrize("ended", [False, True])
+async def test_spoken_like_without_any_profiles_uses_home_account(rig, monkeypatch, ended):
     rig.profiles.clear()
-    monkeypatch.setattr(ratings, "current_profile", AsyncMock(return_value=None))
-    assert await rig.rater.personal(rig.conversation) is True
-    assert rig.writes == [("ha-uid", URI)]
+
+    async def answer(runtime, op, *, context):
+        if ended:
+            monkeypatch.setattr(speaker_api, "active_station", lambda *_: None)
+        return {"context": context, "seq": 1, "profile_id": None, "name": None, "revision": None}
+
+    monkeypatch.setattr(speaker_api, "request", answer)
+    assert await rig.rater.personal(rig.conversation) is not ended
+    assert rig.writes == ([] if ended else [("ha-uid", URI)])
+
+
+@pytest.mark.parametrize("change", ["during_rpc", "link", "replace", "end_turn"])
+async def test_spoken_like_rejects_changes_during_command(rig, monkeypatch, change):
+    await rig.bind("eva")
+    if change in {"during_rpc", "replace"}:
+        await rig.bind("dan")
+    rig.active["queue"] = queue(owner="eva-uid")
+
+    async def resolve(*args, **kwargs):
+        if change == "during_rpc":
+            await rig.tokens.remove_many(frozenset({"dan"}))
+        return {"profile_id": "dan", "revision": 1}
+
+    async def change_queue():
+        rig.hooks.pop("before_queue")
+        if change == "end_turn":
+            monkeypatch.setattr(ratings, "active_station", lambda *_: None)
+        elif change in {"link", "replace"}:
+            await rig.bind("dan")
+
+    monkeypatch.setattr(ratings, "current_profile", resolve)
+    rig.hooks["before_queue"] = change_queue
+    assert await rig.rater.personal(rig.conversation) is False
+    assert not rig.writes
 
 
 @pytest.mark.parametrize("voice", [None, {"profile_id": "dan", "revision": 1}])
