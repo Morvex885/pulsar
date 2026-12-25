@@ -241,6 +241,10 @@ pub struct Controller {
     voice_run: u64,
     tts_url: String,
     tts_played: bool,
+    /// Wall-clock ms of the first SttVadEnd/SttEnd (question end) and of the
+    /// first play_tts call (first PCM queued) for the current run.
+    speech_end_ms: Option<i64>,
+    first_play_ms: Option<i64>,
     speech_display: speech_numbers::SpeechDisplay,
     thinking: thinking::ThinkingSound,
     /// A run's TTS_START left HA's assist satellite "responding" until AnnounceFinished, also
@@ -704,6 +708,8 @@ impl Controller {
             voice_run: 0,
             tts_url: String::new(),
             tts_played: false,
+            speech_end_ms: None,
+            first_play_ms: None,
             speech_display: speech_numbers::SpeechDisplay::default(),
             thinking: thinking::ThinkingSound::default(),
             tts_report_owed: false,
