@@ -1,5 +1,5 @@
 #!/bin/sh
-# Первым абзацем полного описания уже идёт аннотация тега, если она задана.
+# Проверка готового описания: <предупреждение> <файл>. Сборка: --from-tag <файл> [генератор ...].
 set -eu
 msg() {
     key=$1
@@ -10,6 +10,8 @@ msg() {
     esac
     case "$key:$lang" in
         # i18n-begin
+        invalid:ru) fmt='Некорректная аннотация релиза или нет источника заметок\n' ;;
+        invalid:en) fmt='Invalid release annotation or missing release notes source\n' ;;
         unsafe:ru) fmt='Небезопасная разметка в предупреждении о релизе\n' ;;
         unsafe:en) fmt='Unsafe markup in release notice\n' ;;
         limit:ru) fmt='Предупреждение о релизе превышает лимит Home Assistant (%d символов)\n' ;;
@@ -18,9 +20,51 @@ msg() {
     esac
     printf "$fmt" "$@"
 }
+invalid() {
+    msg invalid >&2
+    exit 1
+}
+
 PULSAR_LANG=${PULSAR_LANG-}
-notice=$1
 full=$2
+if [ "$1" = --from-tag ]; then
+    shift 2
+    marker='Pulsar-Release-Notes:'
+    text=''
+    IFS= read -r first || :
+    case "$first" in
+        "$marker"|"$marker "[![:space:]]*)
+            notice=${first#"$marker"}
+            notice=${notice# }
+            # git for-each-ref добавляет ещё один LF после тела аннотации.
+            text=$(cat)
+            lf='
+'
+            case "${text%%"$lf"*}" in
+                *[![:space:]]*) ;;
+                *) invalid ;;
+            esac
+            ;;
+        "$marker"*) invalid ;;
+        *)
+            [ "$#" -gt 0 ] || invalid
+            rest=$(cat)
+            notice=$(printf '%s\n' "$first" "$rest" | sed '/^[[:space:]]*$/d')
+            ;;
+    esac
+    {
+        if [ -n "$notice" ]; then
+            printf '%s\n\n' "$notice"
+        fi
+        if [ -n "$text" ]; then
+            printf '%s\n' "$text"
+        else
+            "$@"
+        fi
+    } > "$full"
+else
+    notice=$1
+fi
 case "$notice" in
     *'!['*|*'<'*|*'```'*|*'~~~'*) msg unsafe >&2; exit 1 ;;
 esac
