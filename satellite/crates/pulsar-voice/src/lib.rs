@@ -1,0 +1,974 @@
+//! Voice rights policy engine: pure decision logic for Hermes Alice Studio.
+//!
+//! Ported 1:1 from the Python gate in `src/studio/resonode/voice_speakers.py`
+//! (HA keeps only HA concerns: Store, WebSocket, speaker resolution glue).
+//! Home Assistant passes the published policy JSON, the recognised speaker
+//! and the identity source; this crate decides `allow` / `deny` / `ask`,
+//! classifies confirmation utterances and owns the pending-ask state.
+//!
+//! Identity sources:
+//! * `fresh` / `turn`: a voice was recognised just before this turn (`turn`:
+//!   Pulsar `current_profile` validated against this Assist context). The
+//!   draft for exactly that voice must bind `agent_id`; an unregistered
+//!   voice falls back to the explicit guest policy.
+//! * `stale`: a Speaker sensor exists but its value is older than the
+//!   freshness window, so the identity is not trusted; guest policy applies.
+//! * `error`: identity lookup failed technically; fail closed.
+//! * `none`: no biometry support (no Speaker sensor); legacy any-draft check.
+//! With no published policy or no drafts the gate is open (pre-save).
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde::{Deserialize, Serialize};
+
+/// Roles known to the policy.
+pub const ROLES: [&str; 4] = ["owner", "admin", "user", "guest"];
+
+/// Capabilities governed by the role-permission matrix.
+pub const CAPABILITIES: [&str; 8] = [
+    "lights",
+    "climate",
+    "media",
+    "locks",
+    "doors",
+    "security",
+    "music",
+    "conversations",
+];
+
+/// Modes a capability may take in the matrix.
+pub const MODES: [&str; 3] = ["deny", "ask", "allow"];
+
+/// Default role-permission matrix (mirrors `DEFAULT_MATRIX` in Python).
+pub fn default_matrix() -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut matrix: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for cap in CAPABILITIES {
+        matrix
+            .entry("owner".to_string())
+            .or_default()
+            .insert(cap.to_string(), "allow".to_string());
+    }
+    for cap in CAPABILITIES {
+        let mode = if matches!(cap, "locks" | "doors" | "security") {
+            "ask"
+        } else {
+            "allow"
+        };
+        matrix
+            .entry("admin".to_string())
+            .or_default()
+            .insert(cap.to_string(), mode.to_string());
+    }
+    for cap in CAPABILITIES {
+        let mode = if matches!(cap, "locks" | "doors" | "security") {
+            "deny"
+        } else {
+            "allow"
+        };
+        matrix
+            .entry("user".to_string())
+            .or_default()
+            .insert(cap.to_string(), mode.to_string());
+    }
+    for cap in CAPABILITIES {
+        let mode = if matches!(cap, "climate" | "locks" | "doors" | "security") {
+            "deny"
+        } else {
+            "allow"
+        };
+        matrix
+            .entry("guest".to_string())
+            .or_default()
+            .insert(cap.to_string(), mode.to_string());
+    }
+    matrix
+}
+
+/// One voice's binding: a role and the assistants it may use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Draft {
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub assistants: Vec<String>,
+}
+
+/// Published voice policy: drafts by voice name, matrix by role.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Policy {
+    #[serde(default)]
+    pub drafts: BTreeMap<String, Draft>,
+    #[serde(default)]
+    pub matrix: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// Parse a policy from the HA-published JSON value. `None` when the value is
+/// not an object (no published policy yet).
+pub fn parse_policy(value: &serde_json::Value) -> Option<Policy> {
+    serde_json::from_value(value.clone()).ok()
+}
+
+/// Identity source for a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Identity {
+    Fresh,
+    Turn,
+    Stale,
+    None,
+    Error,
+}
+
+impl Identity {
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "fresh" => Some(Self::Fresh),
+            "turn" => Some(Self::Turn),
+            "stale" => Some(Self::Stale),
+            "none" => Some(Self::None),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Turn => "turn",
+            Self::Stale => "stale",
+            Self::None => "none",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Gate decision for one conversation agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Deny,
+    Ask,
+}
+
+impl Decision {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+            Self::Ask => "ask",
+        }
+    }
+}
+
+fn draft_for<'a>(
+    drafts: &'a BTreeMap<String, Draft>,
+    speaker: &str,
+) -> Option<(&'a str, &'a Draft)> {
+    let wanted = speaker.trim().to_lowercase();
+    if wanted.is_empty() {
+        return None;
+    }
+    drafts
+        .iter()
+        .find(|(key, _)| key.trim().to_lowercase() == wanted)
+        .map(|(key, draft)| (key.as_str(), draft))
+}
+
+fn conversations_mode<'a>(
+    matrix: &'a BTreeMap<String, BTreeMap<String, String>>,
+    role: Option<&str>,
+) -> Option<&'a str> {
+    let row = role.and_then(|r| matrix.get(r))?;
+    let mode = row.get("conversations")?;
+    if MODES.contains(&mode.as_str()) {
+        Some(mode)
+    } else {
+        None
+    }
+}
+
+fn mode_decision(mode: Option<&str>, who: &str) -> (Decision, String) {
+    match mode {
+        Some("deny") => (Decision::Deny, format!("Разговоры запрещены для {who}.")),
+        Some("ask") => (
+            Decision::Ask,
+            format!("Для {who} требуется подтверждение владельца."),
+        ),
+        _ => (Decision::Allow, format!("{who} допущен к ассистенту.")),
+    }
+}
+
+fn guest_decision(
+    drafts: &BTreeMap<String, Draft>,
+    matrix: &BTreeMap<String, BTreeMap<String, String>>,
+    agent_id: &str,
+    prefix: &str,
+) -> (Decision, String) {
+    for draft in drafts.values() {
+        if draft.role.as_deref() == Some("guest") && draft.assistants.iter().any(|a| a == agent_id)
+        {
+            let (decision, reason) =
+                mode_decision(conversations_mode(matrix, Some("guest")), "гостя");
+            return (decision, format!("{prefix} {reason}"));
+        }
+    }
+    (
+        Decision::Deny,
+        format!("{prefix} Ассистент не назначен гостю."),
+    )
+}
+
+/// Enforce the published voice policy for one conversation agent.
+///
+/// With no published policy or no drafts the gate is open (pre-save).
+/// `identity == None` defaults to `fresh` when a speaker is known, else `none`.
+pub fn policy_gate(
+    policy: Option<&Policy>,
+    agent_id: &str,
+    speaker: Option<&str>,
+    identity: Option<Identity>,
+) -> (Decision, String) {
+    let Some(policy) = policy else {
+        return (Decision::Allow, "Политика не задана.".to_string());
+    };
+    if policy.drafts.is_empty() {
+        return (Decision::Allow, "Назначения голосов не заданы.".to_string());
+    }
+    let identity = identity.unwrap_or(if speaker.is_some_and(|s| !s.trim().is_empty()) {
+        Identity::Fresh
+    } else {
+        Identity::None
+    });
+    match identity {
+        Identity::Error => (
+            Decision::Deny,
+            "Не удалось определить говорящего.".to_string(),
+        ),
+        Identity::Fresh | Identity::Turn => {
+            let Some(speaker) = speaker.filter(|s| !s.trim().is_empty()) else {
+                return guest_decision(
+                    &policy.drafts,
+                    &policy.matrix,
+                    agent_id,
+                    "Голос не распознан:",
+                );
+            };
+            let Some((_, draft)) = draft_for(&policy.drafts, speaker) else {
+                return guest_decision(
+                    &policy.drafts,
+                    &policy.matrix,
+                    agent_id,
+                    &format!("Голос «{speaker}» не зарегистрирован:"),
+                );
+            };
+            if !draft.assistants.iter().any(|a| a == agent_id) {
+                return (
+                    Decision::Deny,
+                    format!("Ассистент не назначен голосу «{speaker}»."),
+                );
+            }
+            let who = match draft.role.as_deref() {
+                Some(role) => format!("роли {role}"),
+                None => "роли".to_string(),
+            };
+            mode_decision(
+                conversations_mode(&policy.matrix, draft.role.as_deref()),
+                &who,
+            )
+        }
+        Identity::Stale => guest_decision(
+            &policy.drafts,
+            &policy.matrix,
+            agent_id,
+            "Распознавание устарело:",
+        ),
+        Identity::None => {
+            if !policy.matrix.is_empty()
+                && policy
+                    .matrix
+                    .values()
+                    .all(|row| row.get("conversations").is_some_and(|m| m == "deny"))
+            {
+                return (
+                    Decision::Deny,
+                    "Разговоры запрещены для всех ролей.".to_string(),
+                );
+            }
+            if policy
+                .drafts
+                .values()
+                .any(|d| d.assistants.iter().any(|a| a == agent_id))
+            {
+                (
+                    Decision::Allow,
+                    "Биометрия не поддерживается: ассистент назначен хотя бы одному голосу."
+                        .to_string(),
+                )
+            } else {
+                (
+                    Decision::Deny,
+                    "Биометрия не поддерживается: ассистент не назначен ни одному голосу."
+                        .to_string(),
+                )
+            }
+        }
+    }
+}
+
+/// Freshness window for a Speaker sensor value: `-5 <= age <= 60` seconds
+/// (tolerates clock skew). `age_secs` is `now - last_changed`.
+pub fn is_fresh(age_secs: f64) -> bool {
+    (-5.0..=60.0).contains(&age_secs)
+}
+
+/// Confirmation classification for an utterance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmationKind {
+    Yes,
+    No,
+}
+
+/// Classify a confirmation utterance: `yes`, `no` or `None`.
+///
+/// Token-based, case-folded, ё→е, punctuation stripped. A bare affirmation
+/// uses only allowed filler plus «подтвер»* (or a single bare yes). A
+/// leading or pre-«подтвер» negation cancels; any other token (e.g.
+/// «включи свет») is not a confirmation at all.
+pub fn confirmation_kind(text: &str) -> Option<ConfirmationKind> {
+    let norm: String = text
+        .replace(['ё', 'Ё'], "е")
+        .to_lowercase()
+        .chars()
+        .filter(|ch| {
+            !matches!(
+                ch,
+                '.' | ',' | '!' | '?' | ':' | ';' | '«' | '»' | '"' | '\'' | '(' | ')'
+            )
+        })
+        .collect();
+    let tokens: Vec<&str> = norm.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    if tokens.len() == 1 && matches!(tokens[0], "нет" | "не" | "отмена" | "стоп" | "отменить")
+    {
+        return Some(ConfirmationKind::No);
+    }
+    if matches!(tokens[0], "не" | "нет" | "ни") {
+        return Some(ConfirmationKind::No);
+    }
+    if let Some(confirm_idx) = tokens.iter().position(|tok| tok.starts_with("подтвер")) {
+        if tokens[..confirm_idx].contains(&"не") {
+            return Some(ConfirmationKind::No);
+        }
+        if tokens[confirm_idx + 1..].contains(&"не") {
+            return None;
+        }
+        const FILLER: [&str; 14] = [
+            "да",
+            "ага",
+            "ок",
+            "окей",
+            "хорошо",
+            "конечно",
+            "угу",
+            "ладно",
+            "пожалуйста",
+            "вперед",
+            "согласен",
+            "согласна",
+            "точно",
+            "правильно",
+        ];
+        if tokens
+            .iter()
+            .all(|tok| tok.starts_with("подтвер") || FILLER.contains(tok))
+        {
+            return Some(ConfirmationKind::Yes);
+        }
+        return None;
+    }
+    if tokens.len() == 1
+        && matches!(
+            tokens[0],
+            "да" | "ага" | "ок" | "окей" | "хорошо" | "конечно" | "угу" | "ладно"
+        )
+    {
+        return Some(ConfirmationKind::Yes);
+    }
+    None
+}
+
+/// Pending `ask` request: the original text waits for owner confirmation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pending {
+    pub agent_id: String,
+    #[serde(default)]
+    pub speaker: Option<String>,
+    pub text: String,
+    pub expires_at: f64,
+}
+
+/// In-memory pending-ask store keyed by conversation id.
+#[derive(Debug, Default)]
+pub struct PendingStore {
+    entries: HashMap<String, Pending>,
+}
+
+impl PendingStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, conv_id: &str, pending: Pending) {
+        self.entries.insert(conv_id.to_string(), pending);
+    }
+
+    /// Remember the original request until the owner confirms it.
+    pub fn set(
+        &mut self,
+        conv_id: &str,
+        agent_id: &str,
+        speaker: Option<&str>,
+        text: &str,
+        now: f64,
+    ) {
+        let text = text.trim();
+        if conv_id.is_empty() || text.is_empty() {
+            return;
+        }
+        self.entries.insert(
+            conv_id.to_string(),
+            Pending {
+                agent_id: agent_id.to_string(),
+                speaker: speaker.map(str::to_string),
+                text: text.to_string(),
+                expires_at: now + ASK_TTL_SECS,
+            },
+        );
+    }
+
+    /// Current pending request for `conv_id`, or `None` when absent/expired.
+    pub fn get(&mut self, conv_id: &str, now: f64) -> Option<&Pending> {
+        if self
+            .entries
+            .get(conv_id)
+            .is_some_and(|p| p.expires_at <= now)
+        {
+            self.entries.remove(conv_id);
+            return None;
+        }
+        self.entries.get(conv_id)
+    }
+
+    pub fn pop(&mut self, conv_id: &str) -> Option<Pending> {
+        self.entries.remove(conv_id)
+    }
+
+    /// Check this turn against a pending ask request.
+    ///
+    /// Returns `(status, original_text)` with status `"confirmed"`, `"denied"`
+    /// or `"pending"`. Negation cancels unconditionally. With `policy` given,
+    /// only a draft with role `"owner"` for the confirming speaker confirms;
+    /// without it, the confirming speaker must match the speaker stored at
+    /// ask time (both known) — same speaker is not automatically owner.
+    /// Non-confirmation turns leave the pending request untouched.
+    pub fn confirm(
+        &mut self,
+        conv_id: &str,
+        agent_id: &str,
+        text: &str,
+        speaker: Option<&str>,
+        policy: Option<&Policy>,
+        now: f64,
+    ) -> (&'static str, Option<String>) {
+        let Some(pending) = self.get(conv_id, now).cloned() else {
+            return ("pending", None);
+        };
+        if pending.agent_id != agent_id {
+            return ("pending", None);
+        }
+        let Some(kind) = confirmation_kind(text) else {
+            return ("pending", None);
+        };
+        if kind == ConfirmationKind::No {
+            self.pop(conv_id);
+            return ("denied", None);
+        }
+        if let Some(policy) = policy {
+            let Some(speaker) = speaker else {
+                return ("pending", None);
+            };
+            let confirmed = draft_for(&policy.drafts, speaker)
+                .is_some_and(|(_, draft)| draft.role.as_deref() == Some("owner"));
+            if !confirmed {
+                return ("pending", None);
+            }
+        } else {
+            let stored = pending.speaker.as_deref();
+            let current = speaker;
+            if stored.is_none_or(|s| s.trim().is_empty())
+                || current.is_none_or(|s| s.trim().is_empty())
+                || stored.unwrap().trim().to_lowercase() != current.unwrap().trim().to_lowercase()
+            {
+                return ("pending", None);
+            }
+        }
+        self.pop(conv_id);
+        ("confirmed", Some(pending.text))
+    }
+}
+
+/// TTL for a pending `ask` request, seconds.
+pub const ASK_TTL_SECS: f64 = 120.0;
+
+/// Outcome of one voice turn after the Rust gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnKind {
+    /// Run the backend (possibly with the restored original text).
+    Execute,
+    /// Refuse the agent.
+    Deny,
+    /// Need owner confirmation; store a pending request for `text`.
+    Ask,
+    /// Pending request was cancelled by negation.
+    Denied,
+    /// A confirmation is still pending; nothing executes yet.
+    Pending,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnOutcome {
+    pub kind: TurnKind,
+    /// Gate decision that produced this outcome (`allow`/`deny`/`ask`).
+    pub decision: Decision,
+    pub reason: String,
+    /// Original request text when a confirmation was accepted.
+    pub original_text: Option<String>,
+}
+
+/// Pending-first turn evaluation: while a confirmation is pending for this
+/// agent, nothing executes until the owner confirms the saved request.
+/// `pending` is the current request for the conversation (if any); on
+/// `Ask` the caller stores a new pending request, on `Denied`/`Execute`
+/// (confirmed) it clears the old one, on `Pending` it keeps it.
+pub fn evaluate_turn(
+    policy: Option<&Policy>,
+    agent_id: &str,
+    speaker: Option<&str>,
+    identity: Option<Identity>,
+    pending: Option<&Pending>,
+    text: &str,
+    now: f64,
+) -> TurnOutcome {
+    let _ = now;
+    if let Some(pending) = pending.filter(|p| p.expires_at > now && p.agent_id == agent_id) {
+        let mut store = PendingStore::new();
+        store.entries.insert("conv".to_string(), pending.clone());
+        let (status, original) = store.confirm("conv", agent_id, text, speaker, policy, now);
+        return match status {
+            "denied" => TurnOutcome {
+                kind: TurnKind::Denied,
+                decision: Decision::Deny,
+                reason: "Запрос отменён.".to_string(),
+                original_text: None,
+            },
+            "confirmed" => {
+                let (decision, reason) = policy_gate(policy, agent_id, speaker, identity);
+                if decision == Decision::Deny {
+                    TurnOutcome {
+                        kind: TurnKind::Deny,
+                        decision,
+                        reason,
+                        original_text: None,
+                    }
+                } else {
+                    TurnOutcome {
+                        kind: TurnKind::Execute,
+                        decision,
+                        reason,
+                        original_text: original,
+                    }
+                }
+            }
+            _ => TurnOutcome {
+                kind: TurnKind::Pending,
+                decision: Decision::Ask,
+                reason: "Требуется подтверждение владельца. Скажите «подтверждаю».".to_string(),
+                original_text: None,
+            },
+        };
+    }
+    let (decision, reason) = policy_gate(policy, agent_id, speaker, identity);
+    let kind = match decision {
+        Decision::Allow => TurnKind::Execute,
+        Decision::Deny => TurnKind::Deny,
+        Decision::Ask => TurnKind::Ask,
+    };
+    TurnOutcome {
+        kind,
+        decision,
+        reason,
+        original_text: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const AGENT: &str = "assist_satellite.kitchen_midi_assist_satellite";
+    const OTHER: &str = "assist_satellite.other";
+
+    fn policy() -> Policy {
+        serde_json::from_value(json!({
+            "drafts": {
+                "Owner Name": {"role": "owner", "assistants": [AGENT, OTHER]},
+                "Guest Name": {"role": "guest", "assistants": [AGENT]},
+            },
+            "matrix": {
+                "owner": {"conversations": "allow"},
+                "guest": {"conversations": "allow"},
+            },
+        }))
+        .unwrap()
+    }
+
+    fn gate(p: &Policy, agent: &str, speaker: Option<&str>, id: Option<Identity>) -> Decision {
+        policy_gate(Some(p), agent, speaker, id).0
+    }
+
+    #[test]
+    fn owner_and_guest_bound_per_person() {
+        let p = policy();
+        assert_eq!(
+            gate(&p, AGENT, Some("Owner Name"), Some(Identity::Fresh)),
+            Decision::Allow
+        );
+        assert_eq!(
+            gate(&p, "nope", Some("Owner Name"), Some(Identity::Fresh)),
+            Decision::Deny
+        );
+        assert_eq!(
+            gate(&p, AGENT, Some("Guest Name"), Some(Identity::Fresh)),
+            Decision::Allow
+        );
+        assert_eq!(
+            gate(&p, OTHER, Some("Guest Name"), Some(Identity::Fresh)),
+            Decision::Deny
+        );
+        assert_eq!(
+            gate(&p, AGENT, Some("  guest name "), Some(Identity::Fresh)),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn unknown_fresh_uses_guest_policy() {
+        let p = policy();
+        assert_eq!(
+            gate(&p, AGENT, Some("Stranger"), Some(Identity::Fresh)),
+            Decision::Allow
+        );
+        assert_eq!(
+            gate(&p, OTHER, Some("Stranger"), Some(Identity::Fresh)),
+            Decision::Deny
+        );
+        let mut no_guest = policy();
+        no_guest.drafts.remove("Guest Name");
+        assert_eq!(
+            gate(&no_guest, AGENT, Some("Stranger"), Some(Identity::Fresh)),
+            Decision::Deny
+        );
+        let mut deny = policy();
+        deny.matrix
+            .get_mut("guest")
+            .unwrap()
+            .insert("conversations".to_string(), "deny".to_string());
+        assert_eq!(
+            gate(&deny, AGENT, Some("Stranger"), Some(Identity::Fresh)),
+            Decision::Deny
+        );
+        let mut ask = policy();
+        ask.matrix
+            .get_mut("guest")
+            .unwrap()
+            .insert("conversations".to_string(), "ask".to_string());
+        assert_eq!(
+            gate(&ask, AGENT, Some("Stranger"), Some(Identity::Fresh)),
+            Decision::Ask
+        );
+    }
+
+    #[test]
+    fn role_modes_override_binding() {
+        let mut p = policy();
+        p.matrix
+            .get_mut("guest")
+            .unwrap()
+            .insert("conversations".to_string(), "deny".to_string());
+        assert_eq!(
+            gate(&p, AGENT, Some("Guest Name"), Some(Identity::Fresh)),
+            Decision::Deny
+        );
+        let mut p = policy();
+        p.matrix
+            .get_mut("owner")
+            .unwrap()
+            .insert("conversations".to_string(), "ask".to_string());
+        assert_eq!(
+            gate(&p, AGENT, Some("Owner Name"), Some(Identity::Fresh)),
+            Decision::Ask
+        );
+    }
+
+    #[test]
+    fn open_when_no_policy_or_no_drafts() {
+        assert_eq!(
+            policy_gate(None, AGENT, Some("Owner Name"), Some(Identity::Fresh)).0,
+            Decision::Allow
+        );
+        let p = Policy::default();
+        assert_eq!(
+            gate(&p, AGENT, Some("Owner Name"), Some(Identity::Fresh)),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn stale_and_none_and_error() {
+        let p = policy();
+        assert_eq!(
+            gate(&p, AGENT, Some("Owner Name"), Some(Identity::Stale)),
+            Decision::Allow
+        );
+        assert_eq!(
+            gate(&p, OTHER, Some("Owner Name"), Some(Identity::Stale)),
+            Decision::Deny
+        );
+        assert_eq!(gate(&p, AGENT, None, Some(Identity::None)), Decision::Allow);
+        assert_eq!(gate(&p, "nope", None, Some(Identity::None)), Decision::Deny);
+        assert_eq!(gate(&p, AGENT, None, Some(Identity::Error)), Decision::Deny);
+        let mut all_deny = policy();
+        all_deny
+            .matrix
+            .get_mut("owner")
+            .unwrap()
+            .insert("conversations".to_string(), "deny".to_string());
+        all_deny
+            .matrix
+            .get_mut("guest")
+            .unwrap()
+            .insert("conversations".to_string(), "deny".to_string());
+        assert_eq!(
+            gate(&all_deny, AGENT, None, Some(Identity::None)),
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn turn_identity_matches_fresh() {
+        let p = policy();
+        assert_eq!(
+            gate(&p, AGENT, Some("Owner Name"), Some(Identity::Turn)),
+            Decision::Allow
+        );
+        assert_eq!(
+            gate(&p, "nope", Some("Owner Name"), Some(Identity::Turn)),
+            Decision::Deny
+        );
+        assert_eq!(gate(&p, AGENT, None, Some(Identity::Turn)), Decision::Allow);
+    }
+
+    #[test]
+    fn freshness_window() {
+        assert!(is_fresh(-5.0));
+        assert!(is_fresh(0.0));
+        assert!(is_fresh(60.0));
+        assert!(!is_fresh(-5.1));
+        assert!(!is_fresh(60.1));
+    }
+
+    #[test]
+    fn confirmation_token_rules() {
+        assert_eq!(confirmation_kind("включи свет, подтверждаю"), None);
+        assert_eq!(
+            confirmation_kind("Подтверждаю, пожалуйста"),
+            Some(ConfirmationKind::Yes)
+        );
+        assert_eq!(
+            confirmation_kind("Подтверждаю!"),
+            Some(ConfirmationKind::Yes)
+        );
+        assert_eq!(
+            confirmation_kind("Не подтверждаю!"),
+            Some(ConfirmationKind::No)
+        );
+        assert_eq!(confirmation_kind("да"), Some(ConfirmationKind::Yes));
+        assert_eq!(confirmation_kind("нет"), Some(ConfirmationKind::No));
+        assert_eq!(confirmation_kind("подтверждаю, но не включай"), None);
+        assert_eq!(
+            confirmation_kind("нет, подтверждаю"),
+            Some(ConfirmationKind::No)
+        );
+        assert_eq!(
+            confirmation_kind("Подтверждаю"),
+            Some(ConfirmationKind::Yes)
+        );
+        assert_eq!(confirmation_kind("включи свет"), None);
+    }
+
+    #[test]
+    fn pending_confirm_flow() {
+        let p = policy();
+        let mut store = PendingStore::new();
+        store.set("conv-1", AGENT, Some("Owner Name"), "включи свет", 100.0);
+        assert!(store.get("conv-1", 100.0).is_some());
+        assert_eq!(
+            store.confirm(
+                "conv-1",
+                AGENT,
+                "включи свет",
+                Some("Owner Name"),
+                None,
+                100.0
+            ),
+            ("pending", None)
+        );
+        assert!(store.get("conv-1", 100.0).is_some());
+        assert_eq!(
+            store.confirm(
+                "conv-1",
+                OTHER,
+                "подтверждаю",
+                Some("Owner Name"),
+                None,
+                100.0
+            ),
+            ("pending", None)
+        );
+        assert_eq!(
+            store.confirm(
+                "conv-1",
+                AGENT,
+                "Не подтверждаю!",
+                Some("Owner Name"),
+                None,
+                100.0
+            ),
+            ("denied", None)
+        );
+        assert!(store.get("conv-1", 100.0).is_none());
+
+        store.set("conv-2", AGENT, Some("Owner Name"), "открой дверь", 100.0);
+        assert_eq!(
+            store.confirm(
+                "conv-2",
+                AGENT,
+                "подтверждаю",
+                Some("Guest Name"),
+                None,
+                100.0
+            ),
+            ("pending", None)
+        );
+        assert!(store.get("conv-2", 100.0).is_some());
+        assert_eq!(
+            store.confirm(
+                "conv-2",
+                AGENT,
+                "Подтверждаю!",
+                Some("owner name"),
+                None,
+                100.0
+            ),
+            ("confirmed", Some("открой дверь".to_string()))
+        );
+        assert!(store.get("conv-2", 100.0).is_none());
+
+        // Owner rule with policy: guest cannot confirm, owner can.
+        store.set("conv-6", AGENT, Some("Guest Name"), "открой дверь", 100.0);
+        assert_eq!(
+            store.confirm(
+                "conv-6",
+                AGENT,
+                "подтверждаю",
+                Some("Guest Name"),
+                Some(&p),
+                100.0
+            ),
+            ("pending", None)
+        );
+        assert!(store.get("conv-6", 100.0).is_some());
+        assert_eq!(
+            store.confirm(
+                "conv-6",
+                AGENT,
+                "подтверждаю",
+                Some("Owner Name"),
+                Some(&p),
+                100.0
+            ),
+            ("confirmed", Some("открой дверь".to_string()))
+        );
+        // Expired pending is gone.
+        store.set("conv-9", AGENT, Some("Owner Name"), "включи свет", 100.0);
+        assert!(store.get("conv-9", 100.0 + ASK_TTL_SECS).is_none());
+    }
+
+    #[test]
+    fn evaluate_turn_pending_first() {
+        let p = policy();
+        let pending = Pending {
+            agent_id: AGENT.to_string(),
+            speaker: Some("Guest Name".to_string()),
+            text: "открой дверь".to_string(),
+            expires_at: 200.0,
+        };
+        // New command while pending: stays pending, does not execute.
+        let out = evaluate_turn(
+            Some(&p),
+            AGENT,
+            Some("Owner Name"),
+            Some(Identity::Turn),
+            Some(&pending),
+            "включи свет",
+            100.0,
+        );
+        assert_eq!(out.kind, TurnKind::Pending);
+        // Owner confirmation executes the original request.
+        let out = evaluate_turn(
+            Some(&p),
+            AGENT,
+            Some("Owner Name"),
+            Some(Identity::Turn),
+            Some(&pending),
+            "подтверждаю",
+            100.0,
+        );
+        assert_eq!(out.kind, TurnKind::Execute);
+        assert_eq!(out.original_text.as_deref(), Some("открой дверь"));
+        // Negation cancels.
+        let out = evaluate_turn(
+            Some(&p),
+            AGENT,
+            Some("Owner Name"),
+            Some(Identity::Turn),
+            Some(&pending),
+            "нет",
+            100.0,
+        );
+        assert_eq!(out.kind, TurnKind::Denied);
+        // No pending: plain gate.
+        let out = evaluate_turn(
+            Some(&p),
+            AGENT,
+            Some("Owner Name"),
+            Some(Identity::Turn),
+            None,
+            "включи свет",
+            100.0,
+        );
+        assert_eq!(out.kind, TurnKind::Execute);
+    }
+}
