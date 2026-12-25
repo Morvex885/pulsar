@@ -82,6 +82,10 @@ pub struct ApiConfig {
     pub led_layout: LedLayout,
     /// Есть модель голосовой биометрии, а значит, её сущности и действия.
     pub has_speaker_id: bool,
+    /// custom_wake доступен: есть каталог `/data/pulsar/custom_wake` с валидным
+    /// `phrases.txt` и библиотека с `spotter_conf_set_custom_phrase`. Тогда
+    /// появляется Text-сущность «Custom wake word» для добавления одного слова.
+    pub has_custom_wake: bool,
     /// File holding the Noise encryption key (base64 of 32 bytes, as ESPHome's `api: encryption:
     /// key`). Missing or empty file: plaintext (and provisioning with the all-zeros key). HA may
     /// set or rotate it with NoiseEncryptionSetKeyRequest. None: encryption unsupported.
@@ -108,6 +112,7 @@ impl Default for ApiConfig {
             has_hw_mic_mute: true,
             has_buttons: true,
             has_speaker_id: false,
+            has_custom_wake: false,
             has_auto_brightness: true,
             led_layout: LedLayout::default(),
             key_path: None,
@@ -386,6 +391,8 @@ pub enum NumberId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextId {
     ClockText = 1,
+    /// Черновик фразы для добавления или удаления.
+    CustomWakeWord = 2,
 }
 
 #[repr(u32)]
@@ -406,6 +413,8 @@ pub enum SelectId {
 pub enum ButtonId {
     ZigbeeJoin = 1,
     ZigbeeLeave = 2,
+    AddWake = 20,
+    DeleteWake = 21,
 }
 
 #[repr(u32)]
@@ -486,6 +495,7 @@ pub enum ApiEvent {
     /// через `ApiHandle::set_active_wake_words`.
     ActiveWakeWords {
         request: u64,
+        second: Option<String>,
         id: String,
     },
     MediaCommand(MediaCommandRequest),

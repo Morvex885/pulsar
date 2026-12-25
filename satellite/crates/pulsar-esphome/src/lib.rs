@@ -134,6 +134,16 @@ impl ApiHandle {
         });
     }
 
+    /// Убирает локальную фразу из обоих списков Assist.
+    pub fn remove_wake_word(&self, id: String) {
+        self.send(Cmd::RemoveWakeWord(id));
+    }
+
+    /// Добавляет новую фразу в каталог Assist.
+    pub fn register_wake_word(&self, word: WakeWordInfo) {
+        self.send(Cmd::RegisterWakeWord(word));
+    }
+
     /// Публикует фактические слова активации и при необходимости добавляет восстановленную модель.
     /// Только совпадающий `request` завершает ожидающий запрос HA.
     pub fn set_active_wake_words(

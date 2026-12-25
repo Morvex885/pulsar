@@ -48,6 +48,7 @@ fn selftest(compilation_time: &str) -> (DeviceIdentity, ApiConfig) {
         has_hw_mic_mute: true,
         has_buttons: true,
         has_speaker_id: false,
+        has_custom_wake: false,
         has_auto_brightness: true,
         key_path: None,
     };
@@ -597,6 +598,7 @@ async fn commands_are_validated_like_cxx() {
                 drain(c.p, &mut rx).await,
                 [
                     ApiEvent::ActiveWakeWords {
+                        second: None,
                         request: 1,
                         id: "yandex".into(),
                     },
@@ -633,7 +635,7 @@ fn wake_selection(id: &str) -> Writer {
 }
 
 async fn wake_request(rx: &mut UnboundedReceiver<ApiEvent>, expected: &str) -> u64 {
-    let ApiEvent::ActiveWakeWords { request, id } = event(rx).await else {
+    let ApiEvent::ActiveWakeWords { request, id, .. } = event(rx).await else {
         panic!("expected wake word selection");
     };
     assert_eq!(id, expected);
@@ -2203,4 +2205,123 @@ async fn wake_sound_and_colon_blink_switches_are_config_and_replay_both_states()
             })
             .await;
     }
+}
+
+#[tokio::test]
+async fn local_phrases_are_independently_selectable() {
+    local()
+        .run_until(async {
+            let (id, mut cfg) = selftest("now");
+            cfg.has_custom_wake = true;
+            let (h, mut rx, port) = start_with(id, cfg);
+            let mut p = Peer::connect(port).await;
+            p.hello("HA").await;
+            event(&mut rx).await;
+            p.send(msg::LIST_ENTITIES_REQ, &Writer::new()).await;
+            let mut keys = Vec::new();
+            loop {
+                let (t, m) = p.recv().await.unwrap();
+                if t == msg::LIST_DONE {
+                    break;
+                }
+                let k = field(&m, 2).unwrap().u32();
+                if matches!(
+                    k,
+                    key::WAKE_CATALOG | key::TEXT_CUSTOM_WAKE | key::ADD_WAKE | key::DELETE_WAKE
+                ) {
+                    assert_eq!(
+                        field(&m, if k == key::WAKE_CATALOG { 8 } else { 7 })
+                            .unwrap()
+                            .u32(),
+                        1
+                    );
+                    keys.push(k);
+                }
+            }
+            assert_eq!(
+                keys,
+                [
+                    key::WAKE_CATALOG,
+                    key::TEXT_CUSTOM_WAKE,
+                    key::ADD_WAKE,
+                    key::DELETE_WAKE
+                ]
+            );
+            p.send(
+                msg::TEXT_CMD,
+                &kv(key::TEXT_CUSTOM_WAKE, |w| w.str(2, "аврора", false)),
+            )
+            .await;
+            assert_eq!(
+                event(&mut rx).await,
+                ApiEvent::Text(TextId::CustomWakeWord, "аврора".into())
+            );
+            for (k, b) in [
+                (key::ADD_WAKE, ButtonId::AddWake),
+                (key::DELETE_WAKE, ButtonId::DeleteWake),
+            ] {
+                p.send(msg::BUTTON_CMD, &kv(k, |_| {})).await;
+                assert_eq!(event(&mut rx).await, ApiEvent::Button(b));
+            }
+            for phrase in ["аврора", "тайлер"] {
+                h.register_wake_word(WakeWordInfo {
+                    id: format!("custom:{phrase}"),
+                    phrase: phrase.into(),
+                    languages: vec!["ru".into()],
+                });
+            }
+            for (choice, expected) in [
+                ("аврора", "аврора"),
+                (crate::server::entities::new_phrase(), ""),
+            ] {
+                p.send(
+                    msg::SELECT_CMD,
+                    &kv(key::WAKE_CATALOG, |w| w.str(2, choice, true)),
+                )
+                .await;
+                assert_eq!(
+                    event(&mut rx).await,
+                    ApiEvent::Text(TextId::CustomWakeWord, expected.into())
+                );
+            }
+            p.send(msg::VA_CONFIG_REQ, &Writer::new()).await;
+            let config = p.expect(msg::VA_CONFIG_RESP).await;
+            assert_eq!(field(&config, 3).unwrap().u32(), 2);
+            for phrase in ["аврора", "тайлер"] {
+                assert!(
+                    fields(&config)
+                        .iter()
+                        .any(|f| f.num == 1 && field(f.data, 2).unwrap().str() == phrase)
+                );
+            }
+            let mut w = wake_selection("custom:тайлер");
+            w.str(1, "custom:аврора", false);
+            p.send(msg::VA_SET_CONFIG, &w).await;
+            let ApiEvent::ActiveWakeWords {
+                request,
+                id,
+                second,
+            } = event(&mut rx).await
+            else {
+                panic!()
+            };
+            assert_eq!(id, "custom:тайлер");
+            assert_eq!(second.as_deref(), Some("custom:аврора"));
+            h.set_active_wake_words(Some(request), vec![id, second.unwrap()], None);
+            p.send(msg::VA_CONFIG_REQ, &Writer::new()).await;
+            expect_wake_config(&mut p, &["custom:тайлер", "custom:аврора"]).await;
+            h.remove_wake_word("custom:аврора".into());
+            p.send(msg::VA_CONFIG_REQ, &Writer::new()).await;
+            expect_wake_config(&mut p, &["custom:тайлер", "custom:аврора"]).await;
+            h.set_active_wake_words(None, vec!["custom:тайлер".into()], None);
+            h.remove_wake_word("custom:аврора".into());
+            p.send(msg::VA_CONFIG_REQ, &Writer::new()).await;
+            let config = p.expect(msg::VA_CONFIG_RESP).await;
+            assert!(
+                !fields(&config)
+                    .iter()
+                    .any(|f| f.num == 1 && field(f.data, 2).unwrap().str() == "аврора")
+            );
+        })
+        .await;
 }

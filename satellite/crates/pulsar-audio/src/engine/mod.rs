@@ -2,8 +2,13 @@
 //! [`SpotterConf`], [`Spotter`], таблицы каналов спотера и [`spotter_layout`] открыты утилите
 //! ww_offline; `Engine` обслуживает фронтенд демона.
 
+mod custom;
 #[allow(unsafe_code)]
 mod ffi;
+pub use custom::{
+    CUSTOM_DIR, CUSTOM_ID, active_phrases, add_phrase, custom_available, read_phrases,
+    remove_phrase,
+};
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -225,7 +230,7 @@ fn drain_events(
     out
 }
 
-struct Logged<'a>(&'a mut Spotter);
+struct Logged<'a>(&'a mut Spotter, Option<&'a str>);
 
 impl EventSource for Logged<'_> {
     fn next_event(&mut self) -> Option<i32> {
@@ -236,6 +241,9 @@ impl EventSource for Logged<'_> {
     }
 
     fn phrase(&mut self) -> String {
+        if let Some(name) = self.1 {
+            return name.to_owned();
+        }
         let (phrase, err) = self.0.phrase();
         if let Some(e) = err {
             error!("spotter_get_current_phrase: {e}");
@@ -256,7 +264,7 @@ impl EventSource for Logged<'_> {
 
 // Не обязательны для всех моделей, но прошивка может их читать. См. docs/mini2.md, «Звук».
 const AUX_MODEL_FILES: [&str; 2] = ["multiflags.txt", "lda.mat"];
-const TRACKED_MODEL_FILES: usize = MODEL_FILES.len() + AUX_MODEL_FILES.len();
+const TRACKED_MODEL_FILES: usize = custom::FILES.len();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileVersion {
@@ -282,6 +290,11 @@ impl From<Metadata> for FileVersion {
 type ModelVersion = [Option<FileVersion>; TRACKED_MODEL_FILES];
 
 fn model_version(dir: &Path) -> Result<ModelVersion, (&'static str, std::io::Error)> {
+    let (required, optional): (&[&'static str], &[&'static str]) = if dir == Path::new(CUSTOM_DIR) {
+        (&custom::FILES, &[])
+    } else {
+        (&MODEL_FILES, &AUX_MODEL_FILES)
+    };
     let mut path = PathBuf::with_capacity(dir.as_os_str().len() + 1 + MODEL_FILES[0].len());
     path.push(dir);
     let mut metadata = |file: &str| {
@@ -291,14 +304,17 @@ fn model_version(dir: &Path) -> Result<ModelVersion, (&'static str, std::io::Err
         result
     };
     let mut version = [None; TRACKED_MODEL_FILES];
-    for (stamp, file) in version.iter_mut().zip(MODEL_FILES) {
+    for (stamp, file) in version.iter_mut().zip(required.iter().copied()) {
         let m = metadata(file).map_err(|e| (file, e))?;
         if !m.is_file() {
             return Err((file, ErrorKind::InvalidData.into()));
         }
         *stamp = Some(m.into());
     }
-    for (stamp, file) in version[MODEL_FILES.len()..].iter_mut().zip(AUX_MODEL_FILES) {
+    for (stamp, file) in version[required.len()..]
+        .iter_mut()
+        .zip(optional.iter().copied())
+    {
         match metadata(file) {
             Ok(m) => *stamp = Some(m.into()),
             Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -329,6 +345,9 @@ pub(crate) struct Slot {
     /// Читать якорь хита (только у спотера wake word).
     anchor: bool,
     sp: Option<Spotter>,
+    custom_names: Vec<String>,
+    extra: Vec<Spotter>,
+    custom: bool,
     /// Путь выбранной модели сохраняется, даже если её пока не удалось загрузить.
     dir: PathBuf,
     rejected: HashMap<PathBuf, ModelVersion>,
@@ -344,6 +363,9 @@ impl Slot {
             kind,
             anchor,
             sp: None,
+            custom_names: Vec::new(),
+            extra: Vec::new(),
+            custom: false,
             dir: PathBuf::new(),
             rejected: HashMap::new(),
             layout: SpotterLayout::default(),
@@ -397,7 +419,13 @@ impl Slot {
     /// `legacy_main` — выход VQE для типа 0 в запасной раскладке.
     fn init(&mut self, lib: &Lib, dir: &Path, legacy_main: i32, outputs: u32) -> bool {
         self.sp = None;
+        self.extra.clear();
+        self.custom_names.clear();
+        self.custom = false;
         self.dir = PathBuf::new();
+        if dir == Path::new(CUSTOM_DIR) && matches!(self.kind, SpotterKind::Wake) {
+            return self.init_custom(lib, dir, outputs);
+        }
         let Some(conf) = self.read_model_conf(dir, || SpotterConf::read_for_engine(lib, dir))
         else {
             return false;
@@ -474,6 +502,7 @@ impl Slot {
         }
         // Оставить путь для следующего восстановления, но не кормить частично созданную модель.
         self.sp = None;
+        self.extra.clear();
         self.dir = dir;
         false
     }
@@ -737,17 +766,26 @@ fn feed(vqe: &Vqe, frame: usize, s: &mut Slot) -> Vec<Hit> {
             *o = to_s16(d[i]);
         }
     }
-    if let Err(e) = sp.submit(&s.buf) {
-        error!("spotter_submit_raw_data: {e}");
-        return Vec::new();
+    let custom = s.custom;
+    let mut submit = |detector: &mut Spotter, index: usize| {
+        if let Err(e) = detector.submit(&s.buf) {
+            error!("spotter_submit_raw_data: {e}");
+            return Vec::new();
+        }
+        // У всех фраз одна пауза между срабатываниями. События читаем у каждого детектора.
+        drain_events(
+            &mut Logged(detector, s.custom_names.get(index).map(String::as_str)),
+            s.kind,
+            (s.anchor && !custom).then_some(nch),
+            &mut s.last_hit_ms,
+            pulsar_core::now_ms,
+        )
+    };
+    let mut hits = submit(sp, 0);
+    for (index, detector) in s.extra.iter_mut().enumerate() {
+        hits.extend(submit(detector, index + 1));
     }
-    drain_events(
-        &mut Logged(sp),
-        s.kind,
-        s.anchor.then_some(nch),
-        &mut s.last_hit_ms,
-        pulsar_core::now_ms,
-    )
+    hits
 }
 
 #[cfg(test)]
@@ -778,6 +816,20 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn custom_files_are_bounded_and_utf8() {
+        let fixture = ModelFixture::new("phrases");
+        let dir = &fixture.0;
+        let path = dir.join("phrases.txt");
+        assert!(custom::phrases(dir).is_none());
+        for invalid in [vec![0xff], vec![b'a'; 129]] {
+            fs::write(&path, invalid).unwrap();
+            assert!(custom::phrases(dir).is_none());
+        }
+        fs::write(&path, "Привет\nМоре\n").unwrap();
+        assert_eq!(custom::phrases(dir).unwrap(), ["привет", "море"]);
     }
 
     #[test]

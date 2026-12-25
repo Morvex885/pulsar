@@ -531,8 +531,12 @@ impl Controller {
         // Даже не открывая образец, занимаем этот wake: соседям не нужна учебная фраза.
         self.cancel_arbitration();
         if self.arbitration_on() {
-            self.arbiter
-                .claim(&self.active_wake_word, level_db, true, false);
+            self.arbiter.claim(
+                &logic::arbiter_key(&self.active_wake_word, ""),
+                level_db,
+                true,
+                false,
+            );
         }
     }
     pub(super) fn start_sample(

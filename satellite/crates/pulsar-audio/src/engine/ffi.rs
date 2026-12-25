@@ -51,6 +51,7 @@ pub struct Lib {
     vqe_errfree: unsafe extern "C" fn(P),
     sp_conf_read: unsafe extern "C" fn(*const c_char, *mut P) -> P,
     sp_conf_free: unsafe extern "C" fn(P, *mut P),
+    sp_custom: Option<unsafe extern "C" fn(P, *const c_char, *mut P) -> c_int>,
     sp_conf_rate: unsafe extern "C" fn(P, *mut P) -> c_int,
     sp_conf_chans: unsafe extern "C" fn(P, c_long, *mut P) -> c_long,
     sp_create: unsafe extern "C" fn(P, c_int, c_int, *const c_int, bool, *mut P) -> P,
@@ -138,6 +139,10 @@ impl Lib {
         LIB.clone()
     }
 
+    pub(super) fn supports_phrases(&self) -> bool {
+        self.sp_custom.is_some()
+    }
+
     fn open() -> Result<Lib, LoadError> {
         // SAFETY: the library's initialisers have no preconditions; it is never unloaded.
         let lib = unsafe { Library::open(Some(EVIL), RTLD_NOW | RTLD_GLOBAL) }
@@ -169,6 +174,7 @@ impl Lib {
                 vqe_errfree: sym(lib, "YandexVqeC_Error_Free")?,
                 sp_conf_read: sym(lib, "spotter_conf_read")?,
                 sp_conf_free: sym(lib, "spotter_conf_free")?,
+                sp_custom: sym(lib, "spotter_conf_set_custom_phrase").ok(),
                 sp_conf_rate: sym(lib, "spotter_conf_native_sample_rate")?,
                 sp_conf_chans: sym(lib, "spotter_conf_get_required_channel_count")?,
                 sp_create: sym(lib, "spotter_create_multichannel")?,
@@ -474,6 +480,20 @@ impl SpotterConf {
         NonNull::new(conf)
             .map(|conf| SpotterConf { lib: *lib, conf })
             .ok_or(ConfReadError::NoConfig)
+    }
+
+    pub(super) fn set_phrase(&mut self, phrase: &str) -> bool {
+        let Some(set) = self.lib.sp_custom else {
+            return false;
+        };
+        let Ok(name) = CString::new(phrase) else {
+            return false;
+        };
+        let mut err = ptr::null_mut();
+        // SAFETY: конфигурация ещё не передана спотеру. Библиотека копирует строку
+        // до возврата, указатель ошибки принадлежит этому вызову.
+        let ok = unsafe { set(self.conf.as_ptr(), name.as_ptr(), &mut err) };
+        self.lib.sp_error(err).is_none() && ok == 1
     }
 
     /// spotter_conf_get_required_channel_count(conf, ty).

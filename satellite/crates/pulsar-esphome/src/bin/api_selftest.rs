@@ -123,7 +123,7 @@ impl Echo {
                 t.seconds_left,
                 b(t.is_active)
             ),
-            ApiEvent::ActiveWakeWords { request, id } => {
+            ApiEvent::ActiveWakeWords { request, id, .. } => {
                 println!("HOOK active_wake_words {id}");
                 self.api
                     .set_active_wake_words(Some(request), vec![id], None);
@@ -330,6 +330,7 @@ async fn run(port: u16, name: String, run_s: i64, key_path: Option<PathBuf>) -> 
         has_hw_mic_mute: true,
         has_buttons: true,
         has_speaker_id: false,
+        has_custom_wake: false,
         has_auto_brightness: true,
         led_layout: Default::default(),
         key_path,

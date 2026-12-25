@@ -39,9 +39,19 @@ use crate::settings::{Settings, StateFile};
 use crate::version::{BUILD_TIME, VERSION};
 use logic::{HaTimer, Phase, RunBinding};
 
+use pulsar_audio::engine::{CUSTOM_DIR, CUSTOM_ID, custom_available};
+
 const MODELS: &str = "/system/vendor/quasar/spotter_models/activation/";
 const COMMAND_MODEL: &str = "/system/vendor/quasar/spotter_models/command";
 const SOUNDS: &str = "/system/vendor/quasar/sounds/";
+
+fn local_word(phrase: String) -> WakeWordInfo {
+    WakeWordInfo {
+        id: format!("custom:{phrase}"),
+        phrase: logic::local_phrase(&phrase),
+        languages: vec!["ru".into()],
+    }
+}
 
 fn wake_word_info(id: String) -> WakeWordInfo {
     WakeWordInfo {
@@ -275,6 +285,8 @@ pub struct Controller {
     last_lux_ms: i64,
     // Clock text / face entity states; not persisted (the clock shows the time after a
     // restart).
+    wake_draft: String,
+    deleting_wake: Option<(pulsar_audio::ModelId, String)>,
     clock_text: String,
     clock_face: String,
     /// Latest release found.
@@ -314,6 +326,9 @@ fn clock_face_index(name: &str) -> i32 {
 }
 
 fn model_dir(id: &str) -> PathBuf {
+    if id == CUSTOM_ID && !Path::new(MODELS).join(id).exists() {
+        return PathBuf::from(CUSTOM_DIR);
+    }
     PathBuf::from(format!("{MODELS}{id}"))
 }
 
@@ -369,13 +384,29 @@ impl Controller {
         );
         let wake_names = logic::wake_word_names(Path::new(MODELS), &st.wake_word);
         let saved = st.has_wake_word.then_some(st.wake_word.as_str());
-        let initial = logic::initial_wake_words(saved, &wake_names);
-        let unlisted_wake_word = initial
-            .clone()
-            .next()
-            .filter(|id| !wake_names.iter().any(|known| known == id))
-            .map(|id| wake_word_info(id.to_owned()));
+        let local_id = (!Path::new(MODELS).join(CUSTOM_ID).exists()).then_some(CUSTOM_ID);
+        let initial = logic::startup_wake_words(saved, &wake_names, local_id);
+        let requested = initial.clone().next().map(str::to_owned);
         let wake_dirs = initial.map(model_dir).collect();
+        // Появление локальной модели не меняет порядок первого запуска.
+        let has_custom_wake = local_id.is_some() && custom_available();
+        let mut wake_words: Vec<_> = wake_names.iter().cloned().map(wake_word_info).collect();
+        if has_custom_wake {
+            wake_words.extend(
+                pulsar_audio::engine::read_phrases()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(local_word),
+            );
+        }
+        let unlisted_wake_word = requested
+            .as_deref()
+            .filter(|id| {
+                !(has_custom_wake && *id == CUSTOM_ID)
+                    && !wake_names.iter().any(|known| known == id)
+            })
+            .map(|id| wake_word_info(id.to_owned()));
+
         let case_colors = pulsar_hw::case_colors();
         let dir = logic::state_dir(state_path.as_os_str());
         let strings = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
@@ -416,7 +447,7 @@ impl Controller {
             }
         };
         let cfg = ApiConfig {
-            wake_words: wake_names.into_iter().map(wake_word_info).collect(),
+            wake_words,
             active_wake_words: Vec::new(),
             light_effects: strings(pulsar_hw::effect_names(model.led_layout)),
             clock_faces: with_none(strings(pulsar_clock::face_names())),
@@ -450,6 +481,7 @@ impl Controller {
             has_buttons: model.has_button_events(),
             led_layout: model.led_layout,
             has_speaker_id: speaker.is_some(),
+            has_custom_wake,
             key_path: Some(logic::in_dir(&dir, "api_key")),
             has_auto_brightness: lux_rx.is_some(),
         };
@@ -729,6 +761,8 @@ impl Controller {
             },
             last_lux_published: -1.0,
             last_lux_ms: 0,
+            wake_draft: String::new(),
+            deleting_wake: None,
             clock_text: String::new(),
             clock_face: "None".into(),
             release: None,

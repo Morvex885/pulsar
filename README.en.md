@@ -423,6 +423,34 @@ In **Weather** or **Exchange rates**, expand **Voice response** to set text or a
 
 </details>
 
+### Custom wake phrases (experimental)
+
+Requires a firmware library exporting `spotter_conf_set_custom_phrase` and a
+compatible CUSTOM_ACTIVATION model (mono, 16 kHz). Neither is bundled.
+Use only trusted model files from your firmware. Up to 32 phrases can be saved. Only the selected detectors run. Low-memory devices have not been tested.
+
+1. Place `flags.txt`, `background.ckwsbg`, `ctc_head_fp32.tflite`, `lexicon.txt`,
+   `model.tflite`, `text_embedder_fp32.tflite` and `words.txt` in
+   `/data/pulsar/custom_wake`. Restrict write access to trusted users.
+   Restart Pulsar after copying: the files are read when the detector loads.
+   Custom phrases have no pre-trigger preroll: pause after the phrase, and
+   **Command start offset** does not apply to them.
+2. In ESPHome device settings, open **Wake word · Choose phrase**.
+   Choose **＋ New phrase**, type 4–18 characters (up to four Russian words) in
+   **Enter new phrase**, press Enter and then **Add**. To delete a saved phrase,
+   select it and press **Delete**. Pulsar switches to the other active phrase, the first remaining phrase or, for an empty list, the stock Alisa model. If switching fails, the phrase is kept. Before deleting an active phrase, first change its assistant binding in HA to another phrase or a stock model. The names «алиса» and «яндекс» are reserved: adding them is rejected, and older saved entries display as “Алиса (custom)” and “Яндекс (custom)”. Edit while idle. Pulsar creates `phrases.txt` on first use and briefly
+   reconnects the voice client after changes.
+3. Choose **Wake word** and **Assistant**. For a second local phrase use **Wake word 2**
+   and **Assistant 2**. Select distinct phrases. Home Assistant owns these bindings.
+   Pulsar stores the selected detectors in `active.txt`. A stock model runs alone.
+   On migration from `custom_wake`, reselect the phrases in HA. Until then only
+   the first saved phrase is active if no selection file exists — and only when
+   the custom model loads; a stock model is unaffected.
+
+To roll back, select a stock wake word **before** removing the directory.
+If the local detector fails to load at startup, Pulsar tries the firmware models.
+The speaker then responds to the fallback model’s phrase. Check the active phrase in Assist.
+
 ## Music Assistant
 
 [Music Assistant](https://music-assistant.io/) automatically discovers the speaker as a [Sendspin](https://www.sendspin-audio.com/) player.
@@ -603,7 +631,7 @@ When updating from `v0.6.2`, the «Алиса» and «Яндекс» labels in t
 
 In automations that compare or choose a wake word by label, migrate the values as follows: `Alisa` or `Алиса / Alisa` → `Алиса`; `Yandex` or `Яндекс / Yandex` → `Яндекс`; `Ясмина / Yasmina` → `Yasmina`.
 
-If the saved model is unavailable, the speaker does not substitute another. Start conversations manually or select an available wake word in Assist. If the old model becomes available again, restart the daemon to refresh the Assist list. If you already switched wake words, restarting does not undo the switch: select the old wake word yourself in Assist.
+If the saved firmware model is unavailable, the speaker does not substitute another. Start conversations manually or select an available wake word in Assist. If the old model becomes available again, restart the daemon to refresh the Assist list. If you already switched wake words, restarting does not undo the switch: select the old wake word yourself in Assist.
 
 </details>
 

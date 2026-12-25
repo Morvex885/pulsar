@@ -779,6 +779,9 @@ pub struct WakeSwitch {
 }
 
 impl WakeSwitch {
+    pub fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
     pub fn requested(&mut self, req: ModelId, request: u64) {
         self.pending = Some((req, request));
     }
@@ -802,6 +805,19 @@ impl WakeSwitch {
     }
 }
 
+/// При сбое локального детектора на старте пробуем штатные модели.
+/// Одноимённая модель прошивки сохраняет обычную семантику выбора.
+pub fn startup_wake_words<'a>(
+    saved: Option<&'a str>,
+    available: &'a [String],
+    local_id: Option<&'a str>,
+) -> impl Iterator<Item = &'a str> + Clone {
+    let fallback = local_id.is_some() && saved == local_id;
+    initial_wake_words(saved, available).chain(
+        initial_wake_words(None, available).filter(move |id| fallback && Some(*id) != local_id),
+    )
+}
+
 /// Без сохранённого выбора перебираем модели прошивки, иначе пробуем только выбранную.
 pub fn initial_wake_words<'a>(
     saved: Option<&'a str>,
@@ -823,6 +839,47 @@ pub fn wake_word_phrase(id: &str) -> &str {
         "yasmina" => "Yasmina",
         other => other,
     }
+}
+
+/// Одно и то же написание для списка HA и начала голосового конвейера.
+pub fn local_phrase(name: &str) -> String {
+    // Assist сопоставляет по видимой строке. Старые каталоги могут содержать штатные имена.
+    if matches!(name, "алиса" | "яндекс") {
+        return format!(
+            "{} (custom)",
+            wake_word_phrase(if name == "алиса" {
+                "alisa"
+            } else {
+                "yandex"
+            })
+        );
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    first.to_uppercase().chain(chars).collect()
+}
+
+/// Ключ заявки в LAN-арбитраже. Штатные модели — сам id: поле `WAKE_FIELD`
+/// в проводе ограничено 15 байтами, а `custom_wake` одинаков для всех фраз.
+/// Для пользовательской фразы берём FNV-1a 64 нормализованной строки и
+/// кладём младшие 40 бит в `cw` + 10 hex: 12 байт, детерминированно между
+/// станциями и различает две активные фразы. Пустая фраза — голый id.
+pub fn arbiter_key(active: &str, phrase: &str) -> String {
+    if active != "custom_wake" {
+        return active.to_owned();
+    }
+    let normalized = phrase.trim().to_lowercase();
+    if normalized.is_empty() {
+        return active.to_owned();
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in normalized.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("cw{:010x}", hash & 0xffff_ffff_ffff)
 }
 
 #[cfg(test)]

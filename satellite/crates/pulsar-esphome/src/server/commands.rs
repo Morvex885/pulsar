@@ -8,7 +8,9 @@ use log::{debug, info, warn};
 use pulsar_core::i18n::{Language, language};
 use tokio::time::Instant;
 
-use super::entities::{CLOCK_TEXT_MAX, LED_SPEED_MAX, LED_SPEED_MIN, clamp01, key};
+use super::entities::{
+    CLOCK_TEXT_MAX, CUSTOM_WAKE_MAX, LED_SPEED_MAX, LED_SPEED_MIN, clamp01, key,
+};
 use super::speaker_rpc::SPEAKER_SERVICE_KEY;
 use super::{Server, Timer, msg};
 use crate::messages as m;
@@ -31,10 +33,16 @@ fn lossy(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
-/// Text for the clock: at most CLOCK_TEXT_MAX characters of what the controller will get (the
-/// lossy decoding, where each invalid sequence is one U+FFFD). For valid UTF-8 this is the
-/// C++ count; for invalid input C++ counted bytes that are not continuation bytes, which let
-/// e.g. "a" + 64 stray continuation bytes through as one character.
+/// Text input: at most `max` characters of what the controller will get (the
+/// lossy decoding, where each invalid sequence is one U+FFFD).
+fn text_input(b: &[u8], max: usize) -> Option<String> {
+    let s = lossy(b);
+    if s.chars().count() > max {
+        return None;
+    }
+    Some(s)
+}
+
 fn clock_text(b: &[u8]) -> Option<String> {
     let s = lossy(b);
     let n = s.chars().count();
@@ -181,6 +189,17 @@ impl Server {
             if f.num == 1 {
                 k = f.u32();
             }
+        }
+        if r.error() {
+            return true;
+        }
+        if self.cfg.has_custom_wake && matches!(k, key::ADD_WAKE | key::DELETE_WAKE) {
+            self.emit(ApiEvent::Button(if k == key::ADD_WAKE {
+                ButtonId::AddWake
+            } else {
+                ButtonId::DeleteWake
+            }));
+            return true;
         }
         let peer = self.client(id).map(|c| c.peer.clone()).unwrap_or_default();
         if k == key::BUTTON_ZIGBEE_JOIN || k == key::BUTTON_ZIGBEE_LEAVE {
@@ -333,11 +352,18 @@ impl Server {
                 _ => {}
             }
         }
-        if k != key::TEXT_CLOCK {
+        if r.error() {
             return;
         }
-        if let Some(s) = clock_text(s) {
-            self.emit(ApiEvent::Text(TextId::ClockText, s));
+        if k == key::TEXT_CLOCK {
+            if let Some(s) = clock_text(s) {
+                self.emit(ApiEvent::Text(TextId::ClockText, s));
+            }
+        } else if k == key::TEXT_CUSTOM_WAKE
+            && self.cfg.has_custom_wake
+            && let Some(s) = text_input(s, CUSTOM_WAKE_MAX)
+        {
+            self.emit(ApiEvent::Text(TextId::CustomWakeWord, s));
         }
     }
 
@@ -353,6 +379,22 @@ impl Server {
                 2 => s = f.str(),
                 _ => {}
             }
+        }
+        if k == key::WAKE_CATALOG {
+            if self.cfg.has_custom_wake && !r.error() {
+                if s == super::entities::new_phrase() {
+                    self.emit(ApiEvent::Text(TextId::CustomWakeWord, String::new()));
+                } else if let Some(name) = self
+                    .cfg
+                    .wake_words
+                    .iter()
+                    .find(|w| w.phrase == s)
+                    .and_then(|w| w.id.strip_prefix("custom:"))
+                {
+                    self.emit(ApiEvent::Text(TextId::CustomWakeWord, name.to_owned()));
+                }
+            }
+            return;
         }
         let (id, options, what): (_, _, fn(Language) -> &'static str) = match k {
             key::SELECT_ZIGBEE_MODE => (
@@ -680,6 +722,7 @@ impl Server {
     }
 
     fn on_va_set_config(&mut self, r: &mut Reader<'_>) {
+        let mut second = None;
         let mut id = None;
         let (mut ignored, mut first_ignored) = (0usize, String::new());
         while let Some(f) = r.next() {
@@ -688,15 +731,27 @@ impl Server {
             }
             let ww = f.str();
             let known = self.cfg.wake_words.iter().any(|w| w.id == ww);
-            // max_active_wake_words = 1
+            // Два локальных детектора используют общий аудиовход.
             if known && id.is_none() {
                 id = Some(ww);
+            } else if known
+                && self.cfg.has_custom_wake
+                && second.is_none()
+                && ww.starts_with("custom:")
+                && id
+                    .as_ref()
+                    .is_some_and(|first| first.starts_with("custom:") && first != &ww)
+            {
+                second = Some(ww);
             } else {
                 if ignored == 0 {
                     first_ignored = ww;
                 }
                 ignored += 1;
             }
+        }
+        if r.error() {
+            return;
         }
         // One line however many came (the C++ server logged each).
         if ignored > 0 {
@@ -716,7 +771,11 @@ impl Server {
         if self.pending_wake_request.replace(request).is_none() {
             self.timers.set(Timer::WakeConfig, WAKE_CONFIG_TIMEOUT_MS);
         }
-        self.emit(ApiEvent::ActiveWakeWords { request, id });
+        self.emit(ApiEvent::ActiveWakeWords {
+            request,
+            id,
+            second,
+        });
     }
 }
 

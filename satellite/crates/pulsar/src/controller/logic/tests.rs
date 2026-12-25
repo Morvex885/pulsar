@@ -1109,3 +1109,58 @@ fn wake_switch_remembers_first_model_restored_after_a_failed_switch() {
     assert!(restarted.has_wake_word);
     assert_eq!(restarted.wake_word, "yandex");
 }
+
+#[test]
+fn custom_phrase_label_matches_assist() {
+    assert_ne!(local_phrase("алиса"), wake_word_phrase("alisa"));
+    assert_ne!(local_phrase("яндекс"), wake_word_phrase("yandex"));
+    assert_eq!(local_phrase("тайлер"), "Тайлер");
+    assert_eq!(local_phrase("какая погода"), "Какая погода");
+    assert_eq!(local_phrase("ёлочка"), "Ёлочка");
+    assert_eq!(local_phrase(""), "");
+}
+
+#[test]
+fn startup_fallback_only_for_local_detector() {
+    let all = strings(&["alisa", "yandex"]);
+    let local = Some("custom_wake");
+    for (saved, models, id, expected) in [
+        (
+            local,
+            all.as_slice(),
+            local,
+            &["custom_wake", "alisa", "yandex"][..],
+        ),
+        (local, &[][..], local, &["custom_wake", "alisa"][..]),
+        (local, all.as_slice(), None, &["custom_wake"][..]),
+        (None, all.as_slice(), local, &["alisa", "yandex"][..]),
+        (Some(""), all.as_slice(), local, &[][..]),
+        (Some("yandex"), all.as_slice(), local, &["yandex"][..]),
+    ] {
+        assert_eq!(
+            startup_wake_words(saved, models, id).collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn arbiter_key_distinguishes_custom_phrases() {
+    // Штатные модели — сам id, фраза не имеет значения.
+    assert_eq!(arbiter_key("alisa", "Алиса"), "alisa");
+    assert_eq!(arbiter_key("yandex", ""), "yandex");
+    // Пустая/пробельная фраза — голый id.
+    assert_eq!(arbiter_key("custom_wake", ""), "custom_wake");
+    assert_eq!(arbiter_key("custom_wake", "  "), "custom_wake");
+    // Две активные фразы различаются, регистр и пробелы не меняют ключ.
+    let tyler = arbiter_key("custom_wake", "тайлер");
+    let tyler_upper = arbiter_key("custom_wake", "  ТАЙЛЕР ");
+    let tyanka = arbiter_key("custom_wake", "тянка");
+    assert_eq!(tyler, tyler_upper);
+    assert_ne!(tyler, tyanka);
+    // Ключ помещается в WAKE_FIELD (15 байт) и не содержит пробелов.
+    for key in [tyler, tyanka] {
+        assert!(key.len() <= 15, "{key}");
+        assert!(!key.contains(char::is_whitespace), "{key}");
+    }
+}

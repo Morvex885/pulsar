@@ -34,7 +34,7 @@ enum PipelineStart {
         route: AnnounceRoute,
         question: Option<Question>,
     },
-    WakeWord,
+    WakeWord(String),
     Arbitrated(String),
 }
 
@@ -434,14 +434,18 @@ impl Controller {
             return;
         }
         info!("{}", messages::wake_detected(language(), phrase, level_db));
+        let custom =
+            (self.active_wake_word == super::CUSTOM_ID).then(|| logic::local_phrase(phrase));
+        // До подмены фразы: заявкам нужен ключ именно услышанной фразы.
+        let arbiter_key = logic::arbiter_key(&self.active_wake_word, phrase);
+        let phrase = custom.as_deref().unwrap_or_default();
         self.assist_words_until_ms = now_ms() + COMMAND_AFTER_WAKE_MS;
         if self.timer_ringing {
             // The wake word works as a stop word while ringing. A ringing station takes the
             // turn so that its neighbours do not start a dialog.
             self.cancel_arbitration();
             if self.arbitration_on() {
-                self.arbiter
-                    .claim(&self.active_wake_word, level_db, true, false);
+                self.arbiter.claim(&arbiter_key, level_db, true, false);
             }
             return self.stop_timer_ring();
         }
@@ -461,12 +465,15 @@ impl Controller {
         // Станция, проигравшая прошлый арбитраж, может ответить на новый wake.
         self.commands_blocked_until_ms = 0;
         if !self.arbitration_on() || (!voice && self.bt.is_none()) {
-            return self.answer_wake(PipelineStart::WakeWord, preroll, voice);
+            return self.answer_wake(PipelineStart::WakeWord(phrase.to_owned()), preroll, voice);
         }
         self.arbitrating = true;
         self.arb_phrase.clear();
-        self.arb_phrase
-            .push_str(logic::wake_word_phrase(&self.active_wake_word));
+        self.arb_phrase.push_str(if phrase.is_empty() {
+            logic::wake_word_phrase(&self.active_wake_word)
+        } else {
+            phrase
+        });
         self.arb_captures_voice = voice;
         self.arb_audio = if voice { preroll } else { Vec::new() };
         self.arb_command.clear();
@@ -477,11 +484,9 @@ impl Controller {
         self.arb_level = level_db;
         self.arb_claim = Some(if voice {
             let busy = self.phase == Phase::Speaking || self.announcing;
-            self.arbiter
-                .claim(&self.active_wake_word, level_db, busy, true)
+            self.arbiter.claim(&arbiter_key, level_db, busy, true)
         } else {
-            self.arbiter
-                .claim_bluetooth(&self.active_wake_word, level_db)
+            self.arbiter.claim_bluetooth(&arbiter_key, level_db)
         });
     }
 
@@ -593,11 +598,15 @@ impl Controller {
             PipelineStart::Announcement { route, question } => {
                 (Some(route), question, false, String::new())
             }
-            PipelineStart::WakeWord => (
+            PipelineStart::WakeWord(phrase) => (
                 None,
                 None,
                 true,
-                logic::wake_word_phrase(&self.active_wake_word).to_owned(),
+                if phrase.is_empty() {
+                    logic::wake_word_phrase(&self.active_wake_word).to_owned()
+                } else {
+                    phrase
+                },
             ),
             PipelineStart::Arbitrated(phrase) => (None, None, true, phrase),
             PipelineStart::Button => (None, None, true, String::new()),
