@@ -427,19 +427,21 @@ In **Weather** or **Exchange rates**, expand **Voice response** to set text or a
 
 Requires a firmware library exporting `spotter_conf_set_custom_phrase` and a
 compatible CUSTOM_ACTIVATION model (mono, 16 kHz). Neither is bundled.
-Use only trusted model files from your firmware. Each phrase is a separate
-detector: memory and load time grow linearly, up to 32 phrases. This mode is untested on low-memory speakers.
+Use only trusted model files from your firmware. Up to 32 phrases can be saved. Only the selected detectors run. Low-memory devices have not been tested.
 
 1. Place `flags.txt`, `background.ckwsbg`, `ctc_head_fp32.tflite`, `lexicon.txt`,
    `model.tflite`, `text_embedder_fp32.tflite` and `words.txt` in
    `/data/pulsar/custom_wake`. Restrict write access to trusted users.
-2. In Home Assistant, enter one of your own words in the “Custom wake word”
-   text entity (4–18 characters, up to four words in Russian letters, case
-   ignored) and save it: it is appended to `phrases.txt`. Repeat for each
-   word — up to 32. Then restart Pulsar and select `custom_wake` in the
-   wake word selector: the added word works like a regular activation
-   phrase and is sent to HA, so different phrases can start different
-   assistants.
+2. On the ESPHome device page in HA, enter a phrase in **Wake word to edit**
+   (4–18 characters, up to four Russian words). Press Enter, then **Add wake word**.
+   To remove an inactive phrase, enter its exact name and press **Delete wake word**.
+   Check **Wake word status** for the result. Edit while idle. Pulsar creates
+   `phrases.txt` on first use and briefly reconnects the voice client after changes.
+3. Choose **Wake word** and **Assistant**. For a second local phrase use **Wake word 2**
+   and **Assistant 2**. Select distinct phrases. Home Assistant owns these bindings.
+   Pulsar stores the selected detectors in `active.txt`. A stock model runs alone.
+   On migration from `custom_wake`, reselect the phrases in HA. Until then only
+   the first saved phrase is active if no selection file exists.
 
 To roll back, select a stock wake word **before** removing the directory.
 If the saved model is unavailable at startup, voice activation may stop working.

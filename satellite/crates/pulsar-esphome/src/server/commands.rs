@@ -190,6 +190,17 @@ impl Server {
                 k = f.u32();
             }
         }
+        if r.error() {
+            return true;
+        }
+        if self.cfg.has_custom_wake && matches!(k, key::ADD_WAKE | key::DELETE_WAKE) {
+            self.emit(ApiEvent::Button(if k == key::ADD_WAKE {
+                ButtonId::AddWake
+            } else {
+                ButtonId::DeleteWake
+            }));
+            return true;
+        }
         let peer = self.client(id).map(|c| c.peer.clone()).unwrap_or_default();
         if k == key::BUTTON_ZIGBEE_JOIN || k == key::BUTTON_ZIGBEE_LEAVE {
             if self.cfg.zigbee_modes.is_empty() {
@@ -340,6 +351,9 @@ impl Server {
                 2 => s = f.data,
                 _ => {}
             }
+        }
+        if r.error() {
+            return;
         }
         if k == key::TEXT_CLOCK {
             if let Some(s) = clock_text(s) {
@@ -692,6 +706,7 @@ impl Server {
     }
 
     fn on_va_set_config(&mut self, r: &mut Reader<'_>) {
+        let mut second = None;
         let mut id = None;
         let (mut ignored, mut first_ignored) = (0usize, String::new());
         while let Some(f) = r.next() {
@@ -700,15 +715,27 @@ impl Server {
             }
             let ww = f.str();
             let known = self.cfg.wake_words.iter().any(|w| w.id == ww);
-            // max_active_wake_words = 1
+            // Два локальных детектора используют общий аудиовход.
             if known && id.is_none() {
                 id = Some(ww);
+            } else if known
+                && self.cfg.has_custom_wake
+                && second.is_none()
+                && ww.starts_with("custom:")
+                && id
+                    .as_ref()
+                    .is_some_and(|first| first.starts_with("custom:") && first != &ww)
+            {
+                second = Some(ww);
             } else {
                 if ignored == 0 {
                     first_ignored = ww;
                 }
                 ignored += 1;
             }
+        }
+        if r.error() {
+            return;
         }
         // One line however many came (the C++ server logged each).
         if ignored > 0 {
@@ -728,7 +755,11 @@ impl Server {
         if self.pending_wake_request.replace(request).is_none() {
             self.timers.set(Timer::WakeConfig, WAKE_CONFIG_TIMEOUT_MS);
         }
-        self.emit(ApiEvent::ActiveWakeWords { request, id });
+        self.emit(ApiEvent::ActiveWakeWords {
+            request,
+            id,
+            second,
+        });
     }
 }
 

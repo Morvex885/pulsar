@@ -5,7 +5,10 @@
 mod custom;
 #[allow(unsafe_code)]
 mod ffi;
-pub use custom::{CUSTOM_DIR, CUSTOM_ID, add_phrase, custom_available, read_phrases};
+pub use custom::{
+    CUSTOM_DIR, CUSTOM_ID, active_phrases, add_phrase, custom_available, read_phrases,
+    remove_phrase,
+};
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -227,7 +230,7 @@ fn drain_events(
     out
 }
 
-struct Logged<'a>(&'a mut Spotter, bool);
+struct Logged<'a>(&'a mut Spotter, Option<&'a str>);
 
 impl EventSource for Logged<'_> {
     fn next_event(&mut self) -> Option<i32> {
@@ -238,8 +241,8 @@ impl EventSource for Logged<'_> {
     }
 
     fn phrase(&mut self) -> String {
-        if self.1 {
-            return CUSTOM_ID.to_owned();
+        if let Some(name) = self.1 {
+            return name.to_owned();
         }
         let (phrase, err) = self.0.phrase();
         if let Some(e) = err {
@@ -342,6 +345,7 @@ pub(crate) struct Slot {
     /// Читать якорь хита (только у спотера wake word).
     anchor: bool,
     sp: Option<Spotter>,
+    custom_names: Vec<String>,
     extra: Vec<Spotter>,
     custom: bool,
     /// Путь выбранной модели сохраняется, даже если её пока не удалось загрузить.
@@ -359,6 +363,7 @@ impl Slot {
             kind,
             anchor,
             sp: None,
+            custom_names: Vec::new(),
             extra: Vec::new(),
             custom: false,
             dir: PathBuf::new(),
@@ -415,6 +420,7 @@ impl Slot {
     fn init(&mut self, lib: &Lib, dir: &Path, legacy_main: i32, outputs: u32) -> bool {
         self.sp = None;
         self.extra.clear();
+        self.custom_names.clear();
         self.custom = false;
         self.dir = PathBuf::new();
         if dir == Path::new(CUSTOM_DIR) && matches!(self.kind, SpotterKind::Wake) {
@@ -761,23 +767,23 @@ fn feed(vqe: &Vqe, frame: usize, s: &mut Slot) -> Vec<Hit> {
         }
     }
     let custom = s.custom;
-    let mut submit = |detector: &mut Spotter| {
+    let mut submit = |detector: &mut Spotter, index: usize| {
         if let Err(e) = detector.submit(&s.buf) {
             error!("spotter_submit_raw_data: {e}");
             return Vec::new();
         }
         // У всех фраз одна пауза между срабатываниями. События читаем у каждого детектора.
         drain_events(
-            &mut Logged(detector, custom),
+            &mut Logged(detector, s.custom_names.get(index).map(String::as_str)),
             s.kind,
             (s.anchor && !custom).then_some(nch),
             &mut s.last_hit_ms,
             pulsar_core::now_ms,
         )
     };
-    let mut hits = submit(sp);
-    for detector in &mut s.extra {
-        hits.extend(submit(detector));
+    let mut hits = submit(sp, 0);
+    for (index, detector) in s.extra.iter_mut().enumerate() {
+        hits.extend(submit(detector, index + 1));
     }
     hits
 }

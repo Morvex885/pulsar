@@ -45,6 +45,14 @@ const MODELS: &str = "/system/vendor/quasar/spotter_models/activation/";
 const COMMAND_MODEL: &str = "/system/vendor/quasar/spotter_models/command";
 const SOUNDS: &str = "/system/vendor/quasar/sounds/";
 
+fn local_word(phrase: String) -> WakeWordInfo {
+    WakeWordInfo {
+        id: format!("custom:{phrase}"),
+        phrase,
+        languages: vec!["ru".into()],
+    }
+}
+
 fn wake_word_info(id: String) -> WakeWordInfo {
     WakeWordInfo {
         phrase: logic::wake_word_phrase(&id).to_owned(),
@@ -277,6 +285,7 @@ pub struct Controller {
     last_lux_ms: i64,
     // Clock text / face entity states; not persisted (the clock shows the time after a
     // restart).
+    wake_draft: String,
     clock_text: String,
     clock_face: String,
     /// Latest release found.
@@ -372,18 +381,28 @@ impl Controller {
             VERSION,
             BUILD_TIME,
         );
-        let mut wake_names = logic::wake_word_names(Path::new(MODELS), &st.wake_word);
+        let wake_names = logic::wake_word_names(Path::new(MODELS), &st.wake_word);
         let saved = st.has_wake_word.then_some(st.wake_word.as_str());
         let initial = logic::initial_wake_words(saved, &wake_names);
         let requested = initial.clone().next().map(str::to_owned);
         let wake_dirs = initial.map(model_dir).collect();
         // Появление локальной модели не меняет порядок первого запуска.
-        if !Path::new(MODELS).join(CUSTOM_ID).exists() && custom_available() {
-            wake_names.push(CUSTOM_ID.to_owned());
+        let has_custom_wake = !Path::new(MODELS).join(CUSTOM_ID).exists() && custom_available();
+        let mut wake_words: Vec<_> = wake_names.iter().cloned().map(wake_word_info).collect();
+        if has_custom_wake {
+            wake_words.extend(
+                pulsar_audio::engine::read_phrases()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(local_word),
+            );
         }
         let unlisted_wake_word = requested
             .as_deref()
-            .filter(|id| !wake_names.iter().any(|known| known == id))
+            .filter(|id| {
+                !(has_custom_wake && *id == CUSTOM_ID)
+                    && !wake_names.iter().any(|known| known == id)
+            })
             .map(|id| wake_word_info(id.to_owned()));
 
         let case_colors = pulsar_hw::case_colors();
@@ -426,7 +445,7 @@ impl Controller {
             }
         };
         let cfg = ApiConfig {
-            wake_words: wake_names.into_iter().map(wake_word_info).collect(),
+            wake_words,
             active_wake_words: Vec::new(),
             light_effects: strings(pulsar_hw::effect_names(model.led_layout)),
             clock_faces: with_none(strings(pulsar_clock::face_names())),
@@ -460,7 +479,7 @@ impl Controller {
             has_buttons: model.has_button_events(),
             led_layout: model.led_layout,
             has_speaker_id: speaker.is_some(),
-            has_custom_wake: custom_available(),
+            has_custom_wake,
             key_path: Some(logic::in_dir(&dir, "api_key")),
             has_auto_brightness: lux_rx.is_some(),
         };
@@ -740,6 +759,7 @@ impl Controller {
             },
             last_lux_published: -1.0,
             last_lux_ms: 0,
+            wake_draft: String::new(),
             clock_text: String::new(),
             clock_face: "None".into(),
             release: None,

@@ -434,6 +434,11 @@ impl Controller {
             return;
         }
         info!("{}", messages::wake_detected(language(), phrase, level_db));
+        let phrase = if self.active_wake_word == super::CUSTOM_ID {
+            phrase
+        } else {
+            ""
+        };
         self.assist_words_until_ms = now_ms() + COMMAND_AFTER_WAKE_MS;
         if self.timer_ringing {
             // The wake word works as a stop word while ringing. A ringing station takes the

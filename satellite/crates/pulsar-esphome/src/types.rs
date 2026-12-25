@@ -391,7 +391,7 @@ pub enum NumberId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextId {
     ClockText = 1,
-    /// Одно слово для добавления в custom_wake: состояние — последнее добавленное.
+    /// Черновик фразы для добавления или удаления.
     CustomWakeWord = 2,
 }
 
@@ -413,11 +413,14 @@ pub enum SelectId {
 pub enum ButtonId {
     ZigbeeJoin = 1,
     ZigbeeLeave = 2,
+    AddWake = 20,
+    DeleteWake = 21,
 }
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextSensorId {
+    WakeStatus = 20,
     Zigbee = 1,
     Bluetooth = 2,
     Speaker = 3,
@@ -493,6 +496,7 @@ pub enum ApiEvent {
     /// через `ApiHandle::set_active_wake_words`.
     ActiveWakeWords {
         request: u64,
+        second: Option<String>,
         id: String,
     },
     MediaCommand(MediaCommandRequest),

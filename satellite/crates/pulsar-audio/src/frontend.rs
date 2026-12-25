@@ -173,9 +173,14 @@ impl FrontendHandle {
     /// приходит событием [`FrontendEvent::WakeModel`] с возвращённым id. Новый запрос до
     /// применения вытесняет прежний; пустой путь отменяет ожидающий запрос, события нет.
     pub fn set_model(&self, dir: PathBuf) -> ModelId {
+        self.select_model(dir, Vec::new())
+    }
+
+    /// Пустой список выбирает модель по каталогу, непустой — локальные фразы.
+    pub fn select_model(&self, dir: PathBuf, names: Vec<String>) -> ModelId {
         let s = &self.inner.shared;
         let id = ModelId(s.next_model.fetch_add(1, Relaxed));
-        *lock(&s.pending_model) = (!dir.as_os_str().is_empty()).then_some((id, dir));
+        *lock(&s.pending_model) = (!dir.as_os_str().is_empty()).then_some((id, dir, names));
         id
     }
 
@@ -277,7 +282,7 @@ struct Shared {
     command_offset_ms: AtomicI32,
     mic_gain_db: AtomicU32,
     music: AtomicBool,
-    pending_model: Mutex<Option<(ModelId, PathBuf)>>,
+    pending_model: Mutex<Option<(ModelId, PathBuf, Vec<String>)>>,
     next_model: AtomicU64,
     tap_on: AtomicBool,
     tap: Mutex<Option<UnboundedSender<Vec<i16>>>>,
@@ -965,8 +970,12 @@ fn processing(
 
     while shared.running() {
         let pending = lock(&shared.pending_model).take();
-        if let Some((id, requested)) = pending {
-            let ok = eng.set_wake_model(&requested);
+        if let Some((id, requested, names)) = pending {
+            let ok = if names.is_empty() {
+                eng.set_wake_model(&requested)
+            } else {
+                eng.select_custom(names)
+            };
             if !ok {
                 error!(
                     "{}",

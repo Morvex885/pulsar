@@ -1,4 +1,4 @@
-//! Один пункт ESPHome для любого числа локальных фраз (до [`MAX_PHRASES`]).
+//! Локальный каталог и выбранные детекторы активации.
 use super::*;
 use std::io::Read;
 
@@ -54,13 +54,41 @@ pub fn add_phrase(input: &str) -> Option<String> {
     add_phrase_in(Path::new(CUSTOM_DIR), input)
 }
 
+/// Удаляет только пользовательскую фразу. Активную пару сначала меняют через Assist.
+pub fn remove_phrase(input: &str, in_use: bool) -> Option<String> {
+    remove_in(Path::new(CUSTOM_DIR), input, in_use)
+}
+
+fn remove_in(dir: &Path, input: &str, in_use: bool) -> Option<String> {
+    let name = input.trim().to_lowercase();
+    let mut words = phrases(dir)?;
+    let index = words.iter().position(|w| w == &name)?;
+    if in_use && selected(dir)?.contains(&name) {
+        return None;
+    }
+    if !in_use && read_list(dir.join(ACTIVE)).is_some_and(|names| names.contains(&name)) {
+        std::fs::remove_file(dir.join(ACTIVE)).ok()?;
+    }
+    words.remove(index);
+    if words.is_empty() {
+        std::fs::remove_file(dir.join(PHRASES)).ok()?;
+    } else {
+        save(dir, PHRASES, &words)?;
+    }
+    Some(name)
+}
+
 fn add_phrase_in(dir: &Path, input: &str) -> Option<String> {
     let parsed = parse(input.trim())?;
     if parsed.len() != 1 {
         return None;
     }
     let word = parsed.into_iter().next()?;
-    let mut words = phrases(dir).unwrap_or_default();
+    let mut words = if dir.join(PHRASES).try_exists().ok()? {
+        phrases(dir)?
+    } else {
+        Vec::new()
+    };
     if words.contains(&word) {
         return Some(word);
     }
@@ -68,14 +96,34 @@ fn add_phrase_in(dir: &Path, input: &str) -> Option<String> {
         return None;
     }
     words.push(word.clone());
-    let tmp = dir.join(format!("{PHRASES}.new"));
-    std::fs::write(&tmp, words.join("\n") + "\n").ok()?;
-    std::fs::rename(&tmp, dir.join(PHRASES)).ok()?;
+    save(dir, PHRASES, &words)?;
     Some(word)
 }
 
+fn save(dir: &Path, file: &str, words: &[String]) -> Option<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = dir.join(format!(".{file}.{}", std::process::id()));
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .ok()?;
+    let result = writeln!(out, "{}", words.join("\n"))
+        .and_then(|_| out.sync_all())
+        .and_then(|_| std::fs::rename(&tmp, dir.join(file)));
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result.ok()
+}
+
 pub(super) fn phrases(dir: &Path) -> Option<Vec<String>> {
-    let path = dir.join(PHRASES);
+    read_list(dir.join(PHRASES))
+}
+
+fn read_list(path: PathBuf) -> Option<Vec<String>> {
     if !path.is_file() {
         return None;
     }
@@ -93,21 +141,69 @@ pub(super) fn phrases(dir: &Path) -> Option<Vec<String>> {
 
 pub fn custom_available() -> bool {
     let dir = Path::new(CUSTOM_DIR);
-    if !dir.is_dir() || model_version(dir).is_err() || phrases(dir).is_none() {
+    if !FILES[..FILES.len() - 1]
+        .iter()
+        .all(|file| dir.join(file).is_file())
+        || (dir.join(PHRASES).exists() && phrases(dir).is_none())
+    {
         return false;
     }
     let _ = preload_deps();
     Lib::load().is_ok_and(|lib| lib.supports_phrases())
 }
 
+const ACTIVE: &str = "active.txt";
+
+fn selected(dir: &Path) -> Option<Vec<String>> {
+    let words = phrases(dir)?;
+    let path = dir.join(ACTIVE);
+    if !path.try_exists().ok()? {
+        return Some(words.into_iter().take(1).collect());
+    }
+    let names = read_list(path)?;
+    (names.len() <= 2 && names.iter().all(|w| words.contains(w))).then_some(names)
+}
+
+pub fn active_phrases() -> Vec<String> {
+    selected(Path::new(CUSTOM_DIR)).unwrap_or_default()
+}
+
+impl Engine {
+    // Собираем только выбранную пару. До успешного сохранения прежний набор остаётся рабочим.
+    pub(crate) fn select_custom(&mut self, names: Vec<String>) -> bool {
+        let dir = Path::new(CUSTOM_DIR);
+        if names.is_empty()
+            || names.len() > 2
+            || (names.len() == 2 && names[0] == names[1])
+            || !phrases(dir).is_some_and(|words| names.iter().all(|w| words.contains(w)))
+        {
+            return false;
+        }
+        if self.wake.custom_names == names && self.wake.sp.is_some() {
+            return true;
+        }
+        let mut next = Slot::new(SpotterKind::Wake, self.wake.anchor);
+        next.rejected = std::mem::take(&mut self.wake.rejected);
+        if !next.load_custom(&self.lib, dir, self.outputs, names)
+            || save(dir, ACTIVE, &next.custom_names).is_none()
+        {
+            self.wake.rejected = next.rejected;
+            return false;
+        }
+        self.wake = next;
+        true
+    }
+}
+
 impl Slot {
     pub(super) fn init_custom(&mut self, lib: &Lib, dir: &Path, outputs: u32) -> bool {
+        selected(dir).is_some_and(|names| self.load_custom(lib, dir, outputs, names))
+    }
+
+    fn load_custom(&mut self, lib: &Lib, dir: &Path, outputs: u32, names: Vec<String>) -> bool {
         if !lib.supports_phrases() {
             return false;
         }
-        let Some(names) = phrases(dir) else {
-            return false;
-        };
         // Поддерживаем только моно на 16 кГц. Для других моделей нужна своя раскладка.
         let mut counts = [0; SPOTTER_TYPES];
         counts[0] = 1;
@@ -143,6 +239,7 @@ impl Slot {
         let mut detectors = detectors.into_iter();
         self.sp = detectors.next();
         self.extra = detectors.collect();
+        self.custom_names = names;
         self.custom = true;
         self.dir = dir.to_owned();
         true
@@ -195,6 +292,26 @@ mod tests {
         }
     }
     #[test]
+    fn edit_catalog_keeps_active_pair() {
+        let dir = std::env::temp_dir().join(format!("pulsar-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for word in ["тянка", "тайлер", "аврора"] {
+            add_phrase_in(&dir, word).unwrap();
+        }
+        save(&dir, ACTIVE, &["тайлер".into(), "тянка".into()]).unwrap();
+        assert!(remove_in(&dir, "ТАЙЛЕР", true).is_none());
+        assert!(remove_in(&dir, "алиса", true).is_none());
+        assert_eq!(remove_in(&dir, " Аврора ", true).as_deref(), Some("аврора"));
+        assert_eq!(selected(&dir).unwrap(), ["тайлер", "тянка"]);
+        remove_in(&dir, "тайлер", false).unwrap();
+        remove_in(&dir, "тянка", false).unwrap();
+        assert!(!dir.join(PHRASES).exists());
+        add_phrase_in(&dir, "салют").unwrap();
+        assert_eq!(selected(&dir).unwrap(), ["салют"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn add_phrase_appends_one_word() {
         let dir = std::env::temp_dir().join(format!("pulsar-custom-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -205,6 +322,11 @@ mod tests {
             add_phrase_in(&dir, "какая погода"),
             Some("какая погода".into())
         );
+        assert_eq!(selected(&dir).unwrap(), ["тянка"]);
+        save(&dir, ACTIVE, &["тайлер".into(), "тянка".into()]).unwrap();
+        assert_eq!(selected(&dir).unwrap(), ["тайлер", "тянка"]);
+        save(&dir, ACTIVE, &["другое".into()]).unwrap();
+        assert!(selected(&dir).is_none());
         // Повтор — успех без дублирования.
         assert_eq!(add_phrase_in(&dir, "ТЯНКА"), Some("тянка".into()));
         assert_eq!(
@@ -218,6 +340,12 @@ mod tests {
             assert!(add_phrase_in(&dir, bad).is_none(), "{bad:?}");
         }
         assert_eq!(phrases(&dir).unwrap().len(), 3);
+        std::fs::write(dir.join(PHRASES), "broken").unwrap();
+        assert!(add_phrase_in(&dir, "тайлер").is_none());
+        assert_eq!(
+            std::fs::read_to_string(dir.join(PHRASES)).unwrap(),
+            "broken"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

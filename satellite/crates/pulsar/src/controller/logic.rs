@@ -779,6 +779,9 @@ pub struct WakeSwitch {
 }
 
 impl WakeSwitch {
+    pub fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
     pub fn requested(&mut self, req: ModelId, request: u64) {
         self.pending = Some((req, request));
     }

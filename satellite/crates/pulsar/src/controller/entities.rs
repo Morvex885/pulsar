@@ -64,7 +64,11 @@ impl Controller {
             ApiEvent::VoiceEvent { event, data } => self.on_voice_event(event, &data),
             ApiEvent::Announce(req) => self.on_announce(req),
             ApiEvent::Timer(t) => self.on_timer_event(t),
-            ApiEvent::ActiveWakeWords { request, id } => self.on_active_wake_words(request, id),
+            ApiEvent::ActiveWakeWords {
+                request,
+                id,
+                second,
+            } => self.on_active_wake_words(request, id, second),
             ApiEvent::MediaCommand(cmd) => self.on_media_command(cmd),
             ApiEvent::Switch(id, on) => self.on_switch(id, on),
             ApiEvent::Button(id) => self.on_button(id),
@@ -115,11 +119,7 @@ impl Controller {
         api.publish_number(NumberId::ClockBrightness, self.st.clock_brightness * 100.0);
         api.publish_number(NumberId::ClockScroll, self.st.clock_scroll_ms as f32);
         api.publish_text(TextId::ClockText, &self.clock_text);
-        if let Some(last) =
-            pulsar_audio::engine::read_phrases().and_then(|words| words.last().cloned())
-        {
-            api.publish_text(TextId::CustomWakeWord, &last);
-        }
+        api.publish_text(TextId::CustomWakeWord, &self.wake_draft);
         api.publish_select(SelectId::ClockFace, &self.clock_face);
         api.publish_number(NumberId::LedSpeed, self.st.led_speed);
         api.publish_number(
@@ -316,16 +316,9 @@ impl Controller {
 
     fn on_text(&mut self, id: TextId, value: String) {
         if id == TextId::CustomWakeWord {
-            // Одно слово за раз: дописывается в станционный phrases.txt, спотер
-            // перечитает список при следующем запуске фронта. Состояние
-            // сущности — добавленное (нормализованное) слово; при ошибке HA
-            // получает обратно последнее добавленное слово из файла.
-            let added = pulsar_audio::engine::add_phrase(&value).or_else(|| {
-                pulsar_audio::engine::read_phrases().and_then(|words| words.last().cloned())
-            });
-            if let Some(word) = added {
-                self.api.publish_text(TextId::CustomWakeWord, &word);
-            }
+            self.wake_draft = value.trim().to_lowercase();
+            self.api
+                .publish_text(TextId::CustomWakeWord, &self.wake_draft);
             return;
         }
         self.clock.set_text(value.clone());
@@ -436,7 +429,72 @@ impl Controller {
         }
     }
 
+    fn edit_wake(&mut self, add: bool) {
+        use pulsar_audio::engine::{active_phrases, add_phrase, remove_phrase};
+        let ru = pulsar_core::i18n::language() == pulsar_core::i18n::Language::Ru;
+        let name = &self.wake_draft;
+        let active =
+            self.active_wake_word == super::CUSTOM_ID || self.st.wake_word == super::CUSTOM_ID;
+        let status = if self.phase != super::Phase::Idle
+            || self.announcing
+            || self.arbitrating
+            || self.wake_switch.pending()
+        {
+            if ru {
+                "Колонка занята, повторите позже"
+            } else {
+                "Busy, retry later"
+            }
+        } else if name.is_empty() {
+            if ru {
+                "Введите слово активации"
+            } else {
+                "Enter a wake word"
+            }
+        } else if !add && active && active_phrases().contains(name) {
+            if ru {
+                "Сначала выберите другую фразу у ассистента"
+            } else {
+                "Select another wake word first"
+            }
+        } else if let Some(saved) = if add {
+            add_phrase(name)
+        } else {
+            remove_phrase(name, active)
+        } {
+            self.wake_draft.clear();
+            self.api.publish_text(TextId::CustomWakeWord, "");
+            let info = super::local_word(saved);
+            let status = match (ru, add) {
+                (true, true) => "Сохранено. Выберите фразу у ассистента",
+                (true, false) => "Слово удалено",
+                (false, true) => "Saved. Select the wake word for an assistant",
+                (false, false) => "Wake word deleted",
+            };
+            self.api
+                .publish_text_sensor(TextSensorId::WakeStatus, status);
+            if add {
+                self.api.register_wake_word(info);
+            } else {
+                self.api.remove_wake_word(info.id);
+            }
+            return;
+        } else {
+            match (ru, add) {
+                (true, true) => "Ошибка записи. Нужно 4–18 букв с пробелами, до 32 фраз",
+                (true, false) => "Фраза не найдена или недоступна для удаления",
+                (false, true) => "Cannot save. Use 4–18 Russian characters, up to 32 phrases",
+                (false, false) => "Phrase not found or cannot be deleted",
+            }
+        };
+        self.api
+            .publish_text_sensor(TextSensorId::WakeStatus, status);
+    }
+
     fn on_button(&mut self, id: ButtonId) {
+        if matches!(id, ButtonId::AddWake | ButtonId::DeleteWake) {
+            return self.edit_wake(id == ButtonId::AddWake);
+        }
         let Some(z) = &self.zigbee else {
             return;
         };
@@ -447,6 +505,7 @@ impl Controller {
         match id {
             ButtonId::ZigbeeJoin => z.join(),
             ButtonId::ZigbeeLeave => z.leave(),
+            ButtonId::AddWake | ButtonId::DeleteWake => unreachable!(),
         }
     }
 
@@ -490,10 +549,19 @@ impl Controller {
         self.update_music();
     }
 
-    fn on_active_wake_words(&mut self, request: u64, id: String) {
+    fn on_active_wake_words(&mut self, request: u64, id: String, second: Option<String>) {
+        let names: Vec<_> = std::iter::once(&id)
+            .chain(second.iter())
+            .filter_map(|s| s.strip_prefix("custom:").map(str::to_owned))
+            .collect();
+        let id = if names.is_empty() {
+            id
+        } else {
+            super::CUSTOM_ID.to_owned()
+        };
         if self.mic.frame() == 0 {
             // Запоминаем явный выбор для следующего запуска, но активного спотера нет.
-            if self.st.remember_wake_word(&id) {
+            if names.is_empty() && self.st.remember_wake_word(&id) {
                 self.wake_word_changed(&id);
             }
             self.api
@@ -501,7 +569,7 @@ impl Controller {
             return;
         }
         info!("{}", messages::wake_requested(language(), &id));
-        let req = self.mic.set_model(model_dir(&id));
+        let req = self.mic.select_model(model_dir(&id), names);
         self.wake_switch.requested(req, request);
     }
 
@@ -528,7 +596,18 @@ impl Controller {
         };
         self.api.set_active_wake_words(
             request,
-            if id.is_empty() { Vec::new() } else { vec![id] },
+            if id.is_empty() {
+                Vec::new()
+            } else if id == super::CUSTOM_ID
+                && model_dir(&id) == std::path::Path::new(super::CUSTOM_DIR)
+            {
+                pulsar_audio::engine::active_phrases()
+                    .into_iter()
+                    .map(|name| super::local_word(name).id)
+                    .collect()
+            } else {
+                vec![id]
+            },
             recovered,
         );
     }

@@ -218,6 +218,8 @@ pub(crate) enum Cmd {
         call_id: u32,
         result: Result<Vec<u8>, String>,
     },
+    RegisterWakeWord(WakeWordInfo),
+    RemoveWakeWord(String),
     SetActiveWakeWords {
         request: Option<u64>,
         ids: Vec<String>,
@@ -1616,6 +1618,32 @@ impl Server {
                     self.voice_announce_finished(client, success);
                 }
             }
+            Cmd::RemoveWakeWord(id) => {
+                if self.cfg.has_custom_wake
+                    && id.starts_with("custom:")
+                    && !self.cfg.active_wake_words.contains(&id)
+                {
+                    self.cfg.wake_words.retain(|w| w.id != id);
+                    if let Some(client) = self.voice_client() {
+                        self.close_client(client, m::superseded);
+                    }
+                }
+            }
+            Cmd::RegisterWakeWord(word) => {
+                if self.cfg.has_custom_wake
+                    && !self
+                        .cfg
+                        .wake_words
+                        .iter()
+                        .any(|w| w.id == word.id || w.phrase == word.phrase)
+                {
+                    self.cfg.wake_words.push(word);
+                    // HA запрашивает каталог при подписке и после VA_SET_CONFIG.
+                    if let Some(client) = self.voice_client() {
+                        self.close_client(client, m::superseded);
+                    }
+                }
+            }
             Cmd::SetActiveWakeWords {
                 request,
                 ids,
@@ -1626,7 +1654,14 @@ impl Server {
                 {
                     self.cfg.wake_words.push(word);
                 }
+                let late = self.cfg.has_custom_wake
+                    && request == Some(self.wake_request_seq)
+                    && self.pending_wake_request.is_none()
+                    && self.cfg.active_wake_words != ids;
                 self.cfg.active_wake_words = ids;
+                if late && let Some(client) = self.voice_client() {
+                    self.close_client(client, m::superseded);
+                }
                 if request.is_some() && request == self.pending_wake_request {
                     self.timers.cancel(Timer::WakeConfig);
                     self.finish_wake_config();

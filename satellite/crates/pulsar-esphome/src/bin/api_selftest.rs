@@ -123,7 +123,7 @@ impl Echo {
                 t.seconds_left,
                 b(t.is_active)
             ),
-            ApiEvent::ActiveWakeWords { request, id } => {
+            ApiEvent::ActiveWakeWords { request, id, .. } => {
                 println!("HOOK active_wake_words {id}");
                 self.api
                     .set_active_wake_words(Some(request), vec![id], None);
