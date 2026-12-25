@@ -380,6 +380,22 @@ impl Server {
                 _ => {}
             }
         }
+        if k == key::WAKE_CATALOG {
+            if self.cfg.has_custom_wake && !r.error() {
+                if s == super::entities::new_phrase() {
+                    self.emit(ApiEvent::Text(TextId::CustomWakeWord, String::new()));
+                } else if let Some(name) = self
+                    .cfg
+                    .wake_words
+                    .iter()
+                    .find(|w| w.phrase == s)
+                    .and_then(|w| w.id.strip_prefix("custom:"))
+                {
+                    self.emit(ApiEvent::Text(TextId::CustomWakeWord, name.to_owned()));
+                }
+            }
+            return;
+        }
         let (id, options, what): (_, _, fn(Language) -> &'static str) = match k {
             key::SELECT_ZIGBEE_MODE => (
                 SelectId::ZigbeeMode,

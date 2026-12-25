@@ -2227,19 +2227,24 @@ async fn local_phrases_are_independently_selectable() {
                 let k = field(&m, 2).unwrap().u32();
                 if matches!(
                     k,
-                    key::TEXT_CUSTOM_WAKE | key::ADD_WAKE | key::DELETE_WAKE | key::WAKE_STATUS
+                    key::WAKE_CATALOG | key::TEXT_CUSTOM_WAKE | key::ADD_WAKE | key::DELETE_WAKE
                 ) {
-                    assert_eq!(field(&m, 7).unwrap().u32(), 1);
+                    assert_eq!(
+                        field(&m, if k == key::WAKE_CATALOG { 8 } else { 7 })
+                            .unwrap()
+                            .u32(),
+                        1
+                    );
                     keys.push(k);
                 }
             }
             assert_eq!(
                 keys,
                 [
+                    key::WAKE_CATALOG,
                     key::TEXT_CUSTOM_WAKE,
                     key::ADD_WAKE,
-                    key::DELETE_WAKE,
-                    key::WAKE_STATUS
+                    key::DELETE_WAKE
                 ]
             );
             p.send(
@@ -2264,6 +2269,20 @@ async fn local_phrases_are_independently_selectable() {
                     phrase: phrase.into(),
                     languages: vec!["ru".into()],
                 });
+            }
+            for (choice, expected) in [
+                ("аврора", "аврора"),
+                (crate::server::entities::new_phrase(), ""),
+            ] {
+                p.send(
+                    msg::SELECT_CMD,
+                    &kv(key::WAKE_CATALOG, |w| w.str(2, choice, true)),
+                )
+                .await;
+                assert_eq!(
+                    event(&mut rx).await,
+                    ApiEvent::Text(TextId::CustomWakeWord, expected.into())
+                );
             }
             p.send(msg::VA_CONFIG_REQ, &Writer::new()).await;
             let config = p.expect(msg::VA_CONFIG_RESP).await;

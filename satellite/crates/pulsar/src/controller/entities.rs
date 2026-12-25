@@ -324,14 +324,6 @@ impl Controller {
                 TextId::CustomWakeWord,
                 &logic::local_phrase(&self.wake_draft),
             );
-            self.api.publish_text_sensor(
-                TextSensorId::WakeStatus,
-                if pulsar_core::i18n::language() == pulsar_core::i18n::Language::Ru {
-                    "Нажмите «Добавить» или «Удалить»"
-                } else {
-                    "Press Add or Delete"
-                },
-            );
             return;
         }
         self.clock.set_text(value.clone());
@@ -443,71 +435,33 @@ impl Controller {
     }
 
     fn edit_wake(&mut self, add: bool) {
-        use pulsar_audio::engine::{active_phrases, add_phrase, remove_phrase};
-        let ru = pulsar_core::i18n::language() == pulsar_core::i18n::Language::Ru;
         let name = &self.wake_draft;
-        let active =
-            self.active_wake_word == super::CUSTOM_ID || self.st.wake_word == super::CUSTOM_ID;
-        let status = if self.phase != super::Phase::Idle
+        if self.phase != super::Phase::Idle
             || self.announcing
             || self.arbitrating
             || self.wake_switch.pending()
+            || name.is_empty()
+            || (add && matches!(name.as_str(), "алиса" | "яндекс"))
         {
-            if ru {
-                "Колонка занята, повторите позже"
-            } else {
-                "Busy, retry later"
-            }
-        } else if add && matches!(name.as_str(), "алиса" | "яндекс") {
-            if ru {
-                "Выберите штатную фразу из списка"
-            } else {
-                "Select the built-in wake word"
-            }
-        } else if name.is_empty() {
-            if ru {
-                "Сначала заполните «Слова · Ввод фразы» и нажмите Enter"
-            } else {
-                "Enter a wake word"
-            }
-        } else if !add && active && active_phrases().contains(name) {
-            if ru {
-                "Сначала выберите другую фразу у ассистента"
-            } else {
-                "Select another wake word first"
-            }
-        } else if let Some(saved) = if add {
-            add_phrase(name)
+            return;
+        }
+        let saved = if add {
+            pulsar_audio::engine::add_phrase(name)
         } else {
-            remove_phrase(name, active)
-        } {
+            let active =
+                self.active_wake_word == super::CUSTOM_ID || self.st.wake_word == super::CUSTOM_ID;
+            pulsar_audio::engine::remove_phrase(name, active)
+        };
+        if let Some(saved) = saved {
             self.wake_draft.clear();
             self.api.publish_text(TextId::CustomWakeWord, "");
             let info = super::local_word(saved);
-            let status = match (ru, add) {
-                (true, true) => "Сохранено. Выберите фразу у ассистента",
-                (true, false) => "Слово удалено",
-                (false, true) => "Saved. Select the wake word for an assistant",
-                (false, false) => "Wake word deleted",
-            };
-            self.api
-                .publish_text_sensor(TextSensorId::WakeStatus, status);
             if add {
                 self.api.register_wake_word(info);
             } else {
                 self.api.remove_wake_word(info.id);
             }
-            return;
-        } else {
-            match (ru, add) {
-                (true, true) => "Ошибка записи. Нужно 4–18 букв с пробелами, до 32 фраз",
-                (true, false) => "Фраза не найдена или недоступна для удаления",
-                (false, true) => "Cannot save. Use 4–18 Russian characters, up to 32 phrases",
-                (false, false) => "Phrase not found or cannot be deleted",
-            }
-        };
-        self.api
-            .publish_text_sensor(TextSensorId::WakeStatus, status);
+        }
     }
 
     fn on_button(&mut self, id: ButtonId) {

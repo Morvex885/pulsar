@@ -67,10 +67,10 @@ pub(super) mod key {
     // 48..=53 и 55..=57 — бывшие сущности управления голосовыми профилями.
     pub const TEXT_SPEAKER: u32 = 54;
     /// Text «Custom wake word» (custom_wake): одно слово за раз, до 18 символов.
-    pub const TEXT_CUSTOM_WAKE: u32 = 62;
-    pub const ADD_WAKE: u32 = 64;
-    pub const DELETE_WAKE: u32 = 65;
-    pub const WAKE_STATUS: u32 = 63;
+    pub const TEXT_CUSTOM_WAKE: u32 = 67;
+    pub const ADD_WAKE: u32 = 68;
+    pub const DELETE_WAKE: u32 = 69;
+    pub const WAKE_CATALOG: u32 = 66;
 }
 
 /// aioesphomeapi VoiceAssistantFeature: voice assistant, API audio, timers, announce, start
@@ -165,7 +165,6 @@ pub(super) struct Cache {
     mic_gain: FloatState,
     assist_gain: FloatState,
     clock_text: StrState,
-    wake_status: StrState,
     custom_wake_word: StrState,
     clock_face: StrState,
     zigbee_mode: StrState,
@@ -212,7 +211,6 @@ impl Cache {
             mic_gain: FloatState::default(),
             assist_gain: FloatState::default(),
             clock_text: StrState::default(),
-            wake_status: StrState::default(),
             custom_wake_word: StrState::default(),
             clock_face: StrState::default(),
             zigbee_mode: StrState::default(),
@@ -244,6 +242,13 @@ pub(super) fn parse_wireless(text: &str) -> Option<f32> {
         w.next()?.parse::<f32>().ok()?;
         w.next()?.parse::<f32>().ok()
     })
+}
+
+pub(super) fn new_phrase() -> &'static str {
+    match pulsar_core::i18n::language() {
+        pulsar_core::i18n::Language::Ru => "＋ Новая фраза",
+        pulsar_core::i18n::Language::En => "＋ New phrase",
+    }
 }
 
 fn entity_head(w: &mut Writer, object_id: &str, key: u32, name: &str) {
@@ -751,13 +756,33 @@ impl Server {
                 w.u32(7, ENTITY_CATEGORY_CONFIG, false);
                 w
             };
+            let mut choices = vec![new_phrase().to_owned()];
+            choices.extend(
+                self.cfg
+                    .wake_words
+                    .iter()
+                    .filter(|w| w.id.starts_with("custom:"))
+                    .map(|w| w.phrase.clone()),
+            );
+            out.push(select(
+                "wake_catalog",
+                key::WAKE_CATALOG,
+                if ru {
+                    "Слово Активации · 1. Ввод фразы"
+                } else {
+                    "Wake word · 1. Choose phrase"
+                },
+                "mdi:format-list-bulleted",
+                &choices,
+                cfg,
+            ));
             let mut w = setting(
-                "wake_draft",
+                "wake_phrase_input",
                 key::TEXT_CUSTOM_WAKE,
                 if ru {
-                    "Слова · Ввод фразы"
+                    "Слово Активации · 2. Текст фразы"
                 } else {
-                    "Wake words · 1. Phrase"
+                    "Wake word · 2. Phrase text"
                 },
                 "mdi:form-textbox",
             );
@@ -766,12 +791,12 @@ impl Server {
             out.push((
                 msg::LIST_BUTTON,
                 setting(
-                    "wake_draft_add",
+                    "wake_phrase_add",
                     key::ADD_WAKE,
                     if ru {
-                        "Слова · Добавить"
+                        "Слово Активации · 3. Добавить"
                     } else {
-                        "Wake words · 2. Add"
+                        "Wake word · 3. Add"
                     },
                     "mdi:plus-circle-outline",
                 ),
@@ -779,27 +804,14 @@ impl Server {
             out.push((
                 msg::LIST_BUTTON,
                 setting(
-                    "wake_draft_delete",
+                    "wake_phrase_delete",
                     key::DELETE_WAKE,
                     if ru {
-                        "Слова · Удалить"
+                        "Слово Активации · 4. Удалить"
                     } else {
-                        "Wake words · 2. Delete"
+                        "Wake word · 4. Delete"
                     },
                     "mdi:delete-outline",
-                ),
-            ));
-            out.push((
-                msg::LIST_TEXT_SENSOR,
-                setting(
-                    "wake_edit_result",
-                    key::WAKE_STATUS,
-                    if ru {
-                        "Слова · Что изменилось"
-                    } else {
-                        "Wake words · 3. Result"
-                    },
-                    "mdi:microphone-message",
                 ),
             ));
         }
@@ -906,6 +918,21 @@ impl Server {
         w.str(2, s, false);
         w.boolean(3, !has, false);
         self.emit_state(to, msg_type, &w);
+    }
+
+    fn send_wake_choice(&mut self, value: &str, to: To) {
+        let saved = self
+            .cfg
+            .wake_words
+            .iter()
+            .any(|w| w.id.starts_with("custom:") && w.phrase == value);
+        self.send_str(
+            msg::SELECT_STATE,
+            key::WAKE_CATALOG,
+            if saved { value } else { new_phrase() },
+            true,
+            to,
+        );
     }
 
     fn send_cached_str(&mut self, msg_type: u32, key: u32, get: fn(&Cache) -> &StrState, to: To) {
@@ -1058,14 +1085,8 @@ impl Server {
             );
         }
         if self.cfg.has_custom_wake {
-            self.send_cached_str(
-                msg::TEXT_SENSOR_STATE,
-                key::WAKE_STATUS,
-                |c| &c.wake_status,
-                to,
-            );
-        }
-        if self.cfg.has_custom_wake {
+            let value = self.cache.custom_wake_word.v.clone();
+            self.send_wake_choice(&value, to);
             self.send_cached_str(
                 msg::TEXT_STATE,
                 key::TEXT_CUSTOM_WAKE,
@@ -1312,6 +1333,7 @@ impl Server {
             }
             Publish::Text(TextId::CustomWakeWord, v) => {
                 if on && self.cfg.has_custom_wake {
+                    self.send_wake_choice(&v, None);
                     self.send_str(msg::TEXT_STATE, key::TEXT_CUSTOM_WAKE, &v, true, None);
                 }
                 self.cache.custom_wake_word = StrState { has: true, v };
@@ -1371,14 +1393,6 @@ impl Server {
                         self.send_str(msg::TEXT_SENSOR_STATE, key::TEXT_ZIGBEE, &v, true, None);
                     }
                     self.cache.zigbee_status = StrState { has: true, v };
-                }
-            }
-            Publish::TextSensor(TextSensorId::WakeStatus, v) => {
-                if self.cfg.has_custom_wake {
-                    if on {
-                        self.send_str(msg::TEXT_SENSOR_STATE, key::WAKE_STATUS, &v, true, None);
-                    }
-                    self.cache.wake_status = StrState { has: true, v };
                 }
             }
             Publish::TextSensor(TextSensorId::Bluetooth, v) => {

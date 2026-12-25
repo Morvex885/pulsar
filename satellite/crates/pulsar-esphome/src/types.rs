@@ -420,7 +420,6 @@ pub enum ButtonId {
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextSensorId {
-    WakeStatus = 20,
     Zigbee = 1,
     Bluetooth = 2,
     Speaker = 3,
