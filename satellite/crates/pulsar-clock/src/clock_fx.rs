@@ -10,6 +10,8 @@ pub struct Frame {
     pub seg: [[u8; 7]; 4],
     pub colon: u8,
     pub center: u8,
+    /// Дополнительные сегменты Миди. Остальные слои оставляют их погашенными.
+    pub midi_extra: [u8; 14],
 }
 
 /// The first four loop, the others play once.

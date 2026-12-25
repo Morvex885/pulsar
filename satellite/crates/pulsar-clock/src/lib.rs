@@ -9,6 +9,7 @@ mod clock_fx;
 mod font;
 mod light_sensor;
 mod messages;
+mod midi_clock_faces;
 #[allow(unsafe_code)]
 mod sys;
 
