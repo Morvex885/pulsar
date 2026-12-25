@@ -303,6 +303,44 @@ async fn bluetooth_fallback_peers_elect_one_station() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn bluetooth_early_claim_and_lookback_boundaries() {
+    // 500 мс — ещё внутри BLUETOOTH_WINDOW_MS: побеждает более громкая Bluetooth-заявка.
+    let mut r = Rig::new("st-me");
+    r.bluetooth_peer("st-b", -30.0);
+    r.run_for(500).await;
+    r.claim_bluetooth(1, -10.0);
+    r.run_for(500).await;
+    assert_eq!(r.decided(), Some((1, true, "st-me".into(), 1)));
+
+    // 501 мс — Bluetooth-заявка соседа уже устарела и не подавляет новое обращение.
+    let mut r = Rig::new("st-me");
+    r.bluetooth_peer("st-b", -10.0);
+    r.run_for(501).await;
+    r.claim_bluetooth(1, -30.0);
+    r.run_for(500).await;
+    assert_eq!(r.decided(), Some((1, true, "st-me".into(), 0)));
+
+    // 2000 мс — обычная Wake-заявка соседа на границе LOOKBACK_MS всё ещё подавляет Bluetooth,
+    // и очистка истории перед решением её не стирает.
+    let mut r = Rig::new("st-me");
+    r.peer("st-b", "alisa", false, -30.0);
+    r.run_for(2000).await;
+    r.claim_bluetooth(1, -10.0);
+    r.run_for(499).await;
+    r.peer("st-c", "yandex", true, -1.0);
+    r.run_for(1).await;
+    assert_eq!(r.decided(), Some((1, false, "st-b".into(), 1)));
+
+    // 2001 мс — обычная Wake-заявка старше LOOKBACK_MS и игнорируется.
+    let mut r = Rig::new("st-me");
+    r.peer("st-b", "alisa", false, -30.0);
+    r.run_for(2001).await;
+    r.claim_bluetooth(1, -10.0);
+    r.run_for(500).await;
+    assert_eq!(r.decided(), Some((1, true, "st-me".into(), 0)));
+}
+
+#[tokio::test(start_paused = true)]
 async fn busy_beats_a_louder_idle_claim() {
     let mut r = Rig::new("st-me");
     r.claim(1, -10.0, false, true);
@@ -365,14 +403,18 @@ async fn early_claims_are_ranked_among_themselves() {
 async fn lookback_and_wake_word_select_the_peers() {
     let mut r = Rig::new("st-me");
     r.peer("st-b", "alisa", false, -30.0);
-    r.run_for(500).await;
+    r.run_for(2000).await;
     r.claim(1, -10.0, false, true);
-    r.run_for(250).await;
+    r.run_for(249).await;
+    assert_eq!(r.decided(), None);
+    // Приём пакета запускает очистку истории до решения по нашей заявке.
+    r.peer("st-c", "yandex", true, -1.0);
+    r.run_for(1).await;
     assert_eq!(r.decided(), Some((1, false, "st-b".into(), 1)));
 
     let mut r = Rig::new("st-me");
     r.peer("st-b", "alisa", false, -30.0);
-    r.run_for(501).await;
+    r.run_for(2001).await;
     r.claim(1, -10.0, false, true);
     r.peer("st-c", "yandex", true, -1.0);
     r.run_for(250).await;
@@ -402,20 +444,30 @@ async fn resent_copies_count_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn claims_are_kept_2000_ms() {
+async fn claims_are_kept_through_the_longest_decision_window() {
     let mut r = Rig::new("st-me");
     r.peer("st-b", "alisa", false, -30.0);
-    r.run_for(2000).await;
+    r.bluetooth_peer("st-bt-b", -30.0);
+    r.run_for(3000).await;
     r.peer("st-c", "alisa", false, -30.0);
+    r.bluetooth_peer("st-bt-c", -30.0);
     assert_eq!(r.a.recent.len(), 2);
+    assert_eq!(r.a.recent_bluetooth.len(), 2);
     r.run_for(1).await;
     r.peer("st-d", "alisa", false, -30.0);
+    r.bluetooth_peer("st-bt-d", -30.0);
     let stations: Vec<_> =
         r.a.recent
             .iter()
             .map(|x| x.claim.station.as_str())
             .collect();
     assert_eq!(stations, ["st-c", "st-d"]);
+    let bt_stations: Vec<_> =
+        r.a.recent_bluetooth
+            .iter()
+            .map(|x| x.claim.station.as_str())
+            .collect();
+    assert_eq!(bt_stations, ["st-bt-c", "st-bt-d"]);
 }
 
 #[tokio::test(start_paused = true)]

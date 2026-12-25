@@ -27,12 +27,15 @@ use crate::messages;
 /// Spotter confirmations of one utterance on stations a few metres apart land within ~100 ms of
 /// each other; the window adds Wi-Fi latency on top. It delays the earcon by as much.
 const WINDOW_MS: i64 = 250;
-/// A peer may confirm (and claim) before we do.
-const LOOKBACK_MS: i64 = 500;
+const BLUETOOTH_WINDOW_MS: i64 = 500;
+// см. docs/voice.md, «Арбитраж между станциями»
+const LOOKBACK_MS: i64 = 2000;
 /// Broadcast over Wi-Fi is sent at a basic rate without ACKs or retries.
 const RESEND_MS: i64 = 40;
 const COPIES: i32 = 3;
-const KEEP_MS: i64 = 2000;
+// Возраст проверяется на момент своей заявки, но очистка возможна до решения;
+// +500 мс — запас на джиттер пробуждения таймера перед drain().
+const KEEP_MS: i64 = LOOKBACK_MS + BLUETOOTH_WINDOW_MS + 500;
 /// Copies of one claim arrive within this of each other.
 const DEDUP_MS: i64 = RESEND_MS * COPIES as i64 * 2;
 /// recv buffer of the C++ arbiter; 255 bytes and more are not a claim.
@@ -64,10 +67,19 @@ pub struct Claim {
 impl Claim {
     fn decision_window_ms(&self) -> i64 {
         if self.kind == ClaimKind::Bluetooth {
-            // Обычный ответ должен победить в пределах всего горизонта арбитража.
-            LOOKBACK_MS
+            BLUETOOTH_WINDOW_MS
         } else {
             WINDOW_MS
+        }
+    }
+
+    // У Bluetooth-режима без HA нет звука активации и дедупликации HA, поэтому для чужих
+    // Bluetooth-заявок сохраняем прежний горизонт 500 мс.
+    fn lookback_ms(&self) -> i64 {
+        if self.kind == ClaimKind::Bluetooth {
+            BLUETOOTH_WINDOW_MS
+        } else {
+            LOOKBACK_MS
         }
     }
 }
@@ -561,7 +573,7 @@ fn decision<'a>(
     // (or whoever beat it) answers already, so we yield whatever our level.
     let mut early: Option<&Claim> = None;
     for r in recent {
-        if r.at_ms < claim_ms - LOOKBACK_MS || r.claim.wake != mine.wake {
+        if r.at_ms < claim_ms - r.claim.lookback_ms() || r.claim.wake != mine.wake {
             continue;
         }
         peers += 1;
