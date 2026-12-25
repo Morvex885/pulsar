@@ -5,9 +5,7 @@
 mod custom;
 #[allow(unsafe_code)]
 mod ffi;
-pub use custom::{
-    CUSTOM_DIR, CUSTOM_ID, custom_available, phrases_text, read_phrases, set_phrases,
-};
+pub use custom::{CUSTOM_DIR, CUSTOM_ID, add_phrase, custom_available, read_phrases};
 
 use std::collections::HashMap;
 use std::fmt::Write as _;

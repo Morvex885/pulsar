@@ -391,8 +391,8 @@ pub enum NumberId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextId {
     ClockText = 1,
-    /// Список фраз custom_wake, разделённых `;` (до 32).
-    CustomPhrases = 2,
+    /// Одно слово для добавления в custom_wake: состояние — последнее добавленное.
+    CustomWakeWord = 2,
 }
 
 #[repr(u32)]

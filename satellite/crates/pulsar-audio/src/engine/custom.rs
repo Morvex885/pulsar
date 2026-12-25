@@ -45,34 +45,33 @@ pub fn read_phrases() -> Option<Vec<String>> {
     phrases(Path::new(CUSTOM_DIR))
 }
 
-/// Запись списка фраз в `phrases.txt` станционного каталога.
-/// Вход — фразы через `;` (одна строка ESPHome Text); валидация та же, что
-/// для файла: всякая ошибка отклоняет весь список. Запись атомарна:
-/// `phrases.txt.new` + rename, чтобы спотер никогда не прочёл половину.
-/// Возвращает нормализованный (нижний регистр) список или `None`.
-pub fn set_phrases(input: &str) -> Option<Vec<String>> {
-    set_phrases_in(Path::new(CUSTOM_DIR), input)
+/// Добавление одного слова в `phrases.txt` станционного каталога.
+/// Вход — одна фраза ESPHome Text (до 18 символов, ≤4 слов, только `а-я`/`ё`);
+/// валидация та же, что для файла. Уже присутствующее слово — успех без
+/// записи. Запись атомарна: `phrases.txt.new` + rename. Возвращает
+/// нормализованное (нижний регистр) слово или `None`.
+pub fn add_phrase(input: &str) -> Option<String> {
+    add_phrase_in(Path::new(CUSTOM_DIR), input)
 }
 
-fn set_phrases_in(dir: &Path, input: &str) -> Option<Vec<String>> {
-    let parts: Vec<&str> = input
-        .split(';')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .collect();
-    if parts.is_empty() {
+fn add_phrase_in(dir: &Path, input: &str) -> Option<String> {
+    let parsed = parse(input.trim())?;
+    if parsed.len() != 1 {
         return None;
     }
-    let words = parse(&parts.join("\n"))?;
+    let word = parsed.into_iter().next()?;
+    let mut words = phrases(dir).unwrap_or_default();
+    if words.contains(&word) {
+        return Some(word);
+    }
+    if words.len() >= MAX_PHRASES {
+        return None;
+    }
+    words.push(word.clone());
     let tmp = dir.join(format!("{PHRASES}.new"));
     std::fs::write(&tmp, words.join("\n") + "\n").ok()?;
     std::fs::rename(&tmp, dir.join(PHRASES)).ok()?;
-    Some(words)
-}
-
-/// Каноническое представление списка для ESPHome Text: фразы через `;`.
-pub fn phrases_text(words: &[String]) -> String {
-    words.join(";")
+    Some(word)
 }
 
 pub(super) fn phrases(dir: &Path) -> Option<Vec<String>> {
@@ -196,30 +195,46 @@ mod tests {
         }
     }
     #[test]
-    fn set_phrases_from_text_input() {
+    fn add_phrase_appends_one_word() {
         let dir = std::env::temp_dir().join(format!("pulsar-custom-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(add_phrase_in(&dir, " Тянка "), Some("тянка".into()));
+        assert_eq!(add_phrase_in(&dir, "Тайлер"), Some("тайлер".into()));
         assert_eq!(
-            set_phrases_in(&dir, "Тянка; Тайлер ;какая погода"),
-            Some(vec!["тянка".into(), "тайлер".into(), "какая погода".into()])
+            add_phrase_in(&dir, "какая погода"),
+            Some("какая погода".into())
         );
+        // Повтор — успех без дублирования.
+        assert_eq!(add_phrase_in(&dir, "ТЯНКА"), Some("тянка".into()));
         assert_eq!(
             std::fs::read_to_string(dir.join(PHRASES)).unwrap(),
             "тянка\nтайлер\nкакая погода\n"
         );
         assert_eq!(phrases(&dir).unwrap().len(), 3);
-        // Ошибка отклоняет весь список и не трогает файл.
-        for bad in ["", ";", "привет;привет", "hello;привет", "дом;привет"]
+        // Невалидное не трогает файл: пусто, латиница, коротко, две фразы разом.
+        for bad in ["", "hello", "дом", "привет\nпривет", "привет;привет"]
         {
-            assert!(set_phrases_in(&dir, bad).is_none(), "{bad:?}");
+            assert!(add_phrase_in(&dir, bad).is_none(), "{bad:?}");
         }
         assert_eq!(phrases(&dir).unwrap().len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
-    fn phrases_text_roundtrip() {
-        let words = vec!["тянка".to_owned(), "какая погода".to_owned()];
-        assert_eq!(phrases_text(&words), "тянка;какая погода");
+    fn add_phrase_respects_max_phrases() {
+        let dir = std::env::temp_dir().join(format!("pulsar-custom-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let suffix = ["а", "б", "в", "г", "д", "е"];
+        for i in 0..MAX_PHRASES {
+            let word = format!("фраза{}{}", suffix[i % 6], suffix[i / 6]);
+            assert_eq!(add_phrase_in(&dir, &word), Some(word));
+        }
+        assert_eq!(phrases(&dir).unwrap().len(), MAX_PHRASES);
+        // 33-е слово отклоняется, уже добавленное — успех без записи.
+        assert_eq!(add_phrase_in(&dir, "фразажж"), None);
+        assert_eq!(add_phrase_in(&dir, "фразааа"), Some("фразааа".into()));
+        assert_eq!(phrases(&dir).unwrap().len(), MAX_PHRASES);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

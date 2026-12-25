@@ -9,7 +9,7 @@ use pulsar_core::i18n::{Language, language};
 use tokio::time::Instant;
 
 use super::entities::{
-    CLOCK_TEXT_MAX, CUSTOM_PHRASES_MAX, LED_SPEED_MAX, LED_SPEED_MIN, clamp01, key,
+    CLOCK_TEXT_MAX, CUSTOM_WAKE_MAX, LED_SPEED_MAX, LED_SPEED_MIN, clamp01, key,
 };
 use super::speaker_rpc::SPEAKER_SERVICE_KEY;
 use super::{Server, Timer, msg};
@@ -347,9 +347,9 @@ impl Server {
             }
         } else if k == key::TEXT_CUSTOM_WAKE
             && self.cfg.has_custom_wake
-            && let Some(s) = text_input(s, CUSTOM_PHRASES_MAX)
+            && let Some(s) = text_input(s, CUSTOM_WAKE_MAX)
         {
-            self.emit(ApiEvent::Text(TextId::CustomPhrases, s));
+            self.emit(ApiEvent::Text(TextId::CustomWakeWord, s));
         }
     }
 

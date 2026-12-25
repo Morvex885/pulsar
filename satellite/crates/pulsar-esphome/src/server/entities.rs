@@ -66,7 +66,7 @@ pub(super) mod key {
     pub const NUMBER_ASSIST_GAIN: u32 = 47;
     // 48..=53 и 55..=57 — бывшие сущности управления голосовыми профилями.
     pub const TEXT_SPEAKER: u32 = 54;
-    /// Text «Custom wake phrases» (custom_wake): фразы через `;`, до 32.
+    /// Text «Custom wake word» (custom_wake): одно слово за раз, до 18 символов.
     pub const TEXT_CUSTOM_WAKE: u32 = 58;
 }
 
@@ -89,8 +89,8 @@ const SERVICE_ARG_INT: u32 = 1;
 const SERVICE_ARG_STRING: u32 = 3;
 /// Text «Clock text» max_length, UTF-8 characters.
 pub(super) const CLOCK_TEXT_MAX: usize = 64;
-/// Text «Custom wake phrases» max_length: 32 фразы по 18 символов + 31 разделитель.
-pub(super) const CUSTOM_PHRASES_MAX: usize = 32 * 18 + 31;
+/// Text «Custom wake word» max_length: одно слово custom_wake, до 18 символов.
+pub(super) const CUSTOM_WAKE_MAX: usize = 18;
 /// Number «LED speed».
 pub(super) const LED_SPEED_MIN: f32 = 0.25;
 pub(super) const LED_SPEED_MAX: f32 = 4.0;
@@ -162,7 +162,7 @@ pub(super) struct Cache {
     mic_gain: FloatState,
     assist_gain: FloatState,
     clock_text: StrState,
-    custom_phrases: StrState,
+    custom_wake_word: StrState,
     clock_face: StrState,
     zigbee_mode: StrState,
     zigbee_status: StrState,
@@ -208,7 +208,7 @@ impl Cache {
             mic_gain: FloatState::default(),
             assist_gain: FloatState::default(),
             clock_text: StrState::default(),
-            custom_phrases: StrState::default(),
+            custom_wake_word: StrState::default(),
             clock_face: StrState::default(),
             zigbee_mode: StrState::default(),
             zigbee_status: StrState::default(),
@@ -740,12 +740,12 @@ impl Server {
             let mut w = Writer::new();
             entity_head(
                 &mut w,
-                "custom_wake_phrases",
+                "custom_wake_word",
                 key::TEXT_CUSTOM_WAKE,
-                "Custom wake phrases",
+                "Custom wake word",
             );
             w.str(5, "mdi:form-textbox", false);
-            w.u32(9, CUSTOM_PHRASES_MAX as u32, false); // max_length
+            w.u32(9, CUSTOM_WAKE_MAX as u32, false); // max_length
             out.push((msg::LIST_TEXT, w));
         }
         // User-defined actions (HA registers esphome.<device>_<name>; every argument is required).
@@ -1006,7 +1006,7 @@ impl Server {
             self.send_cached_str(
                 msg::TEXT_STATE,
                 key::TEXT_CUSTOM_WAKE,
-                |c| &c.custom_phrases,
+                |c| &c.custom_wake_word,
                 to,
             );
         }
@@ -1247,11 +1247,11 @@ impl Server {
                 }
                 self.cache.clock_text = StrState { has: true, v };
             }
-            Publish::Text(TextId::CustomPhrases, v) => {
+            Publish::Text(TextId::CustomWakeWord, v) => {
                 if on && self.cfg.has_custom_wake {
                     self.send_str(msg::TEXT_STATE, key::TEXT_CUSTOM_WAKE, &v, true, None);
                 }
-                self.cache.custom_phrases = StrState { has: true, v };
+                self.cache.custom_wake_word = StrState { has: true, v };
             }
             Publish::Select(id, v) => {
                 if matches!(
