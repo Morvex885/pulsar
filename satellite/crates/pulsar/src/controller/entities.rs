@@ -119,7 +119,10 @@ impl Controller {
         api.publish_number(NumberId::ClockBrightness, self.st.clock_brightness * 100.0);
         api.publish_number(NumberId::ClockScroll, self.st.clock_scroll_ms as f32);
         api.publish_text(TextId::ClockText, &self.clock_text);
-        api.publish_text(TextId::CustomWakeWord, &self.wake_draft);
+        api.publish_text(
+            TextId::CustomWakeWord,
+            &logic::local_phrase(&self.wake_draft),
+        );
         api.publish_select(SelectId::ClockFace, &self.clock_face);
         api.publish_number(NumberId::LedSpeed, self.st.led_speed);
         api.publish_number(
@@ -317,8 +320,18 @@ impl Controller {
     fn on_text(&mut self, id: TextId, value: String) {
         if id == TextId::CustomWakeWord {
             self.wake_draft = value.trim().to_lowercase();
-            self.api
-                .publish_text(TextId::CustomWakeWord, &self.wake_draft);
+            self.api.publish_text(
+                TextId::CustomWakeWord,
+                &logic::local_phrase(&self.wake_draft),
+            );
+            self.api.publish_text_sensor(
+                TextSensorId::WakeStatus,
+                if pulsar_core::i18n::language() == pulsar_core::i18n::Language::Ru {
+                    "Нажмите «Добавить» или «Удалить»"
+                } else {
+                    "Press Add or Delete"
+                },
+            );
             return;
         }
         self.clock.set_text(value.clone());
@@ -445,9 +458,15 @@ impl Controller {
             } else {
                 "Busy, retry later"
             }
+        } else if add && matches!(name.as_str(), "алиса" | "яндекс") {
+            if ru {
+                "Выберите штатную фразу из списка"
+            } else {
+                "Select the built-in wake word"
+            }
         } else if name.is_empty() {
             if ru {
-                "Введите слово активации"
+                "Сначала заполните «Слова · Ввод фразы» и нажмите Enter"
             } else {
                 "Enter a wake word"
             }

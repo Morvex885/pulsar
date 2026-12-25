@@ -2217,6 +2217,31 @@ async fn local_phrases_are_independently_selectable() {
             let mut p = Peer::connect(port).await;
             p.hello("HA").await;
             event(&mut rx).await;
+            p.send(msg::LIST_ENTITIES_REQ, &Writer::new()).await;
+            let mut keys = Vec::new();
+            loop {
+                let (t, m) = p.recv().await.unwrap();
+                if t == msg::LIST_DONE {
+                    break;
+                }
+                let k = field(&m, 2).unwrap().u32();
+                if matches!(
+                    k,
+                    key::TEXT_CUSTOM_WAKE | key::ADD_WAKE | key::DELETE_WAKE | key::WAKE_STATUS
+                ) {
+                    assert_eq!(field(&m, 7).unwrap().u32(), 1);
+                    keys.push(k);
+                }
+            }
+            assert_eq!(
+                keys,
+                [
+                    key::TEXT_CUSTOM_WAKE,
+                    key::ADD_WAKE,
+                    key::DELETE_WAKE,
+                    key::WAKE_STATUS
+                ]
+            );
             p.send(
                 msg::TEXT_CMD,
                 &kv(key::TEXT_CUSTOM_WAKE, |w| w.str(2, "аврора", false)),

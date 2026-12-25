@@ -1109,3 +1109,13 @@ fn wake_switch_remembers_first_model_restored_after_a_failed_switch() {
     assert!(restarted.has_wake_word);
     assert_eq!(restarted.wake_word, "yandex");
 }
+
+#[test]
+fn custom_phrase_label_matches_assist() {
+    assert_ne!(local_phrase("алиса"), wake_word_phrase("alisa"));
+    assert_ne!(local_phrase("яндекс"), wake_word_phrase("yandex"));
+    assert_eq!(local_phrase("тайлер"), "Тайлер");
+    assert_eq!(local_phrase("какая погода"), "Какая погода");
+    assert_eq!(local_phrase("ёлочка"), "Ёлочка");
+    assert_eq!(local_phrase(""), "");
+}

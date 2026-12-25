@@ -67,10 +67,10 @@ pub(super) mod key {
     // 48..=53 и 55..=57 — бывшие сущности управления голосовыми профилями.
     pub const TEXT_SPEAKER: u32 = 54;
     /// Text «Custom wake word» (custom_wake): одно слово за раз, до 18 символов.
-    pub const TEXT_CUSTOM_WAKE: u32 = 58;
-    pub const ADD_WAKE: u32 = 59;
-    pub const DELETE_WAKE: u32 = 60;
-    pub const WAKE_STATUS: u32 = 61;
+    pub const TEXT_CUSTOM_WAKE: u32 = 62;
+    pub const ADD_WAKE: u32 = 64;
+    pub const DELETE_WAKE: u32 = 65;
+    pub const WAKE_STATUS: u32 = 63;
 }
 
 /// aioesphomeapi VoiceAssistantFeature: voice assistant, API audio, timers, announce, start
@@ -743,60 +743,65 @@ impl Server {
         }
         if self.cfg.has_custom_wake {
             let ru = pulsar_core::i18n::language() == pulsar_core::i18n::Language::Ru;
-            for (oid, key, name, icon) in [
-                (
-                    "wake_add",
-                    key::ADD_WAKE,
-                    if ru {
-                        "Добавить слово"
-                    } else {
-                        "Add wake word"
-                    },
-                    "mdi:plus-circle-outline",
-                ),
-                (
-                    "wake_delete",
-                    key::DELETE_WAKE,
-                    if ru {
-                        "Удалить слово"
-                    } else {
-                        "Delete wake word"
-                    },
-                    "mdi:delete-outline",
-                ),
-            ] {
+            // HA сортирует настройки по имени. Общее начало держит поле и действия рядом.
+            let setting = |oid, key, name, icon| {
                 let mut w = Writer::new();
                 entity_head(&mut w, oid, key, name);
                 w.str(5, icon, false);
                 w.u32(7, ENTITY_CATEGORY_CONFIG, false);
-                out.push((msg::LIST_BUTTON, w));
-            }
-            out.push(text(
-                "wake_status",
-                key::WAKE_STATUS,
-                if ru {
-                    "Слова активации"
-                } else {
-                    "Wake word status"
-                },
-                "mdi:microphone-message",
-            ));
-
-            let mut w = Writer::new();
-            entity_head(
-                &mut w,
-                "custom_wake_word",
+                w
+            };
+            let mut w = setting(
+                "wake_draft",
                 key::TEXT_CUSTOM_WAKE,
                 if ru {
-                    "Слово активации"
+                    "Слова · Ввод фразы"
                 } else {
-                    "Wake word to edit"
+                    "Wake words · 1. Phrase"
                 },
+                "mdi:form-textbox",
             );
-            w.str(5, "mdi:form-textbox", false);
-            w.u32(7, ENTITY_CATEGORY_CONFIG, false);
-            w.u32(9, CUSTOM_WAKE_MAX as u32, false); // max_length
+            w.u32(9, CUSTOM_WAKE_MAX as u32, false);
             out.push((msg::LIST_TEXT, w));
+            out.push((
+                msg::LIST_BUTTON,
+                setting(
+                    "wake_draft_add",
+                    key::ADD_WAKE,
+                    if ru {
+                        "Слова · Добавить"
+                    } else {
+                        "Wake words · 2. Add"
+                    },
+                    "mdi:plus-circle-outline",
+                ),
+            ));
+            out.push((
+                msg::LIST_BUTTON,
+                setting(
+                    "wake_draft_delete",
+                    key::DELETE_WAKE,
+                    if ru {
+                        "Слова · Удалить"
+                    } else {
+                        "Wake words · 2. Delete"
+                    },
+                    "mdi:delete-outline",
+                ),
+            ));
+            out.push((
+                msg::LIST_TEXT_SENSOR,
+                setting(
+                    "wake_edit_result",
+                    key::WAKE_STATUS,
+                    if ru {
+                        "Слова · Что изменилось"
+                    } else {
+                        "Wake words · 3. Result"
+                    },
+                    "mdi:microphone-message",
+                ),
+            ));
         }
         // User-defined actions (HA registers esphome.<device>_<name>; every argument is required).
         let action = |name, key, args: &[(&str, u32)]| {

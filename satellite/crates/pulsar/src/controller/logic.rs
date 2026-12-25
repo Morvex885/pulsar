@@ -828,5 +828,25 @@ pub fn wake_word_phrase(id: &str) -> &str {
     }
 }
 
+/// Одно и то же написание для списка HA и начала голосового конвейера.
+pub fn local_phrase(name: &str) -> String {
+    // Assist сопоставляет по видимой строке. Старые каталоги могут содержать штатные имена.
+    if matches!(name, "алиса" | "яндекс") {
+        return format!(
+            "{} (custom)",
+            wake_word_phrase(if name == "алиса" {
+                "alisa"
+            } else {
+                "yandex"
+            })
+        );
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    first.to_uppercase().chain(chars).collect()
+}
+
 #[cfg(test)]
 mod tests;

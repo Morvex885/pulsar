@@ -48,7 +48,7 @@ const SOUNDS: &str = "/system/vendor/quasar/sounds/";
 fn local_word(phrase: String) -> WakeWordInfo {
     WakeWordInfo {
         id: format!("custom:{phrase}"),
-        phrase,
+        phrase: logic::local_phrase(&phrase),
         languages: vec!["ru".into()],
     }
 }
