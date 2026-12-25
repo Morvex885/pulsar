@@ -427,17 +427,18 @@ In **Weather** or **Exchange rates**, expand **Voice response** to set text or a
 
 Requires a firmware library exporting `spotter_conf_set_custom_phrase` and a
 compatible CUSTOM_ACTIVATION model (mono, 16 kHz). Neither is bundled.
-Use only trusted model files from your firmware. Two phrases require more
-memory and take longer to load. This mode is untested on low-memory speakers.
+Use only trusted model files from your firmware. Each phrase is a separate
+detector: memory and load time grow linearly, up to 32 phrases. This mode is untested on low-memory speakers.
 
 1. Place `flags.txt`, `background.ckwsbg`, `ctc_head_fp32.tflite`, `lexicon.txt`,
    `model.tflite`, `text_embedder_fp32.tflite` and `words.txt` in
    `/data/pulsar/custom_wake`. Restrict write access to trusted users.
-2. Create a UTF-8 `phrases.txt` in that directory with one or two distinct
+2. Create a UTF-8 `phrases.txt` in that directory with one to 32 distinct
    phrases, one per line. Each line must contain 4–18 characters, up to four
    words in Russian letters separated by single spaces. Case is ignored.
 3. Restart Pulsar and select `custom_wake` in the Home Assistant wake word
-   selector. Both phrases start the same assistant. The configured text stays
+   selector. The detected phrase is sent to HA, so different phrases can
+   start different assistants. The configured text stays
    on the speaker. To edit the list, select a stock wake word first, then
    repeat steps 2 and 3.
 

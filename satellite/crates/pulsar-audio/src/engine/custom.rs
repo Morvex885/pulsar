@@ -1,9 +1,13 @@
-//! Один пункт ESPHome для одной или двух локальных фраз.
+//! Один пункт ESPHome для любого числа локальных фраз (до [`MAX_PHRASES`]).
 use super::*;
 use std::io::Read;
 
 pub const CUSTOM_ID: &str = "custom_wake";
 pub const CUSTOM_DIR: &str = "/data/pulsar/custom_wake";
+/// Верхний предел списка: каждый детектор — отдельный Spotter, память и CPU растут линейно.
+pub const MAX_PHRASES: usize = 32;
+/// Ограничение файла не зависит от числа фраз: 32 фразы по 18 символов помещаются с запасом.
+const MAX_PHRASES_FILE: usize = 4096;
 const PHRASES: &str = "phrases.txt";
 pub(super) const FILES: [&str; 8] = [
     "flags.txt",
@@ -20,7 +24,7 @@ fn parse(text: &str) -> Option<Vec<String>> {
     let mut names = Vec::new();
     for line in text.lines() {
         let name = line.to_lowercase();
-        if names.len() == 2
+        if names.len() >= MAX_PHRASES
             || names.contains(&name)
             || !(4..=18).contains(&name.chars().count())
             || name.split(' ').count() > 4
@@ -43,10 +47,10 @@ pub(super) fn phrases(dir: &Path) -> Option<Vec<String>> {
     let mut text = String::new();
     std::fs::File::open(path)
         .ok()?
-        .take(129)
+        .take(MAX_PHRASES_FILE as u64 + 1)
         .read_to_string(&mut text)
         .ok()?;
-    if text.len() > 128 {
+    if text.len() > MAX_PHRASES_FILE {
         return None;
     }
     parse(&text)
@@ -76,21 +80,24 @@ impl Slot {
         if !self.resolve(|ty| outputs & (1 << ty) != 0) {
             return false;
         }
-        // При отказе второй фразы первая тоже должна освободиться до отката.
-        let mut detectors = Vec::new();
-        for name in names {
+        // При отказе любой фразы уже созданные детекторы освобождаются вместе
+        // с локальным Vec до отката к штатному набору.
+        let mut detectors = Vec::with_capacity(names.len());
+        for (index, name) in names.iter().enumerate() {
             let Some(mut conf) =
                 self.read_model_conf(dir, || SpotterConf::read_for_engine(lib, dir))
             else {
                 return false;
             };
-            if !conf.set_phrase(&name)
-                || conf.native_rate() != (SPOTTER_RATE, None)
-                || counts
-                    .iter()
-                    .enumerate()
-                    .any(|(i, &n)| conf.channel_count(i as i64) != Ok(n))
-            {
+            // Частота и раскладка не зависят от фразы: проверять их достаточно
+            // один раз, на первом детекторе. Остальным — только set_phrase.
+            let compatible = index > 0
+                || (conf.native_rate() == (SPOTTER_RATE, None)
+                    && counts
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &n)| conf.channel_count(i as i64) == Ok(n)));
+            if !conf.set_phrase(name) || !compatible {
                 return false;
             }
             let (Some(sp), None) = Spotter::create(&conf, SPOTTER_RATE, &self.layout.types) else {
@@ -100,24 +107,39 @@ impl Slot {
         }
         let mut detectors = detectors.into_iter();
         self.sp = detectors.next();
-        self.second = detectors.next();
+        self.extra = detectors.collect();
         self.custom = true;
         self.dir = dir.to_owned();
         true
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn one_or_two_phrases() {
+    fn any_number_of_phrases() {
         assert_eq!(parse("Привет").unwrap(), ["привет"]);
         assert_eq!(
             parse("Ёлочка\r\nПривет мир\r\n").unwrap(),
             ["ёлочка", "привет мир"]
         );
+        assert_eq!(
+            parse("Тянка\nТайлер\nКакая погода\n").unwrap(),
+            ["тянка", "тайлер", "какая погода"]
+        );
         assert!(parse(&"я".repeat(18)).is_some());
+    }
+    #[test]
+    fn phrase_limit_is_max_phrases() {
+        // Разные валидные фразы: префикс + две буквы из «абвгде» (36 комбинаций).
+        let phrase = |i: usize| {
+            let suffix = ["а", "б", "в", "г", "д", "е"];
+            format!("фраза{}{}", suffix[i % 6], suffix[i / 6])
+        };
+        let many: Vec<String> = (0..MAX_PHRASES).map(&phrase).collect();
+        assert_eq!(parse(&many.join("\n")).unwrap().len(), MAX_PHRASES);
+        let over: Vec<String> = (0..=MAX_PHRASES).map(&phrase).collect();
+        assert!(parse(&over.join("\n")).is_none());
     }
     #[test]
     fn reject_whole_list_on_error() {
@@ -125,7 +147,7 @@ mod tests {
             "",
             "дом",
             "привет\nПРИВЕТ",
-            "привет\nморе\nлето",
+            "привет\nморе\nлето\nдом",
             "привет\n\n",
             "привет\nмир!",
             "привет  мир",

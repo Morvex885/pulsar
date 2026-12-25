@@ -34,7 +34,7 @@ enum PipelineStart {
         route: AnnounceRoute,
         question: Option<Question>,
     },
-    WakeWord,
+    WakeWord(String),
     Arbitrated(String),
 }
 
@@ -461,12 +461,15 @@ impl Controller {
         // Станция, проигравшая прошлый арбитраж, может ответить на новый wake.
         self.commands_blocked_until_ms = 0;
         if !self.arbitration_on() || (!voice && self.bt.is_none()) {
-            return self.answer_wake(PipelineStart::WakeWord, preroll, voice);
+            return self.answer_wake(PipelineStart::WakeWord(phrase.to_owned()), preroll, voice);
         }
         self.arbitrating = true;
         self.arb_phrase.clear();
-        self.arb_phrase
-            .push_str(logic::wake_word_phrase(&self.active_wake_word));
+        self.arb_phrase.push_str(if phrase.is_empty() {
+            logic::wake_word_phrase(&self.active_wake_word)
+        } else {
+            phrase
+        });
         self.arb_captures_voice = voice;
         self.arb_audio = if voice { preroll } else { Vec::new() };
         self.arb_command.clear();
@@ -593,11 +596,15 @@ impl Controller {
             PipelineStart::Announcement { route, question } => {
                 (Some(route), question, false, String::new())
             }
-            PipelineStart::WakeWord => (
+            PipelineStart::WakeWord(phrase) => (
                 None,
                 None,
                 true,
-                logic::wake_word_phrase(&self.active_wake_word).to_owned(),
+                if phrase.is_empty() {
+                    logic::wake_word_phrase(&self.active_wake_word).to_owned()
+                } else {
+                    phrase
+                },
             ),
             PipelineStart::Arbitrated(phrase) => (None, None, true, phrase),
             PipelineStart::Button => (None, None, true, String::new()),

@@ -342,7 +342,7 @@ pub(crate) struct Slot {
     /// Читать якорь хита (только у спотера wake word).
     anchor: bool,
     sp: Option<Spotter>,
-    second: Option<Spotter>,
+    extra: Vec<Spotter>,
     custom: bool,
     /// Путь выбранной модели сохраняется, даже если её пока не удалось загрузить.
     dir: PathBuf,
@@ -359,7 +359,7 @@ impl Slot {
             kind,
             anchor,
             sp: None,
-            second: None,
+            extra: Vec::new(),
             custom: false,
             dir: PathBuf::new(),
             rejected: HashMap::new(),
@@ -414,7 +414,7 @@ impl Slot {
     /// `legacy_main` — выход VQE для типа 0 в запасной раскладке.
     fn init(&mut self, lib: &Lib, dir: &Path, legacy_main: i32, outputs: u32) -> bool {
         self.sp = None;
-        self.second = None;
+        self.extra.clear();
         self.custom = false;
         self.dir = PathBuf::new();
         if dir == Path::new(CUSTOM_DIR) && matches!(self.kind, SpotterKind::Wake) {
@@ -496,7 +496,7 @@ impl Slot {
         }
         // Оставить путь для следующего восстановления, но не кормить частично созданную модель.
         self.sp = None;
-        self.second = None;
+        self.extra.clear();
         self.dir = dir;
         false
     }
@@ -766,7 +766,7 @@ fn feed(vqe: &Vqe, frame: usize, s: &mut Slot) -> Vec<Hit> {
             error!("spotter_submit_raw_data: {e}");
             return Vec::new();
         }
-        // У двух фраз одна пауза между срабатываниями. События читаем у обеих.
+        // У всех фраз одна пауза между срабатываниями. События читаем у каждого детектора.
         drain_events(
             &mut Logged(detector, custom),
             s.kind,
@@ -776,8 +776,8 @@ fn feed(vqe: &Vqe, frame: usize, s: &mut Slot) -> Vec<Hit> {
         )
     };
     let mut hits = submit(sp);
-    if let Some(second) = &mut s.second {
-        hits.extend(submit(second));
+    for detector in &mut s.extra {
+        hits.extend(submit(detector));
     }
     hits
 }
