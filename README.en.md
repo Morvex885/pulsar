@@ -434,8 +434,8 @@ Use only trusted model files from your firmware. Up to 32 phrases can be saved. 
    `/data/pulsar/custom_wake`. Restrict write access to trusted users.
 2. In ESPHome device settings, open **Wake word · Choose phrase**.
    Choose **＋ New phrase**, type 4–18 characters (up to four Russian words) in
-   **Phrase text**, press Enter and then **Add**. To delete a saved phrase,
-   select it and press **Delete**. First reassign any assistant using that phrase.
+   **Enter new phrase**, press Enter and then **Add**. To delete a saved phrase,
+   select it and press **Delete**. Pulsar switches to the other active phrase, the first remaining phrase or, for an empty list, the stock Alisa model. If switching fails, the phrase is kept.
    Edit while idle. Pulsar creates `phrases.txt` on first use and briefly
    reconnects the voice client after changes.
 3. Choose **Wake word** and **Assistant**. For a second local phrase use **Wake word 2**

@@ -768,7 +768,7 @@ impl Server {
                 "wake_catalog",
                 key::WAKE_CATALOG,
                 if ru {
-                    "Слово Активации · Ввод фразы"
+                    "Слово Активации · Варианты фраз"
                 } else {
                     "Wake word · Choose phrase"
                 },
@@ -780,9 +780,9 @@ impl Server {
                 "wake_phrase_input",
                 key::TEXT_CUSTOM_WAKE,
                 if ru {
-                    "Слово Активации · Текст фразы"
+                    "Слово Активации · Ввод новой фразы"
                 } else {
-                    "Wake word · Phrase text"
+                    "Wake word · Enter new phrase"
                 },
                 "mdi:form-textbox",
             );

@@ -439,6 +439,7 @@ impl Controller {
         if self.phase != super::Phase::Idle
             || self.announcing
             || self.arbitrating
+            || self.deleting_wake.is_some()
             || self.wake_switch.pending()
             || name.is_empty()
             || (add && matches!(name.as_str(), "алиса" | "яндекс"))
@@ -450,6 +451,29 @@ impl Controller {
         } else {
             let active =
                 self.active_wake_word == super::CUSTOM_ID || self.st.wake_word == super::CUSTOM_ID;
+            // Keep the old phrase until the replacement spotter confirms it loaded.
+            if active {
+                let current = pulsar_audio::engine::active_phrases();
+                if current.contains(name) {
+                    let Some(words) = pulsar_audio::engine::read_phrases() else {
+                        return;
+                    };
+                    let next = current.iter().chain(&words).find(|w| *w != name).cloned();
+                    let model = if next.is_some() {
+                        super::CUSTOM_ID
+                    } else {
+                        "alisa"
+                    };
+                    if self.mic.frame() == 0 {
+                        return;
+                    }
+                    let req = self
+                        .mic
+                        .select_model(model_dir(model), next.into_iter().collect());
+                    self.deleting_wake = Some((req, name.clone()));
+                    return;
+                }
+            }
             pulsar_audio::engine::remove_phrase(name, active)
         };
         if let Some(saved) = saved {
@@ -523,6 +547,8 @@ impl Controller {
     }
 
     fn on_active_wake_words(&mut self, request: u64, id: String, second: Option<String>) {
+        // A newer explicit selection supersedes the pending deletion.
+        self.deleting_wake = None;
         let names: Vec<_> = std::iter::once(&id)
             .chain(second.iter())
             .filter_map(|s| s.strip_prefix("custom:").map(str::to_owned))
@@ -579,10 +605,28 @@ impl Controller {
                     .map(|name| super::local_word(name).id)
                     .collect()
             } else {
-                vec![id]
+                vec![id.clone()]
             },
             recovered,
         );
+        if self
+            .deleting_wake
+            .as_ref()
+            .is_some_and(|(r, _)| Some(*r) == req)
+        {
+            let (_, name) = self.deleting_wake.take().unwrap();
+            if !ok || id.is_empty() {
+                return;
+            }
+            if let Some(saved) = pulsar_audio::engine::remove_phrase(&name, id == super::CUSTOM_ID)
+            {
+                if self.wake_draft == name {
+                    self.wake_draft.clear();
+                    self.api.publish_text(TextId::CustomWakeWord, "");
+                }
+                self.api.remove_wake_word(super::local_word(saved).id);
+            }
+        }
     }
 
     fn wake_word_changed(&mut self, id: &str) {

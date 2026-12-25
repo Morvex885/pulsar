@@ -286,6 +286,7 @@ pub struct Controller {
     // Clock text / face entity states; not persisted (the clock shows the time after a
     // restart).
     wake_draft: String,
+    deleting_wake: Option<(pulsar_audio::ModelId, String)>,
     clock_text: String,
     clock_face: String,
     /// Latest release found.
@@ -760,6 +761,7 @@ impl Controller {
             last_lux_published: -1.0,
             last_lux_ms: 0,
             wake_draft: String::new(),
+            deleting_wake: None,
             clock_text: String::new(),
             clock_face: "None".into(),
             release: None,
