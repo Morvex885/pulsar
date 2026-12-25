@@ -861,5 +861,26 @@ pub fn local_phrase(name: &str) -> String {
     first.to_uppercase().chain(chars).collect()
 }
 
+/// Ключ заявки в LAN-арбитраже. Штатные модели — сам id: поле `WAKE_FIELD`
+/// в проводе ограничено 15 байтами, а `custom_wake` одинаков для всех фраз.
+/// Для пользовательской фразы берём FNV-1a 64 нормализованной строки и
+/// кладём младшие 40 бит в `cw` + 10 hex: 12 байт, детерминированно между
+/// станциями и различает две активные фразы. Пустая фраза — голый id.
+pub fn arbiter_key(active: &str, phrase: &str) -> String {
+    if active != "custom_wake" {
+        return active.to_owned();
+    }
+    let normalized = phrase.trim().to_lowercase();
+    if normalized.is_empty() {
+        return active.to_owned();
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in normalized.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("cw{:010x}", hash & 0xffff_ffff_ffff)
+}
+
 #[cfg(test)]
 mod tests;

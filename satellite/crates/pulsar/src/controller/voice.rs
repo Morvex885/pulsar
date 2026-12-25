@@ -436,6 +436,8 @@ impl Controller {
         info!("{}", messages::wake_detected(language(), phrase, level_db));
         let custom =
             (self.active_wake_word == super::CUSTOM_ID).then(|| logic::local_phrase(phrase));
+        // До подмены фразы: заявкам нужен ключ именно услышанной фразы.
+        let arbiter_key = logic::arbiter_key(&self.active_wake_word, phrase);
         let phrase = custom.as_deref().unwrap_or_default();
         self.assist_words_until_ms = now_ms() + COMMAND_AFTER_WAKE_MS;
         if self.timer_ringing {
@@ -443,8 +445,7 @@ impl Controller {
             // turn so that its neighbours do not start a dialog.
             self.cancel_arbitration();
             if self.arbitration_on() {
-                self.arbiter
-                    .claim(&self.active_wake_word, level_db, true, false);
+                self.arbiter.claim(&arbiter_key, level_db, true, false);
             }
             return self.stop_timer_ring();
         }
@@ -483,11 +484,9 @@ impl Controller {
         self.arb_level = level_db;
         self.arb_claim = Some(if voice {
             let busy = self.phase == Phase::Speaking || self.announcing;
-            self.arbiter
-                .claim(&self.active_wake_word, level_db, busy, true)
+            self.arbiter.claim(&arbiter_key, level_db, busy, true)
         } else {
-            self.arbiter
-                .claim_bluetooth(&self.active_wake_word, level_db)
+            self.arbiter.claim_bluetooth(&arbiter_key, level_db)
         });
     }
 

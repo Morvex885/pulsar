@@ -66,14 +66,18 @@ fn remove_in(dir: &Path, input: &str, in_use: bool) -> Option<String> {
     if in_use && selected(dir)?.contains(&name) {
         return None;
     }
-    if !in_use && read_list(dir.join(ACTIVE)).is_some_and(|names| names.contains(&name)) {
-        std::fs::remove_file(dir.join(ACTIVE)).ok()?;
-    }
+    // Каталог пишем первым: при отказе записи прежний выбор в `active.txt` остаётся
+    // согласованным со списком. `active.txt` убираем только после успешной записи.
+    let drop_active =
+        !in_use && read_list(dir.join(ACTIVE)).is_some_and(|names| names.contains(&name));
     words.remove(index);
     if words.is_empty() {
         std::fs::remove_file(dir.join(PHRASES)).ok()?;
     } else {
         save(dir, PHRASES, &words)?;
+    }
+    if drop_active {
+        std::fs::remove_file(dir.join(ACTIVE)).ok()?;
     }
     Some(name)
 }
@@ -99,24 +103,49 @@ fn add_phrase_in(dir: &Path, input: &str) -> Option<String> {
     save(dir, PHRASES, &words)?;
     Some(word)
 }
-
 fn save(dir: &Path, file: &str, words: &[String]) -> Option<()> {
+    save_file(dir, file, words, true)
+}
+
+/// Атомарная запись через временный файл с `create_new`: при совпадении имени
+/// (остаток от прерванной записи или повтор PID) берём следующее имя, а не
+/// пропускаем сохранение. `sync` — `sync_all` файла; без него атомарность
+/// сохраняет только `rename`, а запись каталога для `fsync` откладывается.
+fn save_file(dir: &Path, file: &str, words: &[String], sync: bool) -> Option<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let tmp = dir.join(format!(".{file}.{}", std::process::id()));
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .ok()?;
-    let result = writeln!(out, "{}", words.join("\n"))
-        .and_then(|_| out.sync_all())
-        .and_then(|_| std::fs::rename(&tmp, dir.join(file)));
-    if result.is_err() {
-        let _ = std::fs::remove_file(tmp);
+    for attempt in 0..32 {
+        let tmp = dir.join(format!(".{file}.{}.{}", std::process::id(), attempt));
+        let mut out = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Ok(out) => out,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        };
+        let result = writeln!(out, "{}", words.join("\n"))
+            .and_then(|_| if sync { out.sync_all() } else { Ok(()) })
+            .and_then(|_| std::fs::rename(&tmp, dir.join(file)));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return result.ok();
     }
-    result.ok()
+    None
+}
+
+/// `fsync` каталога в отдельном потоке: `rename` уже завершён, а блокирующая
+/// запись не должна задерживать следующий аудиочанк в потоке обработки.
+fn fsync_dir_later(dir: &Path) {
+    let dir = dir.to_owned();
+    let _ = std::thread::spawn(move || {
+        if let Ok(f) = std::fs::File::open(&dir) {
+            let _ = f.sync_all();
+        }
+    });
 }
 
 pub(super) fn phrases(dir: &Path) -> Option<Vec<String>> {
@@ -185,11 +214,15 @@ impl Engine {
         let mut next = Slot::new(SpotterKind::Wake, self.wake.anchor);
         next.rejected = std::mem::take(&mut self.wake.rejected);
         if !next.load_custom(&self.lib, dir, self.outputs, names)
-            || save(dir, ACTIVE, &next.custom_names).is_none()
+            // Вызывается из потока обработки микрофона: без `sync_all`, иначе
+            // fsync задерживает следующий чанк. `rename` атомарен, `fsync`
+            // каталога уходит в отдельный поток после подмены детекторов.
+            || save_file(dir, ACTIVE, &next.custom_names, false).is_none()
         {
             self.wake.rejected = next.rejected;
             return false;
         }
+        fsync_dir_later(dir);
         self.wake = next;
         true
     }
@@ -363,6 +396,37 @@ mod tests {
         assert_eq!(add_phrase_in(&dir, "фразажж"), None);
         assert_eq!(add_phrase_in(&dir, "фразааа"), Some("фразааа".into()));
         assert_eq!(phrases(&dir).unwrap().len(), MAX_PHRASES);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn remove_drops_active_only_after_catalog_save() {
+        let dir = std::env::temp_dir().join(format!("pulsar-remove-active-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        add_phrase_in(&dir, "тайлер").unwrap();
+        add_phrase_in(&dir, "тянка").unwrap();
+        save(&dir, ACTIVE, &["тайлер".into(), "тянка".into()]).unwrap();
+        assert_eq!(remove_in(&dir, "тайлер", false).as_deref(), Some("тайлер"));
+        // Каталог записан без удалённой фразы, а `active.txt` убран: выбор
+        // откатывается к первой оставшейся фразе, а не к удалённой паре.
+        assert!(!dir.join(ACTIVE).exists());
+        assert_eq!(selected(&dir).unwrap(), ["тянка"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn stale_tmp_file_retries_next_attempt() {
+        let dir = std::env::temp_dir().join(format!("pulsar-stale-tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Остаток прерванной записи с той же попыткой: сохранение должно
+        // взять следующее имя, а не пропускаться.
+        std::fs::write(
+            dir.join(format!(".{PHRASES}.{}.0", std::process::id())),
+            "stale",
+        )
+        .unwrap();
+        assert_eq!(add_phrase_in(&dir, "салют"), Some("салют".into()));
+        assert_eq!(phrases(&dir).unwrap(), ["салют"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

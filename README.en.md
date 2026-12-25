@@ -432,17 +432,20 @@ Use only trusted model files from your firmware. Up to 32 phrases can be saved. 
 1. Place `flags.txt`, `background.ckwsbg`, `ctc_head_fp32.tflite`, `lexicon.txt`,
    `model.tflite`, `text_embedder_fp32.tflite` and `words.txt` in
    `/data/pulsar/custom_wake`. Restrict write access to trusted users.
+   Restart Pulsar after copying: the files are read when the detector loads.
+   Custom phrases have no pre-trigger preroll: pause after the phrase, and
+   **Command start offset** does not apply to them.
 2. In ESPHome device settings, open **Wake word · Choose phrase**.
    Choose **＋ New phrase**, type 4–18 characters (up to four Russian words) in
    **Enter new phrase**, press Enter and then **Add**. To delete a saved phrase,
-   select it and press **Delete**. Pulsar switches to the other active phrase, the first remaining phrase or, for an empty list, the stock Alisa model. If switching fails, the phrase is kept.
-   Edit while idle. Pulsar creates `phrases.txt` on first use and briefly
+   select it and press **Delete**. Pulsar switches to the other active phrase, the first remaining phrase or, for an empty list, the stock Alisa model. If switching fails, the phrase is kept. Before deleting an active phrase, first change its assistant binding in HA to another phrase or a stock model. The names «алиса» and «яндекс» are reserved: adding them is rejected, and older saved entries display as “Алиса (custom)” and “Яндекс (custom)”. Edit while idle. Pulsar creates `phrases.txt` on first use and briefly
    reconnects the voice client after changes.
 3. Choose **Wake word** and **Assistant**. For a second local phrase use **Wake word 2**
    and **Assistant 2**. Select distinct phrases. Home Assistant owns these bindings.
    Pulsar stores the selected detectors in `active.txt`. A stock model runs alone.
    On migration from `custom_wake`, reselect the phrases in HA. Until then only
-   the first saved phrase is active if no selection file exists.
+   the first saved phrase is active if no selection file exists — and only when
+   the custom model loads; a stock model is unaffected.
 
 To roll back, select a stock wake word **before** removing the directory.
 If the local detector fails to load at startup, Pulsar tries the firmware models.

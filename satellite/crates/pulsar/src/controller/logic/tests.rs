@@ -1143,3 +1143,24 @@ fn startup_fallback_only_for_local_detector() {
         );
     }
 }
+
+#[test]
+fn arbiter_key_distinguishes_custom_phrases() {
+    // Штатные модели — сам id, фраза не имеет значения.
+    assert_eq!(arbiter_key("alisa", "Алиса"), "alisa");
+    assert_eq!(arbiter_key("yandex", ""), "yandex");
+    // Пустая/пробельная фраза — голый id.
+    assert_eq!(arbiter_key("custom_wake", ""), "custom_wake");
+    assert_eq!(arbiter_key("custom_wake", "  "), "custom_wake");
+    // Две активные фразы различаются, регистр и пробелы не меняют ключ.
+    let tyler = arbiter_key("custom_wake", "тайлер");
+    let tyler_upper = arbiter_key("custom_wake", "  ТАЙЛЕР ");
+    let tyanka = arbiter_key("custom_wake", "тянка");
+    assert_eq!(tyler, tyler_upper);
+    assert_ne!(tyler, tyanka);
+    // Ключ помещается в WAKE_FIELD (15 байт) и не содержит пробелов.
+    for key in [tyler, tyanka] {
+        assert!(key.len() <= 15, "{key}");
+        assert!(!key.contains(char::is_whitespace), "{key}");
+    }
+}
