@@ -354,6 +354,13 @@ async fn run(m: &'static Model, a: Args) -> std::io::Result<bool> {
             write!(f, "{}", msg::audio_note(lang, frame))
         }
     });
+    let avg = |total: u64, calls: u64| {
+        if calls > 0 {
+            total as f64 / calls as f64
+        } else {
+            0.0
+        }
+    };
     out!(
         "{}",
         msg::done(
@@ -369,7 +376,10 @@ async fn run(m: &'static Model, a: Args) -> std::io::Result<bool> {
             wakes,
             commands,
             s.captured_frames,
-            s.dropped_frames
+            s.dropped_frames,
+            avg(s.vqe_us_total, s.vqe_calls),
+            avg(s.spotter_us_total, s.spotter_calls),
+            avg(s.command_spotter_us_total, s.command_spotter_calls),
         )
     );
     // Rates from the first second that had chunks (the capture start is not counted).

@@ -16,7 +16,7 @@ use std::sync::atomic::{
 };
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::messages as msg;
 use log::{error, info, warn};
@@ -114,6 +114,18 @@ pub struct FrontendStats {
     pub fifo_frames: u64,
     /// Frames dropped because processing fell more than 1 s behind.
     pub dropped_frames: u64,
+    /// Cumulative microseconds spent in `Engine::process` (VQE).
+    pub vqe_us_total: u64,
+    /// Cumulative microseconds spent in `Engine::feed_wake` (wake spotter).
+    pub spotter_us_total: u64,
+    /// Cumulative microseconds spent in `Engine::feed_command`.
+    pub command_spotter_us_total: u64,
+    /// Number of timed `Engine::process` calls.
+    pub vqe_calls: u64,
+    /// Number of timed `Engine::feed_wake` calls.
+    pub spotter_calls: u64,
+    /// Number of timed `Engine::feed_command` calls.
+    pub command_spotter_calls: u64,
 }
 
 /// Controls of the front-end. Clones share it; the threads stop when the last one is dropped.
@@ -234,6 +246,12 @@ impl FrontendHandle {
             chunks: s.chunks.load(Relaxed),
             fifo_frames: s.fifo_frames.load(Relaxed),
             dropped_frames: s.dropped_frames.load(Relaxed),
+            vqe_us_total: s.vqe_us_total.load(Relaxed),
+            spotter_us_total: s.spotter_us_total.load(Relaxed),
+            command_spotter_us_total: s.command_spotter_us_total.load(Relaxed),
+            vqe_calls: s.vqe_calls.load(Relaxed),
+            spotter_calls: s.spotter_calls.load(Relaxed),
+            command_spotter_calls: s.command_spotter_calls.load(Relaxed),
         }
     }
 
@@ -285,6 +303,12 @@ struct Shared {
     chunks: AtomicU64,
     fifo_frames: AtomicU64,
     dropped_frames: AtomicU64,
+    vqe_us_total: AtomicU64,
+    spotter_us_total: AtomicU64,
+    command_spotter_us_total: AtomicU64,
+    vqe_calls: AtomicU64,
+    spotter_calls: AtomicU64,
+    command_spotter_calls: AtomicU64,
 }
 
 impl Shared {
@@ -302,6 +326,12 @@ impl Shared {
             music: AtomicBool::new(false),
             pending_model: Mutex::new(None),
             next_model: AtomicU64::new(1),
+            vqe_us_total: AtomicU64::new(0),
+            spotter_us_total: AtomicU64::new(0),
+            command_spotter_us_total: AtomicU64::new(0),
+            vqe_calls: AtomicU64::new(0),
+            spotter_calls: AtomicU64::new(0),
+            command_spotter_calls: AtomicU64::new(0),
             tap_on: AtomicBool::new(false),
             tap: Mutex::new(None),
             captured_frames: AtomicU64::new(0),
@@ -1018,7 +1048,14 @@ fn processing(
         if !voice_on {
             mics.fill(0.0);
         }
-        if !eng.process(&mics, &spk) {
+        let vqe_started = Instant::now();
+        let ok = eng.process(&mics, &spk);
+        shared.vqe_us_total.fetch_add(
+            u64::try_from(vqe_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            Relaxed,
+        );
+        shared.vqe_calls.fetch_add(1, Relaxed);
+        if !ok {
             ring.clear();
             continue;
         }
@@ -1063,7 +1100,13 @@ fn processing(
             None => ring.clear(),
         }
 
+        let spotter_started = Instant::now();
         let hits = eng.feed_wake();
+        shared.spotter_us_total.fetch_add(
+            u64::try_from(spotter_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            Relaxed,
+        );
+        shared.spotter_calls.fetch_add(1, Relaxed);
         if !hits.is_empty() {
             let level_db = wake_level_db(&level_hist.values);
             let speech_end = level_hist.speech_end_ms();
@@ -1093,7 +1136,14 @@ fn processing(
             }
         }
         if shared.commands.load(Relaxed) {
-            for word in eng.feed_command() {
+            let command_started = Instant::now();
+            let words = eng.feed_command();
+            shared.command_spotter_us_total.fetch_add(
+                u64::try_from(command_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                Relaxed,
+            );
+            shared.command_spotter_calls.fetch_add(1, Relaxed);
+            for word in words {
                 let _ = tx.send(FrontendEvent::Command { epoch, word });
             }
         }
