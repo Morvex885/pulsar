@@ -68,8 +68,8 @@ pub(super) mod key {
     pub const TEXT_SPEAKER: u32 = 54;
     /// Text «Custom wake word» (custom_wake): одно слово за раз, до 18 символов.
     pub const TEXT_CUSTOM_WAKE: u32 = 67;
-    pub const ADD_WAKE: u32 = 68;
-    pub const DELETE_WAKE: u32 = 69;
+    pub const ADD_WAKE: u32 = 70;
+    pub const DELETE_WAKE: u32 = 71;
     pub const WAKE_CATALOG: u32 = 66;
 }
 
@@ -768,9 +768,9 @@ impl Server {
                 "wake_catalog",
                 key::WAKE_CATALOG,
                 if ru {
-                    "Слово Активации · 1. Ввод фразы"
+                    "Слово Активации · Ввод фразы"
                 } else {
-                    "Wake word · 1. Choose phrase"
+                    "Wake word · Choose phrase"
                 },
                 "mdi:format-list-bulleted",
                 &choices,
@@ -780,9 +780,9 @@ impl Server {
                 "wake_phrase_input",
                 key::TEXT_CUSTOM_WAKE,
                 if ru {
-                    "Слово Активации · 2. Текст фразы"
+                    "Слово Активации · Текст фразы"
                 } else {
-                    "Wake word · 2. Phrase text"
+                    "Wake word · Phrase text"
                 },
                 "mdi:form-textbox",
             );
@@ -791,12 +791,12 @@ impl Server {
             out.push((
                 msg::LIST_BUTTON,
                 setting(
-                    "wake_phrase_add",
+                    "wake_add_phrase",
                     key::ADD_WAKE,
                     if ru {
-                        "Слово Активации · 3. Добавить"
+                        "Слово Активации · Добавить"
                     } else {
-                        "Wake word · 3. Add"
+                        "Wake word · Add"
                     },
                     "mdi:plus-circle-outline",
                 ),
@@ -804,12 +804,12 @@ impl Server {
             out.push((
                 msg::LIST_BUTTON,
                 setting(
-                    "wake_phrase_delete",
+                    "wake_delete_phrase",
                     key::DELETE_WAKE,
                     if ru {
-                        "Слово Активации · 4. Удалить"
+                        "Слово Активации · Удалить"
                     } else {
-                        "Wake word · 4. Delete"
+                        "Wake word · Delete"
                     },
                     "mdi:delete-outline",
                 ),

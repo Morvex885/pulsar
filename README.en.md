@@ -432,10 +432,10 @@ Use only trusted model files from your firmware. Up to 32 phrases can be saved. 
 1. Place `flags.txt`, `background.ckwsbg`, `ctc_head_fp32.tflite`, `lexicon.txt`,
    `model.tflite`, `text_embedder_fp32.tflite` and `words.txt` in
    `/data/pulsar/custom_wake`. Restrict write access to trusted users.
-2. In ESPHome device settings, open **Wake word · 1. Choose phrase**.
+2. In ESPHome device settings, open **Wake word · Choose phrase**.
    Choose **＋ New phrase**, type 4–18 characters (up to four Russian words) in
-   **2. Phrase text**, press Enter and then **3. Add**. To delete a saved phrase,
-   select it and press **4. Delete**. First reassign any assistant using that phrase.
+   **Phrase text**, press Enter and then **Add**. To delete a saved phrase,
+   select it and press **Delete**. First reassign any assistant using that phrase.
    Edit while idle. Pulsar creates `phrases.txt` on first use and briefly
    reconnects the voice client after changes.
 3. Choose **Wake word** and **Assistant**. For a second local phrase use **Wake word 2**
