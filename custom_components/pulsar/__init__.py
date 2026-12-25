@@ -49,7 +49,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if action != "personal_like":
             return await speakers.sentence(request, action, language)
         liked = await music.ratings.personal(request)
-        key = "unknown" if liked is None else "done" if liked else "failed"
+        key = "done" if liked else "failed"
         return PACKS[language].SPEAKER_REPLIES[f"personal_like_{key}"]
 
     phrases = {

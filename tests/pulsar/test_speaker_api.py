@@ -161,6 +161,27 @@ async def test_current_checks_actual_microphone_and_unique_registry_binding(hass
     assert client.execute_service.await_count == 2
 
 
+async def test_like_accepts_unknown_voice_only_for_active_turn(hass, station):
+    client, context = station.runtime.client, station.context
+    args = hass, station.entity.entity_id, station.device.id, context
+    client.execute_service.return_value = _response(**_known(context.id, None, None))
+    assert await speaker_api.current_profile(*args, require_active=True) is None
+    client.execute_service.return_value = _response(**_known(Context().id, None, None))
+    with pytest.raises(speaker_api.SpeakerError):
+        await speaker_api.current_profile(*args, require_active=True)
+    client.execute_service.return_value = ExecuteServiceResponse(success=False, error_message="unavailable")
+    assert await speaker_api.current_profile(*args, require_active=True) is None
+    client.execute_service.side_effect = TimeoutError
+    with pytest.raises(speaker_api.SpeakerError, match="unavailable"):
+        await speaker_api.current_profile(*args, require_active=True)
+    hass.config_entries.async_update_entry(station.entry, data={"noise_psk": None})
+    client.noise_psk = None
+    assert await speaker_api.current_profile(*args, require_active=True) is None
+    hass.states.async_set(station.entity.entity_id, "idle", context=context)
+    with pytest.raises(speaker_api.SpeakerError):
+        await speaker_api.current_profile(*args, require_active=True)
+
+
 @pytest.mark.parametrize("answer", [
     "wrong_context", "bad_id", "bool_seq", "unknown", "timeout", "no_revision", "bool_revision",
 ])

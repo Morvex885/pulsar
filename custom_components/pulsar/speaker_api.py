@@ -232,6 +232,9 @@ async def request(runtime, op: str, **fields) -> dict:
     if response is None:
         raise SpeakerError("unavailable")
     if not response.success:
+        # У current явный отказ станции означает отсутствие движка, в отличие от тайм-аута RPC.
+        if op == "current" and response.error_message == "unavailable":
+            raise SpeakerError("unsupported")
         raise SpeakerError(response.error_message if response.error_message in _ERRORS else "invalid")
     try:
         if len(response.response_data) <= _MAX_PAYLOAD:
@@ -272,7 +275,7 @@ def matches_turn(hass: HomeAssistant, state, device_id: str, context: Context) -
     return found
 
 
-def _active_station(
+def active_station(
     hass: HomeAssistant, satellite_id: str | None, device_id: str | None, context: Context,
 ) -> dict | None:
     registry = er.async_get(hass)
@@ -299,18 +302,29 @@ def _active_station(
 
 async def current_profile(
     hass: HomeAssistant, satellite_id: str | None, device_id: str | None, context: Context | None,
+    *, require_active: bool = False,
 ) -> dict | None:
-    """Подтверждённый профиль только для данного хода Assist."""
-    if context is None or (station := _active_station(hass, satellite_id, device_id, context)) is None:
+    """Для лайка отсутствие профиля разрешает запись, а устаревшая реплика — нет."""
+    if context is None or (station := active_station(hass, satellite_id, device_id, context)) is None:
+        if require_active:
+            raise SpeakerError("stale")
         return None
     runtime = station["runtime"]
     # Не уступать event loop между проверкой контекста и отправкой кадра.
     try:
         answer = await request(runtime, "current", context=context.id)
-    except SpeakerError:
-        return None
-    current = _active_station(hass, station["satellite_id"], device_id, context)
+    except SpeakerError as err:
+        if not require_active:
+            return None
+        if err.code not in {"encryption_required", "unsupported"}:
+            raise
+        answer = None
+    current = active_station(hass, station["satellite_id"], device_id, context)
     if current is None or current["runtime"] is not runtime:
+        if require_active:
+            raise SpeakerError("stale")
+        return None
+    if answer is None:
         return None
     profile_id, name, seq = answer.get("profile_id"), answer.get("name"), answer.get("seq")
     if (
@@ -320,4 +334,9 @@ async def current_profile(
         and isinstance(name, str) and 0 < len(name.strip()) <= 32
     ):
         return {key: answer[key] for key in ("context", "seq", "profile_id", "name", "revision")}
+    if require_active and not (
+        answer.get("context") == context.id and _integer(seq, 1)
+        and all(key in answer and answer[key] is None for key in ("profile_id", "name", "revision"))
+    ):
+        raise SpeakerError("invalid")
     return None
