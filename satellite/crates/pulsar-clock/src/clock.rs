@@ -51,6 +51,7 @@ use tokio::sync::mpsc;
 use crate::clock_fx::{self, Anim, Frame, clamp};
 use crate::font::{self, Cell, DIGITS, Glyphs};
 use crate::messages as msg;
+use crate::midi_clock_faces;
 use crate::sys::{self, Wall};
 
 const SEGS: usize = 7; // a..g
@@ -191,6 +192,7 @@ impl Default for Range {
 #[derive(Debug)]
 struct Layers {
     enabled: bool,
+    midi_profile: bool,
     /// Monotonic ms of a running countdown; 0 = none.
     timer_end: i64,
     /// ms left of a paused countdown; 0 = none.
@@ -238,6 +240,7 @@ impl Layers {
     fn new() -> Self {
         Self {
             enabled: true,
+            midi_profile: false,
             timer_end: 0,
             timer_paused: 0,
             flash_until: 0,
@@ -435,6 +438,14 @@ impl Layers {
         self.mus_in_ms = now;
     }
 
+    fn render_anim(&self, a: Anim, t: i64) -> Frame {
+        if self.midi_profile {
+            midi_clock_faces::render(a, t)
+        } else {
+            clock_fx::render(a, t)
+        }
+    }
+
     /// The frame to show at `now` and the ms to its next change before the tick (0 = none).
     /// `wall` is only asked when the time is shown.
     fn compose(&mut self, now: i64, wall: impl FnOnce() -> Wall) -> (Frame, i64) {
@@ -484,7 +495,7 @@ impl Layers {
         let frame_step = |t0: i64| FX_FRAME_MS - (now - t0) % FX_FRAME_MS;
         if let Some(v) = self.voice {
             (
-                clock_fx::render(v, now - self.voice_t0),
+                self.render_anim(v, now - self.voice_t0),
                 frame_step(self.voice_t0),
             )
         } else if self.updating {
@@ -493,7 +504,7 @@ impl Layers {
         } else if let Some(s) = self.shot {
             let end = self.shot_t0 + clock_fx::duration_ms(s);
             let next = frame_step(self.shot_t0).min(end - now).max(1);
-            (clock_fx::render(s, now - self.shot_t0), next)
+            (self.render_anim(s, now - self.shot_t0), next)
         } else if self.timer_end != 0 || self.timer_paused != 0 {
             let left_ms = if self.timer_end != 0 {
                 self.timer_end - now
@@ -528,7 +539,13 @@ impl Layers {
                 let left = self.overlay_until - now;
                 next = if step != 0 { next.min(left) } else { left }.max(1);
             }
-            (glyph_frame(g, colon), next)
+            let frame = match c {
+                Content::Face { face, since } if self.midi_profile => {
+                    midi_clock_faces::face(*face, now - *since)
+                }
+                _ => glyph_frame(g, colon),
+            };
+            (frame, next)
         } else if self.viz && (now - self.viz_t0) % VIZ_CYCLE_MS < VIZ_CYCLE_MS - VIZ_TIME_MS {
             let k = (-((now - self.mus_drawn_ms) as f32) / MUSIC_RELEASE_MS).exp();
             for (shown, &input) in self.mus_shown.iter_mut().zip(&self.mus_in) {
@@ -557,6 +574,9 @@ struct Leds {
     seg: [[Option<File>; SEGS]; DIGITS],
     colon: Vec<File>,
     center: Option<File>,
+    midi_extra: [Option<File>; 14],
+    midi_extra_last: [i32; 14],
+    midi_profile: bool,
     current: Vec<File>,
     chip_current: bool,
     seg_last: [[i32; SEGS]; DIGITS],
@@ -621,6 +641,13 @@ impl Leds {
                 write_int(&f, 0);
             }
         }
+        let mut midi_extra: [Option<File>; 14] = std::array::from_fn(|_| None);
+        let mut midi_profile = false;
+        if model.codename == "cucumber" && found == total && colon.len() == 2 {
+            midi_extra =
+                std::array::from_fn(|i| Self::open_led(model, midi_clock_faces::EXTRA_NAMES[i]));
+            midi_profile = midi_extra.iter().all(Option::is_some);
+        }
         let mut center = None;
         if !model.clock_center.is_empty() {
             center = Self::open_led(model, model.clock_center);
@@ -663,6 +690,9 @@ impl Leds {
             seg,
             colon,
             center,
+            midi_extra,
+            midi_extra_last: [-1; 14],
+            midi_profile,
             current,
             chip_current: model.clock_chip_current,
             seg_last: [[-1; SEGS]; DIGITS],
@@ -677,6 +707,7 @@ impl Leds {
         self.seg_last = [[-1; SEGS]; DIGITS];
         self.colon_last = -1;
         self.center_last = -1;
+        self.midi_extra_last = [-1; 14];
     }
 
     fn scaled(&self, v: u8) -> i32 {
@@ -711,6 +742,18 @@ impl Leds {
             && write_int(file, x)
         {
             self.center_last = x;
+        }
+        // Нулевые значения в кадрах часов, текста и таймера гасят сегменты предыдущей эмоции.
+        if self.midi_profile {
+            for i in 0..self.midi_extra.len() {
+                let v = self.scaled(f.midi_extra[i]);
+                if self.midi_extra_last[i] != v
+                    && let Some(file) = &self.midi_extra[i]
+                    && write_int(file, v)
+                {
+                    self.midi_extra_last[i] = v;
+                }
+            }
         }
     }
 
@@ -910,8 +953,10 @@ pub fn spawn(model: &'static Model) -> ClockHandle {
         }
         return ClockHandle { tx: None };
     };
+    let mut layers = Layers::new();
+    layers.midi_profile = leds.midi_profile;
     let mut clock = Clock {
-        layers: Layers::new(),
+        layers,
         leds,
         user_bri: 1.0,
         lux: -1.0,
@@ -1058,3 +1103,39 @@ impl ClockHandle {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod midi_profile_layer_tests {
+    use super::*;
+    fn wall() -> Wall {
+        Wall {
+            hour: 12,
+            min: 34,
+            first_half: true,
+        }
+    }
+    #[test]
+    fn face_display_expires_without_aux_leak_into_clock_or_text() {
+        let mut l = Layers::new();
+        l.midi_profile = true;
+        l.show_temporary_face(0, 2, 100);
+        let (f, _) = l.compose(101, wall);
+        assert!(f.midi_extra.contains(&255));
+        assert_eq!(l.compose(2100, wall).0.midi_extra, [0; 14]);
+        l.set_face(0, 2200);
+        l.set_text("1234", 2300);
+        assert_eq!(l.compose(2300, wall).0.midi_extra, [0; 14]);
+    }
+    #[test]
+    fn default_profile_unchanged_and_disabled_display_clears_aux() {
+        let mut l = Layers::new();
+        l.set_face(0, 100);
+        assert_eq!(
+            l.compose(100, wall).0,
+            glyph_frame(font::face_glyphs(0, 0), false)
+        );
+        l.midi_profile = true;
+        l.enabled = false;
+        assert_eq!(l.compose(200, wall).0, Frame::default());
+    }
+}
