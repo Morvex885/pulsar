@@ -177,7 +177,7 @@ class Ratings:
             self.busy = False
 
     async def personal(self, user_input: ConversationInput) -> bool | None:
-        """Лайк своим голосом не использует владельца музыкальной очереди."""
+        """Без распознанного голоса или личной привязки действует обычный «Лайк»."""
         if not self.music.current() or not self.music.options.get("like"):
             return False
         satellite, device, context = (
@@ -193,22 +193,26 @@ class Ratings:
         self.busy = True
         self.until = monotonic() + DEDUP_SECONDS
         try:
-            profile = await current_profile(self.hass, satellite, device, context)
-            speakers = self.entry.runtime_data.get("speakers")
-            if (
-                not profile or not (profile_id := profile.get("profile_id"))
-                or not speakers or not speakers.allows(profile_id, device, satellite)
-            ):
-                return None
             if not playback:
                 return False
+            try:
+                profile = await current_profile(self.hass, satellite, device, context, require_active=True)
+            except SpeakerError:
+                return False
+            if not self.music.current():
+                return False
+            speakers = self.entry.runtime_data["speakers"]
+            if profile and not speakers.allows(profile["profile_id"], device, satellite):
+                return None
+            # Выбираем маршрут до первого запроса к MA. При ошибке не пробуем другой аккаунт.
+            personal = profile is not None and not speakers.tokens.unlinked(profile["profile_id"])
             liked = False
             with suppress(HomeAssistantError, TimeoutError):
                 async with asyncio.timeout(10):
                     if await self.can_control(target, context):
                         liked = await self.favorite(
                             stations, target, None, playback, context,
-                            profile_id=profile_id, speaker_device=device,
+                            voice=profile, personal=personal, speaker_device=device,
                         )
             if target in self.music.rating_stations():
                 await self.result(target, liked, context)
@@ -293,7 +297,9 @@ class Ratings:
             None,
         )
 
-    async def favorite(self, stations, target, binding, playback, context, *, profile_id=None, speaker_device=None):
+    async def favorite(
+        self, stations, target, binding, playback, context, *, voice=None, personal=False, speaker_device=None,
+    ):
         from music_assistant_client.exceptions import MusicAssistantClientException
         from music_assistant_models.errors import MusicAssistantError
 
@@ -331,6 +337,14 @@ class Ratings:
         tokens = speakers.tokens if speakers is not None else None
 
         def fresh():
+            if voice is not None:
+                key = voice["profile_id"]
+                if (
+                    not speakers.allows(key, speaker_device, target.satellite_id)
+                    or speakers.profiles[key]["revision"] != voice["revision"]
+                    or (not personal and not tokens.unlinked(key))
+                ):
+                    return False
             if (
                 not self.music.current()
                 or not still_playing(initial[2])
@@ -348,8 +362,6 @@ class Ratings:
         def account_for(profile_id):
             if tokens is None or (profile := speakers.profiles.get(profile_id)) is None:
                 return None
-            if spoken and not speakers.allows(profile_id, speaker_device, target.satellite_id):
-                return None
             return tokens.for_profile(profile_id, profile["music"], server, mass)
 
         # Соседи могут играть только одну и ту же групповую очередь. Ведущего
@@ -360,6 +372,8 @@ class Ratings:
             checks.append(target)
 
         async def recheck():
+            if binding is None and not await self.can_control(target, context):
+                return False
             for row in checks:
                 queue = await self.music.queue(row.player, context)
                 if initial != self.queue_identity(row, queue) or self.queue_uri(queue) != uri:
@@ -388,23 +402,24 @@ class Ratings:
             return await recheck() and await owner() == userid and fresh()
 
         try:
-            spoken = profile_id is not None
             personal_write = supports_personal(mass)
             info = getattr(mass, "server_info", None)
             # В 2.11.0rc13 уже можно читать userid, но личная запись разрешена
             # только на стабильной версии.
             if info is None or info.schema_version < QUEUE_USERID_SCHEMA:
-                if spoken or personal_write or (tokens is not None and tokens.has_for_server(server)):
+                if personal or personal_write or (tokens is not None and tokens.has_for_server(server)):
                     return False
                 if not await recheck():
                     return False
                 await mass.music.add_item_to_favorites(uri)
                 return True
 
-            if spoken and not personal_write:
-                return False
             userid = await owner()
-            if not spoken:
+            if personal:
+                if not personal_write:
+                    return False
+                profile_id = voice["profile_id"]
+            else:
                 ha_user = await mass.auth.get_current_user() if userid is not None else None
                 if userid is None or userid == ha_user.user_id:
                     if not await recheck_owner(userid):
@@ -417,16 +432,12 @@ class Ratings:
                 ):
                     return False
             account = account_for(profile_id)
-            if account is None or not fresh() or (not spoken and account.user_id != userid):
+            if account is None or not fresh() or (not personal and account.user_id != userid):
                 return False
 
             # Кнопка favorite_now_playing выбрала бы трек заново уже на сервере MA.
             async with tokens.verified_client(account) as client:
-                if (
-                    (spoken and not await self.can_control(target, context))
-                    or not await recheck_owner(userid)
-                    or account_for(profile_id) is not account
-                ):
+                if not await recheck_owner(userid) or account_for(profile_id) is not account:
                     return False
                 await client.music.add_item_to_favorites(uri)
         except (MusicAssistantClientException, MusicAssistantError, OSError, SpeakerError):

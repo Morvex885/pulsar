@@ -101,7 +101,7 @@ async def rig(hass, monkeypatch):
     tokens = SpeakerTokens(hass)
     await tokens.load()
     profiles = {
-        name: {"music": {"server": server.entry_id, "username": name}}
+        name: {"music": {"server": server.entry_id, "username": name}, "revision": 1}
         for name in ("eva", "dan")
     }
     registry = SimpleNamespace(tokens=tokens, profiles=profiles, allows=lambda key, device, sat: device == "device")
@@ -348,11 +348,11 @@ async def test_spoken_like_uses_speaker_not_queue_owner(rig, monkeypatch):
     await rig.bind("eva")
     await rig.bind("dan")
     rig.active["queue"] = queue(owner="eva-uid")
-    resolve = AsyncMock(return_value={"profile_id": "dan"})
+    resolve = AsyncMock(return_value={"profile_id": "dan", "revision": 1})
     monkeypatch.setattr(ratings, "current_profile", resolve)
     assert await rig.rater.personal(rig.conversation) is True
     resolve.assert_awaited_once_with(
-        rig.rater.hass, SATELLITE, "device", rig.conversation.context,
+        rig.rater.hass, SATELLITE, "device", rig.conversation.context, require_active=True,
     )
     assert rig.writes == [("dan-uid", URI)]
 
@@ -360,7 +360,7 @@ async def test_spoken_like_uses_speaker_not_queue_owner(rig, monkeypatch):
 async def test_revoked_voice_is_unknown_for_personal_like(rig, monkeypatch):
     await rig.bind("dan")
     rig.rater.entry.runtime_data["speakers"].allows = lambda *_: False
-    monkeypatch.setattr(ratings, "current_profile", AsyncMock(return_value={"profile_id": "dan"}))
+    monkeypatch.setattr(ratings, "current_profile", AsyncMock(return_value={"profile_id": "dan", "revision": 1}))
     assert await rig.rater.personal(rig.conversation) is None
     assert not rig.writes
 
@@ -368,7 +368,7 @@ async def test_revoked_voice_is_unknown_for_personal_like(rig, monkeypatch):
 async def test_spoken_like_loses_access_if_sharing_revoked_during_auth(rig, monkeypatch):
     await rig.bind("dan")
     rig.active["queue"] = queue(owner="eva-uid")
-    monkeypatch.setattr(ratings, "current_profile", AsyncMock(return_value={"profile_id": "dan"}))
+    monkeypatch.setattr(ratings, "current_profile", AsyncMock(return_value={"profile_id": "dan", "revision": 1}))
 
     async def revoke():
         rig.rater.entry.runtime_data["speakers"].allows = lambda *_: False
@@ -378,24 +378,68 @@ async def test_spoken_like_loses_access_if_sharing_revoked_during_auth(rig, monk
     assert not rig.writes
 
 
-async def test_unrecognized_spoken_like_never_uses_queue_owner(rig, monkeypatch):
+@pytest.mark.parametrize("voice", [None, {"profile_id": "dan", "revision": 1}])
+@pytest.mark.parametrize(("owner", "selected"), [
+    ("eva-uid", "eva-uid"), (None, "ha-uid"), ("ha-uid", "ha-uid"), ("unlinked-uid", None),
+])
+async def test_spoken_like_without_personal_binding_uses_track_owner(
+    rig, monkeypatch, voice, owner, selected,
+):
+    await rig.bind("eva")
+    rig.active["queue"] = queue(owner=owner)
+    monkeypatch.setattr(ratings, "current_profile", AsyncMock(return_value=voice))
+    assert await rig.rater.personal(rig.conversation) is (selected is not None)
+    assert rig.writes == ([(selected, URI)] if selected else [])
+
+
+@pytest.mark.parametrize("change", ["revoked", "invalid", "removed", "revision"])
+async def test_spoken_like_never_switches_accounts_after_selection(rig, monkeypatch, change):
+    await rig.bind("dan")
     await rig.bind("eva")
     rig.active["queue"] = queue(owner="eva-uid")
-    monkeypatch.setattr(ratings, "current_profile", AsyncMock(return_value=None))
-    assert await rig.rater.personal(rig.conversation) is None
+    voice = {"profile_id": "dan", "revision": 1}
+    monkeypatch.setattr(ratings, "current_profile", AsyncMock(return_value=voice))
+    if change == "revoked":
+        rig.tokens.revoke(frozenset({"dan"}))
+    elif change == "invalid":
+        del rig.clients["fixture-dan"]
+    elif change == "removed":
+        rig.hooks["before_queue"] = lambda: rig.tokens.remove_many(frozenset({"dan"}))
+    else:
+        rig.profiles["dan"]["revision"] += 1
+    assert await rig.rater.personal(rig.conversation) is False
     assert not rig.writes
 
 
-async def test_spoken_like_snapshots_uri_before_awaiting_identity(hass, rig, monkeypatch):
-    await rig.bind("dan")
+@pytest.mark.parametrize("owner", [None, "eva-uid"])
+async def test_spoken_owner_like_rechecks_permission(rig, monkeypatch, owner):
+    await rig.bind("eva")
+    rig.active["queue"] = queue(owner=owner)
+    monkeypatch.setattr(ratings, "current_profile", AsyncMock(return_value=None))
+    monkeypatch.setattr(rig.rater, "can_control", AsyncMock(side_effect=[True, False]))
+    assert await rig.rater.personal(rig.conversation) is False
+    assert not rig.writes
 
-    async def resolve(*args):
+
+async def test_spoken_like_without_any_profiles_uses_home_account(rig, monkeypatch):
+    rig.profiles.clear()
+    monkeypatch.setattr(ratings, "current_profile", AsyncMock(return_value=None))
+    assert await rig.rater.personal(rig.conversation) is True
+    assert rig.writes == [("ha-uid", URI)]
+
+
+@pytest.mark.parametrize("voice", [None, {"profile_id": "dan", "revision": 1}])
+async def test_spoken_like_snapshots_uri_before_awaiting_identity(hass, rig, monkeypatch, voice):
+    await rig.bind("dan")
+    await rig.bind("eva")
+
+    async def resolve(*args, **kwargs):
         uri = "library://track/next"
         hass.states.async_set(PLAYER, "playing", {"media_content_id": uri})
         item = queue("next", "eva-uid")
         item["current_item"]["media_item"]["uri"] = uri
         rig.active["queue"] = item
-        return {"profile_id": "dan"}
+        return voice
 
     monkeypatch.setattr(ratings, "current_profile", resolve)
     assert await rig.rater.personal(rig.conversation) is False

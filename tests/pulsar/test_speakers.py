@@ -78,3 +78,6 @@ async def test_voice_commands_keep_original_context_and_language(hass):
     with patch.object(ratings, 'personal', return_value=None) as like:
         assert await say('добавь это в мой плейлист', 'ru') == PACKS['ru'].SPEAKER_REPLIES['personal_like_unknown']
         assert like.await_args.args[0].context is context
+        like.return_value = True
+        assert await say("поставь лайк", "ru") == "Трек добавлен в избранное."
+        assert await say("like this track", "en") == "Track added to favorites."

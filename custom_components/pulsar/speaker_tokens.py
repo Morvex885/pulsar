@@ -186,6 +186,13 @@ class SpeakerTokens:
             and profile_id not in self._revoked
         )
 
+    def unlinked(self, profile_id: str) -> bool:
+        # Отзыв или ошибка хранилища — не разрешение записать лайк другому пользователю.
+        return (
+            not self._closed and not self.uncertain and self._accounts is not None
+            and profile_id not in self._accounts and profile_id not in self._revoked
+        )
+
     def has_for_server(self, server) -> bool:
         # После ошибки чтения нельзя считать, что личных пользователей нет.
         return self._closed or self.uncertain or self._accounts is None or any(

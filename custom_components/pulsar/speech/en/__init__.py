@@ -83,8 +83,8 @@ SPEAKER_REPLIES = {
     "too_short": "Recording canceled. The speaker missed all or part of the phrase twice in a row. Repeat the full phrase after the tone.",
     "limit": "Recording canceled. Five phrases were not recorded in twelve attempts.",
     "tts": "I couldn't play the prompt.",
-    "personal_like_done": "I added this track to your favorites.",
-    "personal_like_failed": "I couldn't add this track to your favorites.",
+    "personal_like_done": "Track added to favorites.",
+    "personal_like_failed": "I couldn't add this track to favorites.",
     "personal_like_unknown": MUSIC_REPLIES["speaker_retry"],
     "personal_like_disabled": "Adding tracks to favorites by voice is turned off.",
 }

@@ -299,18 +299,29 @@ def _active_station(
 
 async def current_profile(
     hass: HomeAssistant, satellite_id: str | None, device_id: str | None, context: Context | None,
+    *, require_active: bool = False,
 ) -> dict | None:
-    """Подтверждённый профиль только для данного хода Assist."""
+    """Для лайка отсутствие профиля разрешает запись, а устаревшая реплика — нет."""
     if context is None or (station := _active_station(hass, satellite_id, device_id, context)) is None:
+        if require_active:
+            raise SpeakerError("stale")
         return None
     runtime = station["runtime"]
     # Не уступать event loop между проверкой контекста и отправкой кадра.
     try:
         answer = await request(runtime, "current", context=context.id)
-    except SpeakerError:
-        return None
+    except SpeakerError as err:
+        if not require_active:
+            return None
+        if err.code not in {"encryption_required", "unsupported", "unavailable"}:
+            raise
+        answer = None
     current = _active_station(hass, station["satellite_id"], device_id, context)
     if current is None or current["runtime"] is not runtime:
+        if require_active:
+            raise SpeakerError("stale")
+        return None
+    if answer is None:
         return None
     profile_id, name, seq = answer.get("profile_id"), answer.get("name"), answer.get("seq")
     if (
@@ -320,4 +331,9 @@ async def current_profile(
         and isinstance(name, str) and 0 < len(name.strip()) <= 32
     ):
         return {key: answer[key] for key in ("context", "seq", "profile_id", "name", "revision")}
+    if require_active and not (
+        answer.get("context") == context.id and _integer(seq, 1)
+        and all(key in answer and answer[key] is None for key in ("profile_id", "name", "revision"))
+    ):
+        raise SpeakerError("invalid")
     return None
