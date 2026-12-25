@@ -423,6 +423,27 @@ In **Weather** or **Exchange rates**, expand **Voice response** to set text or a
 
 </details>
 
+### Custom wake phrases (experimental)
+
+Requires a firmware library exporting `spotter_conf_set_custom_phrase` and a
+compatible CUSTOM_ACTIVATION model (mono, 16 kHz). Neither is bundled.
+Use only trusted model files from your firmware. Two phrases require more
+memory and take longer to load. This mode is untested on low-memory speakers.
+
+1. Place `flags.txt`, `background.ckwsbg`, `ctc_head_fp32.tflite`, `lexicon.txt`,
+   `model.tflite`, `text_embedder_fp32.tflite` and `words.txt` in
+   `/data/pulsar/custom_wake`. Restrict write access to trusted users.
+2. Create a UTF-8 `phrases.txt` in that directory with one or two distinct
+   phrases, one per line. Each line must contain 4–18 characters, up to four
+   words in Russian letters separated by single spaces. Case is ignored.
+3. Restart Pulsar and select `custom_wake` in the Home Assistant wake word
+   selector. Both phrases start the same assistant. The configured text stays
+   on the speaker. To edit the list, select a stock wake word first, then
+   repeat steps 2 and 3.
+
+To roll back, select a stock wake word **before** removing the directory.
+If the saved model is unavailable at startup, voice activation may stop working.
+
 ## Music Assistant
 
 [Music Assistant](https://music-assistant.io/) automatically discovers the speaker as a [Sendspin](https://www.sendspin-audio.com/) player.

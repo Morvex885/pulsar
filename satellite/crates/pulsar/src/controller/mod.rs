@@ -39,6 +39,8 @@ use crate::settings::{Settings, StateFile};
 use crate::version::{BUILD_TIME, VERSION};
 use logic::{HaTimer, Phase, RunBinding};
 
+use pulsar_audio::engine::{CUSTOM_DIR, CUSTOM_ID, custom_available};
+
 const MODELS: &str = "/system/vendor/quasar/spotter_models/activation/";
 const COMMAND_MODEL: &str = "/system/vendor/quasar/spotter_models/command";
 const SOUNDS: &str = "/system/vendor/quasar/sounds/";
@@ -314,6 +316,9 @@ fn clock_face_index(name: &str) -> i32 {
 }
 
 fn model_dir(id: &str) -> PathBuf {
+    if id == CUSTOM_ID && !Path::new(MODELS).join(id).exists() {
+        return PathBuf::from(CUSTOM_DIR);
+    }
     PathBuf::from(format!("{MODELS}{id}"))
 }
 
@@ -367,15 +372,20 @@ impl Controller {
             VERSION,
             BUILD_TIME,
         );
-        let wake_names = logic::wake_word_names(Path::new(MODELS), &st.wake_word);
+        let mut wake_names = logic::wake_word_names(Path::new(MODELS), &st.wake_word);
         let saved = st.has_wake_word.then_some(st.wake_word.as_str());
         let initial = logic::initial_wake_words(saved, &wake_names);
-        let unlisted_wake_word = initial
-            .clone()
-            .next()
+        let requested = initial.clone().next().map(str::to_owned);
+        let wake_dirs = initial.map(model_dir).collect();
+        // Появление локальной модели не меняет порядок первого запуска.
+        if !Path::new(MODELS).join(CUSTOM_ID).exists() && custom_available() {
+            wake_names.push(CUSTOM_ID.to_owned());
+        }
+        let unlisted_wake_word = requested
+            .as_deref()
             .filter(|id| !wake_names.iter().any(|known| known == id))
             .map(|id| wake_word_info(id.to_owned()));
-        let wake_dirs = initial.map(model_dir).collect();
+
         let case_colors = pulsar_hw::case_colors();
         let dir = logic::state_dir(state_path.as_os_str());
         let strings = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
