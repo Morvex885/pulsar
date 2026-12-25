@@ -89,6 +89,7 @@ fn gate_parts(
         Option<&str>,
         Option<Identity>,
         Option<&str>,
+        Option<&str>,
     ),
     Value,
 > {
@@ -97,7 +98,15 @@ fn gate_parts(
     let speaker = opt_str_field(req, "speaker")?;
     let identity = identity_field(req)?;
     let profile_id = opt_str_field(req, "profile_id")?;
-    Ok((policy, agent_id.to_string(), speaker, identity, profile_id))
+    let satellite = opt_str_field(req, "satellite")?;
+    Ok((
+        policy,
+        agent_id.to_string(),
+        speaker,
+        identity,
+        profile_id,
+        satellite,
+    ))
 }
 
 fn handle(req: &Value) -> (Value, i32) {
@@ -106,9 +115,15 @@ fn handle(req: &Value) -> (Value, i32) {
     };
     let result: Result<Value, Value> = (|| match op {
         "gate" => {
-            let (policy, agent_id, speaker, identity, profile_id) = gate_parts(req)?;
-            let (decision, reason) =
-                policy_gate(policy.as_ref(), &agent_id, speaker, identity, profile_id);
+            let (policy, agent_id, speaker, identity, profile_id, satellite) = gate_parts(req)?;
+            let (decision, reason) = policy_gate(
+                policy.as_ref(),
+                &agent_id,
+                speaker,
+                identity,
+                profile_id,
+                satellite,
+            );
             Ok(json!({ "decision": decision.as_str(), "reason": reason }))
         }
         "confirm_kind" => {
@@ -122,7 +137,7 @@ fn handle(req: &Value) -> (Value, i32) {
         }
         "is_fresh" => Ok(json!({ "fresh": is_fresh(f64_field(req, "age_secs")?) })),
         "evaluate" => {
-            let (policy, agent_id, speaker, identity, profile_id) = gate_parts(req)?;
+            let (policy, agent_id, speaker, identity, profile_id, satellite) = gate_parts(req)?;
             let pending = pending_field(req, false)?;
             let text = str_field(req, "text").ok_or_else(|| err("field text is required"))?;
             let now = f64_field(req, "now")?;
@@ -132,6 +147,7 @@ fn handle(req: &Value) -> (Value, i32) {
                 speaker,
                 identity,
                 profile_id,
+                satellite,
                 pending.as_ref(),
                 text,
                 now,

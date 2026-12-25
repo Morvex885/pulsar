@@ -87,6 +87,9 @@ pub fn default_matrix() -> BTreeMap<String, BTreeMap<String, String>> {
 /// One voice's binding: a role and the assistants it may use.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Draft {
+    /// Display name of the voice; set when the storage key is a profile id.
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
     #[serde(default)]
@@ -183,27 +186,36 @@ fn draft_for<'a>(
     if wanted.is_empty() {
         return None;
     }
-    // A stable profile id wins over the display name: only the draft that
-    // owns it matches; a name-only draft is a legacy binding.
+    let name_matches = |key: &str, draft: &Draft| {
+        key.trim().to_lowercase() == wanted
+            || draft
+                .name
+                .as_deref()
+                .is_some_and(|n| n.trim().to_lowercase() == wanted)
+    };
+    // A stable profile id wins over the display name. The storage key is
+    // the profile id when known; then any draft listing it in
+    // `profile_ids`; only then a legacy name-only draft (no profile
+    // bindings), so two profiles sharing a display name never inherit
+    // each other's rights.
     if let Some(pid) = profile_id.filter(|p| !p.trim().is_empty()) {
+        if let Some(found) = drafts.iter().find(|(key, _)| key.as_str() == pid) {
+            return Some((found.0.as_str(), found.1));
+        }
         if let Some(found) = drafts
             .iter()
             .find(|(_, draft)| draft.profile_ids.iter().any(|p| p == pid))
         {
             return Some((found.0.as_str(), found.1));
         }
-        // Known id but no draft owns it: fall back to the name only for
-        // drafts without explicit profile bindings.
         return drafts
             .iter()
-            .find(|(key, draft)| {
-                key.trim().to_lowercase() == wanted && draft.profile_ids.is_empty()
-            })
+            .find(|(key, draft)| name_matches(key, draft) && draft.profile_ids.is_empty())
             .map(|(key, draft)| (key.as_str(), draft));
     }
     drafts
         .iter()
-        .find(|(key, _)| key.trim().to_lowercase() == wanted)
+        .find(|(key, draft)| name_matches(key, draft))
         .map(|(key, draft)| (key.as_str(), draft))
 }
 
@@ -236,15 +248,27 @@ fn mode_decision(mode: Option<&str>, who: &str) -> (Decision, String) {
     }
 }
 
+/// Binding test for one draft: when the physical column is known, the
+/// draft must bind that `assist_satellite.*` id (published assistants
+/// always keep the satellite id next to the pipeline conversation
+/// agent), so two columns sharing one conversation agent stay
+/// separated. Without a column, fall back to the conversation agent.
+fn bound(draft: &Draft, agent_id: &str, satellite: Option<&str>) -> bool {
+    match satellite.filter(|s| !s.trim().is_empty()) {
+        Some(satellite_id) => draft.assistants.iter().any(|a| a == satellite_id),
+        None => draft.assistants.iter().any(|a| a == agent_id),
+    }
+}
+
 fn guest_decision(
     drafts: &BTreeMap<String, Draft>,
     matrix: &BTreeMap<String, BTreeMap<String, String>>,
     agent_id: &str,
+    satellite: Option<&str>,
     prefix: &str,
 ) -> (Decision, String) {
     for draft in drafts.values() {
-        if draft.role.as_deref() == Some("guest") && draft.assistants.iter().any(|a| a == agent_id)
-        {
+        if draft.role.as_deref() == Some("guest") && bound(draft, agent_id, satellite) {
             let (decision, reason) =
                 mode_decision(conversations_mode(matrix, Some("guest")), "гостя");
             return (decision, format!("{prefix} {reason}"));
@@ -260,12 +284,15 @@ fn guest_decision(
 ///
 /// With no published policy or no drafts the gate is open (pre-save).
 /// `identity == None` defaults to `fresh` when a speaker is known, else `none`.
+/// `satellite` is the physical `assist_satellite.*` id of the column
+/// speaking this turn; when given, bindings are tested against it.
 pub fn policy_gate(
     policy: Option<&Policy>,
     agent_id: &str,
     speaker: Option<&str>,
     identity: Option<Identity>,
     profile_id: Option<&str>,
+    satellite: Option<&str>,
 ) -> (Decision, String) {
     let Some(policy) = policy else {
         return (Decision::Allow, "Политика не задана.".to_string());
@@ -289,6 +316,7 @@ pub fn policy_gate(
                     &policy.drafts,
                     &policy.matrix,
                     agent_id,
+                    satellite,
                     "Голос не распознан:",
                 );
             };
@@ -297,10 +325,11 @@ pub fn policy_gate(
                     &policy.drafts,
                     &policy.matrix,
                     agent_id,
+                    satellite,
                     &format!("Голос «{speaker}» не зарегистрирован:"),
                 );
             };
-            if !draft.assistants.iter().any(|a| a == agent_id) {
+            if !bound(draft, agent_id, satellite) {
                 return (
                     Decision::Deny,
                     format!("Ассистент не назначен голосу «{speaker}»."),
@@ -319,6 +348,7 @@ pub fn policy_gate(
             &policy.drafts,
             &policy.matrix,
             agent_id,
+            satellite,
             "Распознавание устарело:",
         ),
         Identity::None => {
@@ -336,7 +366,7 @@ pub fn policy_gate(
             if policy
                 .drafts
                 .values()
-                .any(|d| d.assistants.iter().any(|a| a == agent_id))
+                .any(|d| bound(d, agent_id, satellite))
             {
                 (
                     Decision::Allow,
@@ -607,6 +637,7 @@ pub fn evaluate_turn(
     speaker: Option<&str>,
     identity: Option<Identity>,
     profile_id: Option<&str>,
+    satellite: Option<&str>,
     pending: Option<&Pending>,
     text: &str,
     now: f64,
@@ -627,7 +658,7 @@ pub fn evaluate_turn(
             },
             "confirmed" => {
                 let (decision, reason) =
-                    policy_gate(policy, agent_id, speaker, identity, profile_id);
+                    policy_gate(policy, agent_id, speaker, identity, profile_id, satellite);
                 if decision == Decision::Deny {
                     TurnOutcome {
                         kind: TurnKind::Deny,
@@ -652,7 +683,8 @@ pub fn evaluate_turn(
             },
         };
     }
-    let (decision, reason) = policy_gate(policy, agent_id, speaker, identity, profile_id);
+    let (decision, reason) =
+        policy_gate(policy, agent_id, speaker, identity, profile_id, satellite);
     let kind = match decision {
         Decision::Allow => TurnKind::Execute,
         Decision::Deny => TurnKind::Deny,
@@ -689,7 +721,7 @@ mod tests {
     }
 
     fn gate(p: &Policy, agent: &str, speaker: Option<&str>, id: Option<Identity>) -> Decision {
-        policy_gate(Some(p), agent, speaker, id, None).0
+        policy_gate(Some(p), agent, speaker, id, None, None).0
     }
 
     #[test]
@@ -779,7 +811,15 @@ mod tests {
     #[test]
     fn open_when_no_policy_or_no_drafts() {
         assert_eq!(
-            policy_gate(None, AGENT, Some("Owner Name"), Some(Identity::Fresh), None).0,
+            policy_gate(
+                None,
+                AGENT,
+                Some("Owner Name"),
+                Some(Identity::Fresh),
+                None,
+                None
+            )
+            .0,
             Decision::Allow
         );
         let p = Policy::default();
@@ -1000,6 +1040,7 @@ mod tests {
             Some("Owner Name"),
             Some(Identity::Turn),
             None,
+            None,
             Some(&pending),
             "включи свет",
             100.0,
@@ -1011,6 +1052,7 @@ mod tests {
             AGENT,
             Some("Owner Name"),
             Some(Identity::Turn),
+            None,
             None,
             Some(&pending),
             "подтверждаю",
@@ -1025,6 +1067,7 @@ mod tests {
             Some("Owner Name"),
             Some(Identity::Turn),
             None,
+            None,
             Some(&pending),
             "нет",
             100.0,
@@ -1036,6 +1079,7 @@ mod tests {
             AGENT,
             Some("Owner Name"),
             Some(Identity::Turn),
+            None,
             None,
             None,
             "включи свет",
@@ -1136,7 +1180,8 @@ mod profile_id_tests {
                 "agent-a",
                 Some("Глеб"),
                 Some(Identity::Turn),
-                Some("pid-other")
+                Some("pid-other"),
+                None
             )
             .0,
             Decision::Deny
@@ -1148,7 +1193,8 @@ mod profile_id_tests {
                 "agent-a",
                 Some("Глеб"),
                 Some(Identity::Turn),
-                Some("pid-owner")
+                Some("pid-owner"),
+                None
             )
             .0,
             Decision::Allow
@@ -1165,7 +1211,120 @@ mod profile_id_tests {
                 "agent-a",
                 Some("Глеб"),
                 Some(Identity::Turn),
-                Some("pid-any")
+                Some("pid-any"),
+                None
+            )
+            .0,
+            Decision::Allow
+        );
+    }
+    #[test]
+    fn profile_id_keyed_draft_matches_by_key_and_name() {
+        // Storage key is the profile id; the display name lives in `name`.
+        let p: Policy = serde_json::from_value(json!({
+            "drafts": {
+                "pid-owner": {
+                    "name": "Глеб", "role": "owner",
+                    "assistants": ["agent-a", "assist_satellite.kitchen"],
+                    "profile_ids": ["pid-owner"]
+                },
+                "pid-guest": {
+                    "name": "Глеб", "role": "guest",
+                    "assistants": ["agent-a", "assist_satellite.kitchen"],
+                    "profile_ids": ["pid-guest"]
+                },
+            },
+            "matrix": {
+                "owner": { "conversations": "allow" },
+                "guest": { "conversations": "allow" },
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            policy_gate(
+                Some(&p),
+                "agent-a",
+                Some("Глеб"),
+                Some(Identity::Turn),
+                Some("pid-owner"),
+                None
+            )
+            .0,
+            Decision::Allow
+        );
+        // Same display name, guest profile: guest draft, not the owner's.
+        assert_eq!(
+            policy_gate(
+                Some(&p),
+                "agent-a",
+                Some("Глеб"),
+                Some(Identity::Turn),
+                Some("pid-guest"),
+                None
+            )
+            .0,
+            Decision::Allow
+        );
+        // Unknown id for the shared name: no legacy draft -> guest policy
+        // (the guest draft binds this agent, so guest mode applies).
+        assert_eq!(
+            policy_gate(
+                Some(&p),
+                "agent-a",
+                Some("Глеб"),
+                Some(Identity::Turn),
+                Some("pid-unknown"),
+                None
+            )
+            .0,
+            Decision::Allow
+        );
+        // Satellite separation: owner bound only to kitchen column.
+        let only_kitchen: Policy = serde_json::from_value(json!({
+            "drafts": {
+                "pid-owner": {
+                    "name": "Глеб", "role": "owner",
+                    "assistants": ["agent-a", "assist_satellite.kitchen"],
+                    "profile_ids": ["pid-owner"]
+                },
+            },
+            "matrix": { "owner": { "conversations": "allow" } },
+        }))
+        .unwrap();
+        assert_eq!(
+            policy_gate(
+                Some(&only_kitchen),
+                "agent-a",
+                Some("Глеб"),
+                Some(Identity::Turn),
+                Some("pid-owner"),
+                Some("assist_satellite.kitchen")
+            )
+            .0,
+            Decision::Allow
+        );
+        // Same shared conversation agent, other column: denied.
+        assert_eq!(
+            policy_gate(
+                Some(&only_kitchen),
+                "agent-a",
+                Some("Глеб"),
+                Some(Identity::Turn),
+                Some("pid-owner"),
+                Some("assist_satellite.bedroom")
+            )
+            .0,
+            Decision::Deny
+        );
+        // Without satellite info the agent binding still applies.
+        assert_eq!(
+            policy_gate(
+                Some(&only_kitchen),
+                "agent-a",
+                Some("Глеб"),
+                Some(Identity::Turn),
+                Some("pid-owner"),
+                None
             )
             .0,
             Decision::Allow
