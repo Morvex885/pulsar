@@ -566,17 +566,18 @@ impl PendingStore {
         }
         // A pending request belongs to the column that asked it: a
         // confirmation from another satellite (same conversation/agent)
-        // must not consume it. Unknown on either side keeps the old
-        // behaviour (legacy pendings without a stored satellite).
-        if let (Some(stored), Some(current)) = (
-            pending
-                .satellite
-                .as_deref()
-                .filter(|v| !v.trim().is_empty()),
-            satellite.filter(|v| !v.trim().is_empty()),
-        ) {
-            if stored != current {
-                return ("pending", None);
+        // must not consume it. When the stored satellite is known but the
+        // current turn has none, fail closed and keep waiting (the column
+        // cannot be proven). Only a legacy pending without a stored
+        // satellite keeps the old behaviour.
+        if let Some(stored) = pending
+            .satellite
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+        {
+            match satellite.filter(|v| !v.trim().is_empty()) {
+                Some(current) if current == stored => {}
+                _ => return ("pending", None),
             }
         }
         let Some(kind) = confirmation_kind(text) else {
@@ -586,15 +587,13 @@ impl PendingStore {
             self.pop(conv_id);
             return ("denied", None);
         }
-        // A `yes` only counts from a trusted identity of this turn:
-        // stale/none/error names must not confirm on a previous reading.
-        if matches!(
-            identity,
-            Some(Identity::Stale | Identity::None | Identity::Error)
-        ) {
-            return ("pending", None);
-        }
         if let Some(policy) = policy {
+            // Owner confirmation must be bound to this turn
+            // (`current_profile`): a previous sensor reading (`fresh`) or
+            // any degraded identity must not confirm on its own.
+            if identity != Some(Identity::Turn) {
+                return ("pending", None);
+            }
             let Some(speaker) = speaker else {
                 return ("pending", None);
             };
@@ -604,6 +603,15 @@ impl PendingStore {
                 return ("pending", None);
             }
         } else {
+            // Without a policy, a `yes` only counts from a trusted identity
+            // of this turn: stale/none/error names must not confirm on a
+            // previous reading.
+            if matches!(
+                identity,
+                Some(Identity::Stale | Identity::None | Identity::Error)
+            ) {
+                return ("pending", None);
+            }
             let stored = pending.speaker.as_deref();
             let current = speaker;
             if stored.is_none_or(|s| s.trim().is_empty())
@@ -1053,6 +1061,7 @@ mod tests {
             ("pending", None)
         );
         assert!(store.get("conv-6", 100.0).is_some());
+        // A previous sensor reading (fresh) does not confirm on its own.
         assert_eq!(
             store.confirm(
                 "conv-6",
@@ -1061,7 +1070,23 @@ mod tests {
                 Some("Owner Name"),
                 None,
                 Some(&p),
+                Some(Identity::Fresh),
                 None,
+                100.0
+            ),
+            ("pending", None)
+        );
+        assert!(store.get("conv-6", 100.0).is_some());
+        // Only a turn-bound identity confirms.
+        assert_eq!(
+            store.confirm(
+                "conv-6",
+                AGENT,
+                "подтверждаю",
+                Some("Owner Name"),
+                None,
+                Some(&p),
+                Some(Identity::Turn),
                 None,
                 100.0
             ),
@@ -1464,6 +1489,22 @@ mod profile_id_tests {
                 "подтверждаю",
                 Some("Owner Name"),
                 Some("assist_satellite.bedroom"),
+                Some(&p),
+                Some(Identity::Turn),
+                None,
+                1001.0,
+            ),
+            ("pending", None)
+        );
+        // Stored satellite known but the confirming turn has none: the
+        // column cannot be proven, so fail closed and keep waiting.
+        assert_eq!(
+            store.confirm(
+                "conv",
+                "agent-a",
+                "подтверждаю",
+                Some("Owner Name"),
+                None,
                 Some(&p),
                 Some(Identity::Turn),
                 None,
