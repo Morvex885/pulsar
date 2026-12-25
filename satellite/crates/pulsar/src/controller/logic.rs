@@ -333,14 +333,28 @@ pub fn owns_music(
         || (sendspin_connected && recent(sendspin_ended_since))
 }
 
+/// Очередь Sendspin принадлежит этой станции: поток ещё считается текущим владельцем
+/// аудио (включая 1-секундное удержание между треками после `StreamEnd`) либо недавно
+/// остановился при живом подключении к серверу, и другой источник не перехватил аудио.
+pub fn owns_sendspin(
+    now: i64,
+    sendspin_current: bool,
+    sendspin_connected: bool,
+    sendspin_ended_since: Option<i64>,
+) -> bool {
+    sendspin_connected
+        && (sendspin_current || sendspin_ended_since.is_some_and(|t| now - t < PAUSED_MUSIC_MS))
+}
+
 /// У командных слов нет арбитража между станциями: каждая станция, что их слышит, действует.
 /// Без wake-слова станция принимает «стоп» (останавливает только то, что играет сама), слова
 /// громкости — пока звучит (ответ, объявление, звонок таймера) или владеет музыкой, и транспорт —
 /// только для своей музыки, оценки — только для активного потока Sendspin без звука Bluetooth.
-/// «Играй», «продолжи» и оценки после wake-слова оставляем Assist. В диалоге за пределами окна (`in_dialog`:
-/// LISTENING / PROCESSING без `after_wake`) проходит только «стоп» и отменяет диалог:
-/// остальные слова — часть запроса. Принятый компромисс: «стоп»-слово внутри запроса
-/// («хватит ли …») тоже отменяет диалог.
+/// «Играй», «продолжи» и оценки после wake-слова оставляем Assist; «дальше» и «назад» после
+/// wake-слова перехватываем только при активной очереди (Bluetooth или Sendspin), иначе запрос
+/// тоже уходит в Assist. В диалоге за пределами окна (`in_dialog`: LISTENING / PROCESSING без
+/// `after_wake`) проходит только «стоп» и отменяет диалог: остальные слова — часть запроса.
+/// Принятый компромисс: «стоп»-слово внутри запроса («хватит ли …») тоже отменяет диалог.
 /// Для Bluetooth передаётся только отдельное подтверждённое wake-окно, а не окно диалога HA.
 pub fn command_allowed(
     c: VoiceCommand,
@@ -350,7 +364,8 @@ pub fn command_allowed(
     music_source_matches: bool,
 ) -> bool {
     if wake {
-        return command_cancels_wake(c);
+        return command_cancels_wake(c)
+            && (!matches!(c, VoiceCommand::Next | VoiceCommand::Prev) || music_source_matches);
     }
     if in_dialog {
         return c == VoiceCommand::Stop;

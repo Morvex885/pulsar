@@ -546,7 +546,11 @@ impl Controller {
             return;
         }
         info!("{}", messages::wake_local_answers(language(), peers));
-        if logic::command_of(&command).is_some_and(logic::command_cancels_wake) {
+        if logic::command_of(&command).is_some_and(|c| {
+            logic::command_cancels_wake(c)
+                && (!matches!(c, VoiceCommand::Next | VoiceCommand::Prev)
+                    || self.has_queue_transport())
+        }) {
             // Подтверждённый wake допускает локальный Bluetooth даже без голосового клиента.
             self.open_bluetooth_voice_window();
             self.mic.set_streaming(false);
@@ -1430,6 +1434,23 @@ impl Controller {
         paused
     }
 
+    /// Источник с локальной очередью переключения треков (Bluetooth AVRCP или Sendspin).
+    fn has_queue_transport(&self) -> bool {
+        if self.bluetooth_transport_source().is_some() {
+            return true;
+        }
+        let sendspin_connected = self.sendspin.as_ref().is_some_and(|ss| ss.connected());
+        let sendspin_current = self.sendspin_streaming()
+            && self.sendspin_stream_order != 0
+            && self.sendspin_stream_order >= self.audio_start;
+        logic::owns_sendspin(
+            now_ms(),
+            sendspin_current,
+            sendspin_connected,
+            self.sendspin_ended_ms,
+        )
+    }
+
     fn music_resume(&mut self) {
         if self.player.state(Channel::Music) == PlayState::Paused {
             self.resume_local_music();
@@ -1504,6 +1525,10 @@ impl Controller {
                 .as_ref()
                 .is_some_and(|ss| ss.stream_is_current(self.audio_start))
                 && !self.bt.as_ref().is_some_and(BtHandle::playing)
+        } else if matches!(c, VoiceCommand::Next | VoiceCommand::Prev) {
+            // Канал Music (URL от HA) локальной очереди не имеет: без Bluetooth и Sendspin
+            // «дальше/следующий/назад» должны уходить в HA Assist.
+            self.has_queue_transport()
         } else {
             bluetooth_action.is_some()
                 || self.owns_music()
@@ -1511,7 +1536,7 @@ impl Controller {
                     && self.bluetooth_playback().is_some())
         };
         if !logic::command_allowed(c, wake, in_dialog, sounding, music_source_matches) {
-            if in_dialog {
+            if in_dialog || after_wake {
                 info!("{}", messages::command_in_request(language(), word));
             } else {
                 info!("{}", messages::command_wrong_station(language(), word));

@@ -63,6 +63,7 @@ impl Controller {
     }
 
     pub(super) fn bluetooth_takes_audio(&mut self) {
+        self.sendspin_ended_ms = None;
         self.take_audio_from_music(self.audio_start);
         if let Some(ss) = &self.sendspin {
             ss.pause_for_bluetooth(self.audio_start);
@@ -266,26 +267,41 @@ impl Controller {
     pub(super) fn on_sendspin(&mut self, ev: SendspinEvent) {
         match ev {
             SendspinEvent::Stream(order) => {
-                let active = order.is_some();
                 if let Some(order) = order {
-                    if order <= self.audio_start
-                        || !self
-                            .sendspin
-                            .as_ref()
-                            .is_some_and(|ss| ss.stream_is_current(order))
-                    {
+                    if order <= self.audio_start {
                         return;
                     }
-                    self.bluetooth_yields_audio(order);
-                    self.take_audio_from_music(order);
+                    if self
+                        .sendspin
+                        .as_ref()
+                        .is_some_and(|ss| ss.stream_is_current(order))
+                    {
+                        self.bluetooth_yields_audio(order);
+                        self.take_audio_from_music(order);
+                        self.sendspin_stream_order = order;
+                        self.sendspin_ended_ms = None;
+                    } else {
+                        // Старт потока дошёл уже после sink.release() до Stream(None):
+                        // другой источник динамик не занимал, сохраняем порядок потока
+                        // для последующего окна владения Sendspin, не вытесняя текущее аудио.
+                        self.sendspin_stream_order = order;
+                        self.sendspin_ended_ms = None;
+                        return;
+                    }
+                } else {
+                    let was_current = self.sendspin_stream_order != 0
+                        && self.sendspin_stream_order >= self.audio_start;
+                    self.sendspin_stream_order = 0;
+                    // Если канал Music или другой источник уже перехватил динамик, завершение
+                    // прежнего потока Sendspin не считается паузой в Music Assistant.
+                    let taken_over = !was_current
+                        || matches!(
+                            self.player.state(Channel::Music),
+                            PlayState::Playing | PlayState::Loading
+                        )
+                        || self.bt.as_ref().is_some_and(|bt| bt.playing());
+                    self.sendspin_ended_ms = (!taken_over).then(now_ms);
                 }
-                // The HA media channel playing here took the speaker over (yield_to_local): not a
-                // pause in Music Assistant. on_player clears the stamp if its state comes later.
-                let taken_over = matches!(
-                    self.player.state(Channel::Music),
-                    PlayState::Playing | PlayState::Loading
-                );
-                self.sendspin_ended_ms = (!active && !taken_over).then(now_ms);
                 self.publish_media();
             }
             SendspinEvent::Volume(v) => self.set_volume(v, false),
