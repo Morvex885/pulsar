@@ -291,6 +291,9 @@ pub struct Controller {
     bt_starts: u64,
     bt_connection: Option<u64>,
     audio_start: u64,
+    /// Порядок текущего потока Sendspin: сохраняется во время удержания между треками
+    /// (после `sink.release()` до `Stream(None)`), пока аудио не перехватил другой источник.
+    sendspin_stream_order: u64,
     // Один id действует и для первого Playing, и для подтверждённых Resume.
     music_play_id: Option<PlayId>,
     sendspin_pairing_prompt: bool,
@@ -741,6 +744,7 @@ impl Controller {
             bt_starts: 0,
             bt_connection: None,
             audio_start: 0,
+            sendspin_stream_order: 0,
             music_play_id: None,
             sendspin_pairing_prompt: false,
         };

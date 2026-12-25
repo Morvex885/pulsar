@@ -370,6 +370,29 @@ fn music_ownership() {
 }
 
 #[test]
+fn sendspin_queue_ownership() {
+    let now = 10_000_000;
+    // Текущий поток (включая удержание после StreamEnd) и недавно остановленный Sendspin.
+    assert!(owns_sendspin(now, true, true, None));
+    assert!(owns_sendspin(
+        now,
+        false,
+        true,
+        Some(now - PAUSED_MUSIC_MS + 1)
+    ));
+    // Истёкший таймаут паузы, отключение от сервера или чужой источник аудио.
+    assert!(!owns_sendspin(
+        now,
+        false,
+        true,
+        Some(now - PAUSED_MUSIC_MS)
+    ));
+    assert!(!owns_sendspin(now, true, false, None));
+    assert!(!owns_sendspin(now, false, false, Some(now - 1000)));
+    assert!(!owns_sendspin(now, false, true, None));
+}
+
+#[test]
 fn command_permission() {
     use VoiceCommand::*;
     for c in [
@@ -379,6 +402,12 @@ fn command_permission() {
             command_allowed(c, true, false, false, true),
             !matches!(c, Resume | Like | Dislike),
             "{c:?} after the wake word"
+        );
+        // Без Bluetooth и Sendspin «дальше/назад» после wake-слова остаются запросом к Assist.
+        assert_eq!(
+            command_allowed(c, true, false, false, false),
+            !matches!(c, Resume | Like | Dislike | Next | Prev),
+            "{c:?} after the wake word without matching music source"
         );
         assert!(
             command_allowed(c, false, false, false, true),
