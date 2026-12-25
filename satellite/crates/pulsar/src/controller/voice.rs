@@ -452,7 +452,7 @@ impl Controller {
         if self.playing_question() || self.listening_question() {
             self.discard_question();
         }
-        if matches!(self.phase, Phase::Listening | Phase::Processing) || self.arbitrating {
+        if self.phase == Phase::Listening || self.arbitrating {
             return;
         }
         self.interrupt_thinking_cue();
@@ -476,7 +476,7 @@ impl Controller {
         self.update_ui();
         self.arb_level = level_db;
         self.arb_claim = Some(if voice {
-            let busy = self.phase == Phase::Speaking || self.announcing;
+            let busy = matches!(self.phase, Phase::Speaking | Phase::Processing) || self.announcing;
             self.arbiter
                 .claim(&self.active_wake_word, level_db, busy, true)
         } else {
@@ -492,7 +492,7 @@ impl Controller {
         if self.timer_ringing {
             return self.stop_timer_ring();
         }
-        if matches!(self.phase, Phase::Listening | Phase::Processing) {
+        if self.phase == Phase::Listening {
             return;
         }
         if voice || self.bt.is_none() {
