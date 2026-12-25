@@ -449,8 +449,8 @@ impl Controller {
         let saved = if add {
             pulsar_audio::engine::add_phrase(name)
         } else {
-            let active =
-                self.active_wake_word == super::CUSTOM_ID || self.st.wake_word == super::CUSTOM_ID;
+            let active = self.active_wake_word == super::CUSTOM_ID
+                || (self.active_wake_word.is_empty() && self.st.wake_word == super::CUSTOM_ID);
             // Keep the old phrase until the replacement spotter confirms it loaded.
             if active {
                 let current = pulsar_audio::engine::active_phrases();

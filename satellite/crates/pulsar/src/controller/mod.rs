@@ -384,11 +384,12 @@ impl Controller {
         );
         let wake_names = logic::wake_word_names(Path::new(MODELS), &st.wake_word);
         let saved = st.has_wake_word.then_some(st.wake_word.as_str());
-        let initial = logic::initial_wake_words(saved, &wake_names);
+        let local_id = (!Path::new(MODELS).join(CUSTOM_ID).exists()).then_some(CUSTOM_ID);
+        let initial = logic::startup_wake_words(saved, &wake_names, local_id);
         let requested = initial.clone().next().map(str::to_owned);
         let wake_dirs = initial.map(model_dir).collect();
         // Появление локальной модели не меняет порядок первого запуска.
-        let has_custom_wake = !Path::new(MODELS).join(CUSTOM_ID).exists() && custom_available();
+        let has_custom_wake = local_id.is_some() && custom_available();
         let mut wake_words: Vec<_> = wake_names.iter().cloned().map(wake_word_info).collect();
         if has_custom_wake {
             wake_words.extend(

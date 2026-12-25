@@ -805,6 +805,19 @@ impl WakeSwitch {
     }
 }
 
+/// При сбое локального детектора на старте пробуем штатные модели.
+/// Одноимённая модель прошивки сохраняет обычную семантику выбора.
+pub fn startup_wake_words<'a>(
+    saved: Option<&'a str>,
+    available: &'a [String],
+    local_id: Option<&'a str>,
+) -> impl Iterator<Item = &'a str> + Clone {
+    let fallback = local_id.is_some() && saved == local_id;
+    initial_wake_words(saved, available).chain(
+        initial_wake_words(None, available).filter(move |id| fallback && Some(*id) != local_id),
+    )
+}
+
 /// Без сохранённого выбора перебираем модели прошивки, иначе пробуем только выбранную.
 pub fn initial_wake_words<'a>(
     saved: Option<&'a str>,

@@ -445,7 +445,8 @@ Use only trusted model files from your firmware. Up to 32 phrases can be saved. 
    the first saved phrase is active if no selection file exists.
 
 To roll back, select a stock wake word **before** removing the directory.
-If the saved model is unavailable at startup, voice activation may stop working.
+If the local detector fails to load at startup, Pulsar tries the firmware models.
+The speaker then responds to the fallback model’s phrase. Check the active phrase in Assist.
 
 ## Music Assistant
 
@@ -627,7 +628,7 @@ When updating from `v0.6.2`, the «Алиса» and «Яндекс» labels in t
 
 In automations that compare or choose a wake word by label, migrate the values as follows: `Alisa` or `Алиса / Alisa` → `Алиса`; `Yandex` or `Яндекс / Yandex` → `Яндекс`; `Ясмина / Yasmina` → `Yasmina`.
 
-If the saved model is unavailable, the speaker does not substitute another. Start conversations manually or select an available wake word in Assist. If the old model becomes available again, restart the daemon to refresh the Assist list. If you already switched wake words, restarting does not undo the switch: select the old wake word yourself in Assist.
+If the saved firmware model is unavailable, the speaker does not substitute another. Start conversations manually or select an available wake word in Assist. If the old model becomes available again, restart the daemon to refresh the Assist list. If you already switched wake words, restarting does not undo the switch: select the old wake word yourself in Assist.
 
 </details>
 

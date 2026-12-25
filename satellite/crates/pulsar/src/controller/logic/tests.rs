@@ -1119,3 +1119,27 @@ fn custom_phrase_label_matches_assist() {
     assert_eq!(local_phrase("ёлочка"), "Ёлочка");
     assert_eq!(local_phrase(""), "");
 }
+
+#[test]
+fn startup_fallback_only_for_local_detector() {
+    let all = strings(&["alisa", "yandex"]);
+    let local = Some("custom_wake");
+    for (saved, models, id, expected) in [
+        (
+            local,
+            all.as_slice(),
+            local,
+            &["custom_wake", "alisa", "yandex"][..],
+        ),
+        (local, &[][..], local, &["custom_wake", "alisa"][..]),
+        (local, all.as_slice(), None, &["custom_wake"][..]),
+        (None, all.as_slice(), local, &["alisa", "yandex"][..]),
+        (Some(""), all.as_slice(), local, &[][..]),
+        (Some("yandex"), all.as_slice(), local, &["yandex"][..]),
+    ] {
+        assert_eq!(
+            startup_wake_words(saved, models, id).collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
