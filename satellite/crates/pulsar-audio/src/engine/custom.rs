@@ -39,6 +39,42 @@ fn parse(text: &str) -> Option<Vec<String>> {
     (!names.is_empty()).then_some(names)
 }
 
+/// Текущий список фраз из станционного каталога, или `None`, если файла нет
+/// или список не проходит [`parse`].
+pub fn read_phrases() -> Option<Vec<String>> {
+    phrases(Path::new(CUSTOM_DIR))
+}
+
+/// Запись списка фраз в `phrases.txt` станционного каталога.
+/// Вход — фразы через `;` (одна строка ESPHome Text); валидация та же, что
+/// для файла: всякая ошибка отклоняет весь список. Запись атомарна:
+/// `phrases.txt.new` + rename, чтобы спотер никогда не прочёл половину.
+/// Возвращает нормализованный (нижний регистр) список или `None`.
+pub fn set_phrases(input: &str) -> Option<Vec<String>> {
+    set_phrases_in(Path::new(CUSTOM_DIR), input)
+}
+
+fn set_phrases_in(dir: &Path, input: &str) -> Option<Vec<String>> {
+    let parts: Vec<&str> = input
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let words = parse(&parts.join("\n"))?;
+    let tmp = dir.join(format!("{PHRASES}.new"));
+    std::fs::write(&tmp, words.join("\n") + "\n").ok()?;
+    std::fs::rename(&tmp, dir.join(PHRASES)).ok()?;
+    Some(words)
+}
+
+/// Каноническое представление списка для ESPHome Text: фразы через `;`.
+pub fn phrases_text(words: &[String]) -> String {
+    words.join(";")
+}
+
 pub(super) fn phrases(dir: &Path) -> Option<Vec<String>> {
     let path = dir.join(PHRASES);
     if !path.is_file() {
@@ -158,5 +194,32 @@ mod tests {
         ] {
             assert!(parse(s).is_none(), "{s:?}");
         }
+    }
+    #[test]
+    fn set_phrases_from_text_input() {
+        let dir = std::env::temp_dir().join(format!("pulsar-custom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            set_phrases_in(&dir, "Тянка; Тайлер ;какая погода"),
+            Some(vec!["тянка".into(), "тайлер".into(), "какая погода".into()])
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(PHRASES)).unwrap(),
+            "тянка\nтайлер\nкакая погода\n"
+        );
+        assert_eq!(phrases(&dir).unwrap().len(), 3);
+        // Ошибка отклоняет весь список и не трогает файл.
+        for bad in ["", ";", "привет;привет", "hello;привет", "дом;привет"]
+        {
+            assert!(set_phrases_in(&dir, bad).is_none(), "{bad:?}");
+        }
+        assert_eq!(phrases(&dir).unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn phrases_text_roundtrip() {
+        let words = vec!["тянка".to_owned(), "какая погода".to_owned()];
+        assert_eq!(phrases_text(&words), "тянка;какая погода");
     }
 }

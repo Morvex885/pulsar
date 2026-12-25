@@ -460,6 +460,7 @@ impl Controller {
             has_buttons: model.has_button_events(),
             led_layout: model.led_layout,
             has_speaker_id: speaker.is_some(),
+            has_custom_wake: custom_available(),
             key_path: Some(logic::in_dir(&dir, "api_key")),
             has_auto_brightness: lux_rx.is_some(),
         };

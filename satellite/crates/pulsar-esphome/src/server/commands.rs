@@ -8,7 +8,9 @@ use log::{debug, info, warn};
 use pulsar_core::i18n::{Language, language};
 use tokio::time::Instant;
 
-use super::entities::{CLOCK_TEXT_MAX, LED_SPEED_MAX, LED_SPEED_MIN, clamp01, key};
+use super::entities::{
+    CLOCK_TEXT_MAX, CUSTOM_PHRASES_MAX, LED_SPEED_MAX, LED_SPEED_MIN, clamp01, key,
+};
 use super::speaker_rpc::SPEAKER_SERVICE_KEY;
 use super::{Server, Timer, msg};
 use crate::messages as m;
@@ -31,10 +33,16 @@ fn lossy(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
-/// Text for the clock: at most CLOCK_TEXT_MAX characters of what the controller will get (the
-/// lossy decoding, where each invalid sequence is one U+FFFD). For valid UTF-8 this is the
-/// C++ count; for invalid input C++ counted bytes that are not continuation bytes, which let
-/// e.g. "a" + 64 stray continuation bytes through as one character.
+/// Text input: at most `max` characters of what the controller will get (the
+/// lossy decoding, where each invalid sequence is one U+FFFD).
+fn text_input(b: &[u8], max: usize) -> Option<String> {
+    let s = lossy(b);
+    if s.chars().count() > max {
+        return None;
+    }
+    Some(s)
+}
+
 fn clock_text(b: &[u8]) -> Option<String> {
     let s = lossy(b);
     let n = s.chars().count();
@@ -333,11 +341,15 @@ impl Server {
                 _ => {}
             }
         }
-        if k != key::TEXT_CLOCK {
-            return;
-        }
-        if let Some(s) = clock_text(s) {
-            self.emit(ApiEvent::Text(TextId::ClockText, s));
+        if k == key::TEXT_CLOCK {
+            if let Some(s) = clock_text(s) {
+                self.emit(ApiEvent::Text(TextId::ClockText, s));
+            }
+        } else if k == key::TEXT_CUSTOM_WAKE
+            && self.cfg.has_custom_wake
+            && let Some(s) = text_input(s, CUSTOM_PHRASES_MAX)
+        {
+            self.emit(ApiEvent::Text(TextId::CustomPhrases, s));
         }
     }
 

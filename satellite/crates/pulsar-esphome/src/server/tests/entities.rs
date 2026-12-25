@@ -48,6 +48,7 @@ fn selftest(compilation_time: &str) -> (DeviceIdentity, ApiConfig) {
         has_hw_mic_mute: true,
         has_buttons: true,
         has_speaker_id: false,
+        has_custom_wake: false,
         has_auto_brightness: true,
         key_path: None,
     };
