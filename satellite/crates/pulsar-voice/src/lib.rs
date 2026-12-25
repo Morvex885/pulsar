@@ -102,10 +102,16 @@ pub struct Policy {
     pub matrix: BTreeMap<String, BTreeMap<String, String>>,
 }
 
-/// Parse a policy from the HA-published JSON value. `None` when the value is
-/// not an object (no published policy yet).
-pub fn parse_policy(value: &serde_json::Value) -> Option<Policy> {
-    serde_json::from_value(value.clone()).ok()
+/// Parse a policy from the HA-published JSON value. `Ok(None)` when the
+/// value is `null` (no published policy yet); `Err(())` for any malformed
+/// value, so a corrupt policy fails closed instead of opening the gate.
+pub fn parse_policy(value: &serde_json::Value) -> Result<Option<Policy>, ()> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value(value.clone())
+        .map(Some)
+        .map_err(|_| ())
 }
 
 /// Identity source for a turn.
@@ -118,18 +124,22 @@ pub enum Identity {
     Error,
 }
 
-impl Identity {
-    pub fn from_str(s: &str) -> Option<Self> {
+impl std::str::FromStr for Identity {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "fresh" => Some(Self::Fresh),
-            "turn" => Some(Self::Turn),
-            "stale" => Some(Self::Stale),
-            "none" => Some(Self::None),
-            "error" => Some(Self::Error),
-            _ => None,
+            "fresh" => Ok(Self::Fresh),
+            "turn" => Ok(Self::Turn),
+            "stale" => Ok(Self::Stale),
+            "none" => Ok(Self::None),
+            "error" => Ok(Self::Error),
+            _ => Err(()),
         }
     }
+}
 
+impl Identity {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Fresh => "fresh",
@@ -188,12 +198,17 @@ fn conversations_mode<'a>(
 
 fn mode_decision(mode: Option<&str>, who: &str) -> (Decision, String) {
     match mode {
+        Some("allow") => (Decision::Allow, format!("{who} допущен к ассистенту.")),
         Some("deny") => (Decision::Deny, format!("Разговоры запрещены для {who}.")),
         Some("ask") => (
             Decision::Ask,
             format!("Для {who} требуется подтверждение владельца."),
         ),
-        _ => (Decision::Allow, format!("{who} допущен к ассистенту.")),
+        // Unknown or missing mode: fail closed, never open the gate.
+        _ => (
+            Decision::Deny,
+            format!("Режим не задан или некорректен для {who}."),
+        ),
     }
 }
 
@@ -479,6 +494,7 @@ impl PendingStore {
         text: &str,
         speaker: Option<&str>,
         policy: Option<&Policy>,
+        identity: Option<Identity>,
         now: f64,
     ) -> (&'static str, Option<String>) {
         let Some(pending) = self.get(conv_id, now).cloned() else {
@@ -493,6 +509,14 @@ impl PendingStore {
         if kind == ConfirmationKind::No {
             self.pop(conv_id);
             return ("denied", None);
+        }
+        // A `yes` only counts from a trusted identity of this turn:
+        // stale/none/error names must not confirm on a previous reading.
+        if matches!(
+            identity,
+            Some(Identity::Stale | Identity::None | Identity::Error)
+        ) {
+            return ("pending", None);
         }
         if let Some(policy) = policy {
             let Some(speaker) = speaker else {
@@ -564,7 +588,8 @@ pub fn evaluate_turn(
     if let Some(pending) = pending.filter(|p| p.expires_at > now && p.agent_id == agent_id) {
         let mut store = PendingStore::new();
         store.entries.insert("conv".to_string(), pending.clone());
-        let (status, original) = store.confirm("conv", agent_id, text, speaker, policy, now);
+        let (status, original) =
+            store.confirm("conv", agent_id, text, speaker, policy, identity, now);
         return match status {
             "denied" => TurnOutcome {
                 kind: TurnKind::Denied,
@@ -831,6 +856,7 @@ mod tests {
                 "включи свет",
                 Some("Owner Name"),
                 None,
+                None,
                 100.0
             ),
             ("pending", None)
@@ -843,6 +869,7 @@ mod tests {
                 "подтверждаю",
                 Some("Owner Name"),
                 None,
+                None,
                 100.0
             ),
             ("pending", None)
@@ -853,6 +880,7 @@ mod tests {
                 AGENT,
                 "Не подтверждаю!",
                 Some("Owner Name"),
+                None,
                 None,
                 100.0
             ),
@@ -868,6 +896,7 @@ mod tests {
                 "подтверждаю",
                 Some("Guest Name"),
                 None,
+                None,
                 100.0
             ),
             ("pending", None)
@@ -879,6 +908,7 @@ mod tests {
                 AGENT,
                 "Подтверждаю!",
                 Some("owner name"),
+                None,
                 None,
                 100.0
             ),
@@ -895,6 +925,7 @@ mod tests {
                 "подтверждаю",
                 Some("Guest Name"),
                 Some(&p),
+                None,
                 100.0
             ),
             ("pending", None)
@@ -907,6 +938,7 @@ mod tests {
                 "подтверждаю",
                 Some("Owner Name"),
                 Some(&p),
+                None,
                 100.0
             ),
             ("confirmed", Some("открой дверь".to_string()))
@@ -970,5 +1002,71 @@ mod tests {
             100.0,
         );
         assert_eq!(out.kind, TurnKind::Execute);
+    }
+
+    #[test]
+    fn malformed_policy_is_error_not_open() {
+        assert!(parse_policy(&serde_json::json!(false)).is_err());
+        assert!(parse_policy(&serde_json::json!("owner")).is_err());
+        assert!(parse_policy(&serde_json::json!({ "drafts": 3 })).is_err());
+        assert_eq!(parse_policy(&serde_json::Value::Null), Ok(None));
+        assert!(parse_policy(&serde_json::json!({ "drafts": {}, "matrix": {} })).is_ok());
+    }
+
+    #[test]
+    fn unknown_mode_fails_closed() {
+        let mut p = policy();
+        p.matrix
+            .get_mut("guest")
+            .unwrap()
+            .insert("conversations".to_string(), "denny".to_string());
+        assert_eq!(
+            gate(&p, AGENT, Some("Guest Name"), Some(Identity::Fresh)),
+            Decision::Deny
+        );
+        let mut p = policy();
+        p.matrix.get_mut("owner").unwrap().remove("conversations");
+        assert_eq!(
+            gate(&p, AGENT, Some("Owner Name"), Some(Identity::Fresh)),
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn stale_identity_cannot_confirm() {
+        let p = policy();
+        let mut store = PendingStore::new();
+        store.set(
+            "conv-stale",
+            AGENT,
+            Some("Guest Name"),
+            "открой дверь",
+            100.0,
+        );
+        assert_eq!(
+            store.confirm(
+                "conv-stale",
+                AGENT,
+                "подтверждаю",
+                Some("Owner Name"),
+                Some(&p),
+                Some(Identity::Stale),
+                100.0
+            ),
+            ("pending", None)
+        );
+        assert!(store.get("conv-stale", 100.0).is_some());
+        assert_eq!(
+            store.confirm(
+                "conv-stale",
+                AGENT,
+                "подтверждаю",
+                Some("Owner Name"),
+                Some(&p),
+                Some(Identity::Turn),
+                100.0
+            ),
+            ("confirmed", Some("открой дверь".to_string()))
+        );
     }
 }

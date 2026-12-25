@@ -26,8 +26,8 @@
 use std::io::Read;
 
 use pulsar_voice::{
-    ASK_TTL_SECS, ConfirmationKind, Identity, Pending, PendingStore, TurnKind,
-    confirmation_kind, default_matrix, evaluate_turn, is_fresh, parse_policy, policy_gate,
+    ASK_TTL_SECS, ConfirmationKind, Identity, Pending, PendingStore, TurnKind, confirmation_kind,
+    default_matrix, evaluate_turn, is_fresh, parse_policy, policy_gate,
 };
 use serde_json::{Value, json};
 
@@ -56,16 +56,17 @@ fn f64_field(req: &Value, key: &str) -> Result<f64, Value> {
 fn identity_field(req: &Value) -> Result<Option<Identity>, Value> {
     match opt_str_field(req, "identity")? {
         None => Ok(None),
-        Some(raw) => Identity::from_str(raw)
+        Some(raw) => raw
+            .parse::<Identity>()
             .map(Some)
-            .ok_or_else(|| err("unknown identity")),
+            .map_err(|_| err("unknown identity")),
     }
 }
 
 fn policy_field(req: &Value) -> Result<Option<pulsar_voice::Policy>, Value> {
     match req.get("policy") {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => Ok(parse_policy(value)),
+        Some(value) => parse_policy(value).map_err(|_| err("invalid policy")),
     }
 }
 
@@ -153,11 +154,19 @@ fn handle(req: &Value) -> (Value, i32) {
             let text = str_field(req, "text").ok_or_else(|| err("field text is required"))?;
             let speaker = opt_str_field(req, "speaker")?;
             let policy = policy_field(req)?;
+            let identity = identity_field(req)?;
             let now = f64_field(req, "now")?;
             let mut store = PendingStore::new();
             store.insert("conv", pending);
-            let (status, original) =
-                store.confirm("conv", agent_id, text, speaker, policy.as_ref(), now);
+            let (status, original) = store.confirm(
+                "conv",
+                agent_id,
+                text,
+                speaker,
+                policy.as_ref(),
+                identity,
+                now,
+            );
             Ok(json!({ "status": status, "original": original }))
         }
         "default_matrix" => Ok(json!({ "matrix": default_matrix() })),
@@ -285,5 +294,25 @@ mod tests {
         let (resp, _) = handle(&json!({ "op": "default_matrix" }));
         assert_eq!(resp["matrix"]["owner"]["conversations"], "allow");
         assert_eq!(resp["matrix"]["guest"]["climate"], "deny");
+    }
+
+    #[test]
+    fn malformed_policy_errors_and_stale_confirm_pending() {
+        let (resp, code) = handle(&json!({
+            "op": "gate", "policy": false, "agent_id": AGENT,
+            "speaker": "Owner Name", "identity": "turn",
+        }));
+        assert_eq!(code, 2);
+        assert!(resp["error"].is_string());
+        let pending = json!({
+            "agent_id": AGENT, "speaker": "Guest Name",
+            "text": "открой дверь", "expires_at": 200.0,
+        });
+        let (resp, _) = handle(&json!({
+            "op": "confirm", "pending": pending, "agent_id": AGENT,
+            "text": "подтверждаю", "speaker": "Owner Name",
+            "identity": "stale", "policy": policy_json(), "now": 100.0,
+        }));
+        assert_eq!(resp["status"], "pending");
     }
 }
