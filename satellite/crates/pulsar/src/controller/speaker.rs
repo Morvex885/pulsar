@@ -527,12 +527,11 @@ impl Controller {
             Err(e) => self.reply(t, Err(e)),
         }
     }
-    pub(super) fn enroll_wake(&mut self, level_db: f32) {
+    pub(super) fn enroll_wake(&mut self, model: &str, level_db: f32) {
         // Даже не открывая образец, занимаем этот wake: соседям не нужна учебная фраза.
         self.cancel_arbitration();
         if self.arbitration_on() {
-            self.arbiter
-                .claim(&self.active_wake_word, level_db, true, false);
+            self.arbiter.claim(model, level_db, true, false);
         }
     }
     pub(super) fn start_sample(

@@ -849,6 +849,39 @@ fn followup_needs_ha_request_success_and_nonzero_duration() {
 }
 
 #[test]
+fn followup_stops_after_wake_config_change_even_with_late_ha_events() {
+    let configured = ("alisa", "yandex");
+    for changed in [("yandex", "alisa"), ("alisa", ""), ("alisa", "yasmina")] {
+        let mut f = Followup::default();
+        f.on_wake_config(configured, changed);
+        f.on_event(VaEvent::RunStart, false);
+        f.on_event(VaEvent::IntentEnd, true);
+        assert!(!f.should_continue(true, 10, false));
+        f.on_wake_config(changed, configured);
+        assert!(!f.should_continue(true, 10, false));
+    }
+
+    let mut f = Followup::default();
+    f.on_event(VaEvent::IntentEnd, true);
+    f.on_wake_config(configured, configured);
+    assert!(f.should_continue(true, 10, false));
+    f.on_wake_config(configured, ("yandex", "alisa"));
+    assert!(!f.should_continue(true, 10, false));
+
+    // Новый явно начатый диалог уже использует новую конфигурацию.
+    f = Followup::default();
+    f.on_event(VaEvent::IntentEnd, true);
+    assert!(f.should_continue(true, 10, false));
+}
+
+#[test]
+fn followup_wake_phrase_only_needed_for_second_assist() {
+    assert_eq!(followup_wake_phrase("Алиса", false), "");
+    assert_eq!(followup_wake_phrase("Яндекс", true), "Яндекс");
+    assert_eq!(followup_wake_phrase("", false), "");
+}
+
+#[test]
 fn followup_error_after_true_cannot_reopen_after_successful_tts() {
     let mut f = Followup::default();
     f.on_event(VaEvent::IntentEnd, true);

@@ -123,10 +123,14 @@ impl Echo {
                 t.seconds_left,
                 b(t.is_active)
             ),
-            ApiEvent::ActiveWakeWords { request, id } => {
+            ApiEvent::ActiveWakeWords {
+                request,
+                id,
+                second,
+            } => {
                 println!("HOOK active_wake_words {id}");
-                self.api
-                    .set_active_wake_words(Some(request), vec![id], None);
+                let ids = [Some(id), second].into_iter().flatten().collect();
+                self.api.set_active_wake_words(Some(request), ids, None);
             }
             ApiEvent::MediaCommand(c) => {
                 // An unknown command value from the wire arrives as None (has_cmd=0 here); the

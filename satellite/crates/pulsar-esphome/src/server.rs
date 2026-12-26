@@ -1644,7 +1644,7 @@ impl Server {
         }
     }
 
-    /// `phrase` empty: started by the button or to continue a conversation.
+    /// Пустая `phrase` означает запрос без wake word; выбор фразы за контроллером.
     fn voice_request_start(&mut self, run: u64, phrase: &str) {
         self.run = run;
         self.voice_stale = false;

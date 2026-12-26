@@ -71,6 +71,7 @@ pub struct Settings {
     /// User ring light.
     pub light: LightState,
     pub wake_word: String,
+    pub second_wake_word: String,
     /// Фраза была сохранена или выбрана; до этого `wake_word=` не пишется.
     pub has_wake_word: bool,
     /// POSIX TZ (the default matches what the Yandex firmware showed); updated from HA.
@@ -101,6 +102,7 @@ pub struct Settings {
     /// есть.
     pub mic_gain_db: u32,
     pub assist_gain_db: i32,
+    pub assist_gain_2_db: i32,
     /// Stem of `pulsar_hw::case_colors()`, "" = none.
     pub led_case_color: String,
     /// Release being installed. Still set after a restart into another version: that release
@@ -131,6 +133,7 @@ impl Default for Settings {
             clock_scroll_ms: 400,
             light: LightState::default(),
             wake_word: "alisa".into(),
+            second_wake_word: String::new(),
             has_wake_word: false,
             tz: "MSK-3".into(),
             auto_update: false,
@@ -151,6 +154,7 @@ impl Default for Settings {
             // см. docs/voice.md, «Голосовой ассистент HA (ESPHome)»
             mic_gain_db: 0,
             assist_gain_db: 0,
+            assist_gain_2_db: 0,
             led_case_color: String::new(),
             update_attempt: String::new(),
             zigbee_role: Mode::Off,
@@ -211,6 +215,7 @@ impl Settings {
     /// invalid byte becomes U+FFFD. Such values never come from HA (its strings are UTF-8) nor
     /// from either daemon's own writes.
     pub fn parse(&mut self, text: &[u8]) {
+        self.second_wake_word.clear();
         self.language = Language::default();
         self.thinking_sound = None;
         for line in text.split(|&b| b == b'\n') {
@@ -245,6 +250,7 @@ impl Settings {
                 b"light_g" => self.light.g = fv,
                 b"light_b" => self.light.b = fv,
                 b"light_effect" => self.light.effect = v,
+                b"wake_word_2" => self.second_wake_word = v,
                 b"wake_word" => {
                     self.wake_word = v;
                     self.has_wake_word = true;
@@ -283,6 +289,11 @@ impl Settings {
                         self.assist_gain_db = db;
                     }
                 }
+                b"assist_gain_2_db" => {
+                    if let Some(db) = pulsar_esphome::assist_gain_db(fv) {
+                        self.assist_gain_2_db = db;
+                    }
+                }
                 b"mic_gain_db" => {
                     if let Some(db) = pulsar_esphome::mic_gain_db(fv) {
                         self.mic_gain_db = db;
@@ -308,6 +319,11 @@ impl Settings {
     pub fn serialize(&self) -> String {
         let f = |v: f32| g6(f64::from(v));
         let b = |v: bool| u8::from(v);
+        let second = if self.second_wake_word.is_empty() {
+            String::new()
+        } else {
+            format!("wake_word_2={}\n", self.second_wake_word)
+        };
         let (wake_key, wake_word, wake_end) = if self.has_wake_word {
             ("wake_word=", self.wake_word.as_str(), "\n")
         } else {
@@ -316,14 +332,14 @@ impl Settings {
         format!(
             "volume2={}\nvolume={}\nmuted={}\nmic_muted={}\nclock_on={}\nclock_brightness={}\n\
              clock_scroll_ms={}\nlight_on={}\nlight_brightness={}\nlight_r={}\nlight_g={}\n\
-             light_b={}\nlight_effect={}\n{wake_key}{wake_word}{wake_end}tz={}\n\
+             light_b={}\nlight_effect={}\n{wake_key}{wake_word}{wake_end}{second}tz={}\n\
              auto_update={}\nupdate_attempt={}\nzigbee_role={}\nzigbee_flash_failed={:x}\n\
              nearest_answers={}\nmusic_viz={}\n\
              led_speed={}\nvoice_indication={}\nthinking_sound={}\nled_case_color={}\nclock_music={}\n\
              clock_auto_brightness={}\nfollowup_duration_s={}\nclock_format={}\n\
              command_start_offset_ms={}\nclock_spoken_numbers={}\nmic_gain_db={}\n\
              wake_sound={}\nclock_colon_blink={}\nbluetooth_enabled={}\nlanguage={}\n\
-             assist_gain_db={}\n",
+             assist_gain_db={}\nassist_gain_2_db={}\n",
             f(self.volume),
             f(self.volume_legacy),
             b(self.muted),
@@ -360,6 +376,7 @@ impl Settings {
             b(self.bluetooth_enabled),
             self.language.code(),
             self.assist_gain_db,
+            self.assist_gain_2_db,
         )
     }
 

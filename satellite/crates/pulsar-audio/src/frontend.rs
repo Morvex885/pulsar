@@ -59,6 +59,7 @@ pub enum FrontendEvent {
     /// rounded to 0.1 dB; -100 = no data.
     Wake {
         epoch: VoiceEpoch,
+        model: PathBuf,
         phrase: String,
         level_db: f32,
         /// 16 кГц моно от точки хита спотера (`spotter_get_unhandled_nbytes`, сдвиг
@@ -85,6 +86,7 @@ pub enum FrontendEvent {
     WakeModel {
         id: Option<ModelId>,
         dir: PathBuf,
+        second: PathBuf,
         ok: bool,
     },
 }
@@ -133,6 +135,23 @@ pub fn spawn(
     command_model_dir: Option<PathBuf>,
     voice_enabled: bool,
 ) -> (FrontendHandle, UnboundedReceiver<FrontendEvent>) {
+    spawn_with_models(
+        model,
+        wake_model_dirs,
+        None,
+        command_model_dir,
+        voice_enabled,
+    )
+}
+
+/// Запуск с необязательной второй моделью. Обе загружаются до начала обработки.
+pub fn spawn_with_models(
+    model: &'static Model,
+    wake_model_dirs: Vec<PathBuf>,
+    second_model_dir: Option<PathBuf>,
+    command_model_dir: Option<PathBuf>,
+    voice_enabled: bool,
+) -> (FrontendHandle, UnboundedReceiver<FrontendEvent>) {
     let (tx, rx) = unbounded_channel();
     let mut inner = Inner {
         shared: Arc::new(Shared::new(voice_enabled)),
@@ -140,11 +159,16 @@ pub fn spawn(
         threads: Vec::new(),
         frame: 0,
         initial_wake_model: PathBuf::new(),
+        initial_second_model: PathBuf::new(),
         _events: tx.clone(),
     };
     let command_dir = command_model_dir.filter(|d| !d.as_os_str().is_empty());
     let started = match Engine::start(model, &wake_model_dirs, command_dir.as_deref()) {
-        Some(eng) => {
+        Some(mut eng) => {
+            if let Some(dir) = second_model_dir {
+                eng.load_second(dir);
+            }
+            inner.initial_second_model = eng.second_dir().to_path_buf();
             inner.frame = eng.frame();
             inner.initial_wake_model = eng.wake_dir().to_path_buf();
             inner
@@ -158,6 +182,7 @@ pub fn spawn(
         inner.stop();
         inner.frame = 0;
         inner.initial_wake_model = PathBuf::new();
+        inner.initial_second_model = PathBuf::new();
         error!("{}", msg::frontend_start_failed(language()));
     }
     (
@@ -173,9 +198,13 @@ impl FrontendHandle {
     /// приходит событием [`FrontendEvent::WakeModel`] с возвращённым id. Новый запрос до
     /// применения вытесняет прежний; пустой путь отменяет ожидающий запрос, события нет.
     pub fn set_model(&self, dir: PathBuf) -> ModelId {
+        self.set_models(dir, None)
+    }
+
+    pub fn set_models(&self, dir: PathBuf, second: Option<PathBuf>) -> ModelId {
         let s = &self.inner.shared;
         let id = ModelId(s.next_model.fetch_add(1, Relaxed));
-        *lock(&s.pending_model) = (!dir.as_os_str().is_empty()).then_some((id, dir));
+        *lock(&s.pending_model) = (!dir.as_os_str().is_empty()).then_some((id, dir, second));
         id
     }
 
@@ -248,6 +277,10 @@ impl FrontendHandle {
         &self.inner.initial_wake_model
     }
 
+    pub fn initial_second_model(&self) -> &Path {
+        &self.inner.initial_second_model
+    }
+
     /// Every block read from ALSA, interleaved as captured (`capture_channels` per frame), goes
     /// to `tap` while one is set (frontend_probe --record).
     pub fn set_raw_tap(&self, tap: Option<UnboundedSender<Vec<i16>>>) {
@@ -261,6 +294,8 @@ impl FrontendHandle {
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+type ModelRequest = (ModelId, PathBuf, Option<PathBuf>);
 
 /// Written by the handle, read by the threads (and the counters the other way round).
 struct Shared {
@@ -277,7 +312,7 @@ struct Shared {
     command_offset_ms: AtomicI32,
     mic_gain_db: AtomicU32,
     music: AtomicBool,
-    pending_model: Mutex<Option<(ModelId, PathBuf)>>,
+    pending_model: Mutex<Option<ModelRequest>>,
     next_model: AtomicU64,
     tap_on: AtomicBool,
     tap: Mutex<Option<UnboundedSender<Vec<i16>>>>,
@@ -375,6 +410,7 @@ struct Inner {
     /// Samples per VQE output chunk; 0 without a running engine.
     frame: usize,
     initial_wake_model: PathBuf,
+    initial_second_model: PathBuf,
     // Keeps the event channel open: without a front-end, recv() waits forever instead of
     // returning None.
     _events: UnboundedSender<FrontendEvent>,
@@ -921,16 +957,17 @@ fn update_spotter_epoch(
     previous: &mut Option<VoiceEpoch>,
     current: VoiceEpoch,
     tx: &UnboundedSender<FrontendEvent>,
-    restart: impl FnOnce() -> Option<PathBuf>,
+    restart: impl FnOnce() -> Option<(PathBuf, PathBuf)>,
 ) {
     // Иначе первое подтверждение после mute может закончить фразу из старой эпохи.
     if previous
         .replace(current)
         .is_some_and(|epoch| epoch != current)
-        && let Some(dir) = restart()
+        && let Some((dir, second)) = restart()
     {
         let _ = tx.send(FrontendEvent::WakeModel {
             id: None,
+            second,
             ok: !dir.as_os_str().is_empty(),
             dir,
         });
@@ -965,8 +1002,8 @@ fn processing(
 
     while shared.running() {
         let pending = lock(&shared.pending_model).take();
-        if let Some((id, requested)) = pending {
-            let ok = eng.set_wake_model(&requested);
+        if let Some((id, requested, second)) = pending {
+            let ok = eng.select_models(&requested, second.as_deref());
             if !ok {
                 error!(
                     "{}",
@@ -976,6 +1013,7 @@ fn processing(
             let dir = eng.wake_dir().to_path_buf();
             let _ = tx.send(FrontendEvent::WakeModel {
                 id: Some(id),
+                second: eng.second_dir().to_path_buf(),
                 dir,
                 ok,
             });
@@ -1063,7 +1101,13 @@ fn processing(
             None => ring.clear(),
         }
 
-        let hits = eng.feed_wake();
+        let first = eng.feed_wake();
+        let other = eng.feed_second();
+        let (hits, model) = if first.is_empty() {
+            (other, eng.second_dir())
+        } else {
+            (first, eng.wake_dir())
+        };
         if !hits.is_empty() {
             let level_db = wake_level_db(&level_hist.values);
             let speech_end = level_hist.speech_end_ms();
@@ -1086,6 +1130,7 @@ fn processing(
                 shared.wake_pending.fetch_add(1, Relaxed);
                 let _ = tx.send(FrontendEvent::Wake {
                     epoch,
+                    model: model.to_path_buf(),
                     phrase: hit.phrase,
                     level_db,
                     preroll,
@@ -1113,19 +1158,23 @@ mod tests {
         update_spotter_epoch(&mut previous, VoiceEpoch(0), &tx, || {
             panic!("initial epoch already has a fresh spotter")
         });
-        update_spotter_epoch(&mut previous, VoiceEpoch(2), &tx, || Some(PathBuf::new()));
+        update_spotter_epoch(&mut previous, VoiceEpoch(2), &tx, || {
+            Some((PathBuf::new(), PathBuf::new()))
+        });
         update_spotter_epoch(&mut previous, VoiceEpoch(2), &tx, || {
             panic!("same epoch must not restart the spotter")
         });
         let model = PathBuf::from("alisa");
-        update_spotter_epoch(&mut previous, VoiceEpoch(4), &tx, || Some(model.clone()));
+        update_spotter_epoch(&mut previous, VoiceEpoch(4), &tx, || {
+            Some((model.clone(), PathBuf::new()))
+        });
         assert!(matches!(
             rx.try_recv().unwrap(),
-            FrontendEvent::WakeModel { id: None, dir, ok: false } if dir.as_os_str().is_empty()
+            FrontendEvent::WakeModel { id: None, dir, ok: false, .. } if dir.as_os_str().is_empty()
         ));
         assert!(matches!(
             rx.try_recv().unwrap(),
-            FrontendEvent::WakeModel { id: None, dir, ok: true } if dir == model
+            FrontendEvent::WakeModel { id: None, dir, ok: true, .. } if dir == model
         ));
         assert!(rx.try_recv().is_err());
     }
@@ -1166,6 +1215,7 @@ mod tests {
         ring.push(&[0.5, 0.75], 1.0).unwrap();
         let wake = FrontendEvent::Wake {
             epoch: before_mute,
+            model: "alisa".into(),
             phrase: "Алиса".to_owned(),
             level_db: -20.0,
             preroll: ring.tail(2),
@@ -1213,6 +1263,7 @@ mod tests {
         let wake = FrontendEvent::Wake {
             epoch: sample,
             phrase: "Алиса".to_owned(),
+            model: "alisa".into(),
             level_db: -20.0,
             preroll: ring.tail(2),
         };
