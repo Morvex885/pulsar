@@ -215,6 +215,7 @@ pub struct Controller {
     hw_mic_muted: bool,
     error_shown: bool,
     wake_switch: logic::WakeSwitch,
+    active_wake_word: String,
     dialog_wake_phrase: String,
     unlisted_wake_word: Option<WakeWordInfo>,
     // Wake arbitration: the window between our claim and the decision. Microphone audio and a
@@ -550,7 +551,7 @@ impl Controller {
             && pulsar_audio::engine::MODEL_FILES
                 .iter()
                 .all(|f| model_dir(&st.second_wake_word).join(f).is_file()))
-            .then(|| model_dir(&st.second_wake_word));
+        .then(|| model_dir(&st.second_wake_word));
         let (mic, mic_rx) = pulsar_audio::spawn_with_models(
             model,
             wake_dirs,
@@ -703,6 +704,7 @@ impl Controller {
             hw_mic_muted,
             error_shown: false,
             wake_switch: logic::WakeSwitch::default(),
+            active_wake_word: String::new(),
             dialog_wake_phrase: String::new(),
             unlisted_wake_word,
             arbitrating: false,

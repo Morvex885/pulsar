@@ -430,13 +430,7 @@ impl Controller {
 
     // ---------------- wake word ----------------
 
-    pub(super) fn on_wake(
-        &mut self,
-        model: &str,
-        phrase: &str,
-        level_db: f32,
-        preroll: Vec<i16>,
-    ) {
+    pub(super) fn on_wake(&mut self, model: &str, phrase: &str, level_db: f32, preroll: Vec<i16>) {
         if self.mic_muted() || model.is_empty() {
             return;
         }
@@ -600,7 +594,9 @@ impl Controller {
             PipelineStart::Announcement { route, question } => {
                 (Some(route), question, false, String::new())
             }
-            PipelineStart::WakeWord(phrase) | PipelineStart::Arbitrated(phrase) => (None, None, true, phrase),
+            PipelineStart::WakeWord(phrase) | PipelineStart::Arbitrated(phrase) => {
+                (None, None, true, phrase)
+            }
             PipelineStart::Followup => (None, None, false, self.dialog_wake_phrase.clone()),
             PipelineStart::Button => (None, None, true, String::new()),
             PipelineStart::Automatic => (None, None, false, String::new()),

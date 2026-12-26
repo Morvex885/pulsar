@@ -1263,6 +1263,7 @@ mod tests {
         let wake = FrontendEvent::Wake {
             epoch: sample,
             phrase: "Алиса".to_owned(),
+            model: "alisa".into(),
             level_db: -20.0,
             preroll: ring.tail(2),
         };

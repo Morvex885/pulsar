@@ -507,6 +507,7 @@ impl Controller {
             warn!("{}", messages::wake_model_failed(language(), &id));
         }
         let (request, changed) = self.wake_switch.report(&mut self.st, req, &id, ok);
+        self.active_wake_word.clone_from(&id);
         let second_changed = req.is_some() && ok && self.st.second_wake_word != second;
         if second_changed {
             self.st.second_wake_word.clone_from(&second);
