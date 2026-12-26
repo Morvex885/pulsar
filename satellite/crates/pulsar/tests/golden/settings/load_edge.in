@@ -14,3 +14,4 @@ thinking_sound=Radar
 clock_music=Off
 clock_format=bogus
 assist_gain_db=6
+whisper_gain_db=-30

@@ -1439,7 +1439,7 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
             }
             // Включая сервис led_show; нет часов, Lux, аппаратного MUTE, цвета корпуса и
             // Button. Язык станции и звук ожидания доступны и без часов.
-            assert_eq!(keys.len(), 23, "keys: {keys:?}");
+            assert_eq!(keys.len(), 24, "keys: {keys:?}");
             assert!(keys.contains(&45));
             assert!(keys.contains(&44));
             assert!(keys.contains(&key::SELECT_THINKING_SOUND));
@@ -1447,6 +1447,7 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
             assert!(keys.contains(&key::NUMBER_COMMAND_OFFSET));
             assert!(keys.contains(&key::NUMBER_MIC_GAIN));
             assert!(keys.contains(&key::NUMBER_ASSIST_GAIN));
+            assert!(keys.contains(&key::NUMBER_WHISPER_GAIN));
             assert!(keys.contains(&key::ACTION_LED_SHOW));
             assert!(keys.contains(&key::SW_WAKE_SOUND));
             let absent = [
@@ -2014,6 +2015,12 @@ async fn gains_are_universal_config_clamped_and_replayed() {
                         NumberId::MicGain,
                         34.0,
                         &[(-3.0, 0.0), (33.6, 34.0), (99.0, 40.0)][..],
+                    ),
+                    (
+                        key::NUMBER_WHISPER_GAIN,
+                        NumberId::WhisperGain,
+                        -10.0,
+                        &[(-30.0, -20.0), (-7.6, -8.0), (0.0, 0.0), (2.0, 0.0)][..],
                     ),
                     (
                         key::NUMBER_ASSIST_GAIN,

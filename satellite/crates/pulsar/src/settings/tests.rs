@@ -5,7 +5,7 @@
 // `followup_duration_s` (10); `clock_format` (12h в load_odd.in, bogus → 24h в load_edge.in);
 // `command_start_offset_ms` (0); `clock_spoken_numbers` (0); `mic_gain_db` (0);
 // `wake_sound` (1); `clock_colon_blink` (1); `bluetooth_enabled` (0); `language` (ru);
-// `assist_gain_db` (0). `wake_preroll` (бывший
+// `assist_gain_db` (0), `whisper_gain_db` (0). `wake_preroll` (бывший
 // переключатель) больше не пишется и не читается; в load_odd.in остался как неизвестный ключ.
 // `thinking_sound` хранится как метка звука (по умолчанию `Off`).
 // В load_edge.in нет выбранной фразы: в load_edge.out больше нет строки `wake_word=alisa`.

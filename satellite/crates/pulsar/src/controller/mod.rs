@@ -226,6 +226,8 @@ pub struct Controller {
     arb_claim: Option<u64>,
     arb_phrase: String,
     arb_level: f32,
+    arb_whispered: bool,
+    dialog_gain_db: i32,
     arb_audio: Vec<i16>,
     arb_command: String,
     /// Another station answers the wake word just heard.
@@ -455,7 +457,6 @@ impl Controller {
         };
         let (api, api_rx) = pulsar_esphome::spawn(id.clone(), cfg, api_listener);
         let (player, player_rx) = pulsar_media::spawn(model);
-        player.set_assist_gain_db(st.assist_gain_db);
         let (arbiter, arbiter_rx) = arbiter::spawn(id.name.clone(), ports.arbiter);
 
         // Hardware first: UI feedback should work even if HA is not connected.
@@ -546,6 +547,7 @@ impl Controller {
         let initial_wake_word = wake_model_id(mic.initial_wake_model());
         mic.set_command_offset(st.command_start_offset_ms);
         mic.set_mic_gain(st.mic_gain_db);
+        mic.set_whisper_detection(st.whisper_gain_db != 0);
 
         let ss_cfg = SendspinConfig {
             name: id.friendly_name.clone(),
@@ -694,6 +696,8 @@ impl Controller {
             arb_claim: None,
             arb_phrase: String::new(),
             arb_level: -100.0,
+            arb_whispered: false,
+            dialog_gain_db: 0,
             arb_audio: Vec::new(),
             arb_command: String::new(),
             commands_blocked_until_ms: 0,
@@ -948,10 +952,11 @@ impl Controller {
             FrontendEvent::Wake {
                 phrase,
                 level_db,
+                whispered,
                 preroll,
                 ..
             } => {
-                self.on_wake(&phrase, level_db, preroll);
+                self.on_wake(&phrase, level_db, whispered, preroll);
                 // After on_wake has switched streaming on where the wake word starts a request.
                 self.mic.wake_handled();
             }

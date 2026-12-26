@@ -29,13 +29,23 @@ pub(super) enum DialogFailure {
 
 enum PipelineStart {
     Button,
-    Automatic,
     Announcement {
         route: AnnounceRoute,
         question: Option<Question>,
     },
-    WakeWord,
-    Arbitrated(String),
+    Followup,
+    WakeWord(bool),
+    Arbitrated(String, bool),
+}
+
+impl PipelineStart {
+    fn dialog_gain(&self, configured: i32, current: i32) -> i32 {
+        match self {
+            Self::Followup => current,
+            Self::WakeWord(true) | Self::Arbitrated(_, true) => configured,
+            _ => 0,
+        }
+    }
 }
 
 const QUESTION_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -429,7 +439,13 @@ impl Controller {
 
     // ---------------- wake word ----------------
 
-    pub(super) fn on_wake(&mut self, phrase: &str, level_db: f32, preroll: Vec<i16>) {
+    pub(super) fn on_wake(
+        &mut self,
+        phrase: &str,
+        level_db: f32,
+        whispered: bool,
+        preroll: Vec<i16>,
+    ) {
         if self.mic_muted() || self.active_wake_word.is_empty() {
             return;
         }
@@ -461,7 +477,7 @@ impl Controller {
         // Станция, проигравшая прошлый арбитраж, может ответить на новый wake.
         self.commands_blocked_until_ms = 0;
         if !self.arbitration_on() || (!voice && self.bt.is_none()) {
-            return self.answer_wake(PipelineStart::WakeWord, preroll, voice);
+            return self.answer_wake(PipelineStart::WakeWord(whispered), preroll, voice);
         }
         self.arbitrating = true;
         self.arb_phrase.clear();
@@ -475,6 +491,7 @@ impl Controller {
         }
         self.update_ui();
         self.arb_level = level_db;
+        self.arb_whispered = whispered;
         self.arb_claim = Some(if voice {
             let busy = self.phase == Phase::Speaking || self.announcing;
             self.arbiter
@@ -556,7 +573,11 @@ impl Controller {
         // Capture keeps streaming into the new dialog: switching it off here could drop the
         // chunk between the preroll and live audio.
         let phrase = std::mem::take(&mut self.arb_phrase);
-        self.answer_wake(PipelineStart::Arbitrated(phrase), audio, voice);
+        self.answer_wake(
+            PipelineStart::Arbitrated(phrase, self.arb_whispered),
+            audio,
+            voice,
+        );
         if !command.is_empty() {
             // Другая фраза уже заняла окно, но осталась запросом к HA.
             self.bt_voice_until_ms = 0;
@@ -589,19 +610,20 @@ impl Controller {
 
     /// The only way into LISTENING (the watchdog bounds it).
     fn start_pipeline(&mut self, start: PipelineStart, preroll: Vec<i16>) {
+        let dialog_gain_db = start.dialog_gain(self.st.whisper_gain_db, self.dialog_gain_db);
         let (announce, question, explicit, phrase) = match start {
             PipelineStart::Announcement { route, question } => {
                 (Some(route), question, false, String::new())
             }
-            PipelineStart::WakeWord => (
+            PipelineStart::WakeWord(_) => (
                 None,
                 None,
                 true,
                 logic::wake_word_phrase(&self.active_wake_word).to_owned(),
             ),
-            PipelineStart::Arbitrated(phrase) => (None, None, true, phrase),
+            PipelineStart::Arbitrated(phrase, _) => (None, None, true, phrase),
             PipelineStart::Button => (None, None, true, String::new()),
-            PipelineStart::Automatic => (None, None, false, String::new()),
+            PipelineStart::Followup => (None, None, false, String::new()),
         };
         let kind = question.as_ref().map_or(QuestionKind::Plain, |q| q.kind);
         if self.mic_muted() {
@@ -655,6 +677,7 @@ impl Controller {
         if kind == QuestionKind::Plain {
             self.thinking.begin_request(self.st.thinking_sound);
         }
+        self.dialog_gain_db = dialog_gain_db;
         info!("{}", messages::voice_start(language(), &phrase));
         self.commands_blocked_until_ms = 0;
         self.phase = Phase::Listening;
@@ -680,7 +703,7 @@ impl Controller {
             logic::WakeCue::Keep => {}
             logic::WakeCue::Sound => {
                 let sound = format!("{SOUNDS}{}", self.model.wake_sound);
-                self.speaker_hold = Some(self.player.play(Channel::Announce, vec![sound]));
+                self.speaker_hold = Some(self.player.play_assist_cue(sound, self.dialog_gain_db));
             }
             logic::WakeCue::Cut => self.player.stop(Channel::Announce),
         }
@@ -950,6 +973,8 @@ impl Controller {
         self.update_ui();
         let url = self.tts_url.clone();
         let dialog = self.dialog;
+        self.player
+            .set_assist_gain_db(self.st.assist_gain_db, self.dialog_gain_db);
         let id = self.player.play_speech(url);
         self.pending.insert(id, Pending::Tts { dialog });
     }
@@ -990,7 +1015,7 @@ impl Controller {
         ) {
             // Продолжение слушает, пока часы дочитывают предыдущий ответ.
             let display = std::mem::take(&mut self.speech_display);
-            self.start_pipeline(PipelineStart::Automatic, Vec::new());
+            self.start_pipeline(PipelineStart::Followup, Vec::new());
             self.speech_display = display;
             self.speech_display.followup();
             self.update_speech_number();
@@ -1038,6 +1063,7 @@ impl Controller {
         }
         self.drop_unfinished_verification();
         self.identity_reset(false);
+        self.dialog_gain_db = 0;
         self.stop_thinking_sound();
         self.timers.cancel(Tk::FollowupWait);
         // The dialog may end before its run does (answer cut short, cancel, timeout): stop the
@@ -1137,7 +1163,8 @@ impl Controller {
         self.closing_earcon = true;
         self.earcon_seq += 1;
         let seq = self.earcon_seq;
-        self.play_announce(vec![path], Pending::Earcon { seq });
+        let id = self.player.play_assist_cue(path, self.dialog_gain_db);
+        self.pending.insert(id, Pending::Earcon { seq });
     }
 
     pub(super) fn play_no_reply_cue(&mut self) {
@@ -1654,6 +1681,27 @@ mod tests {
                 SampleEvent::from_voice(ev, "", "stt-stream-failed"),
                 SampleEvent::Cancel
             );
+        }
+    }
+
+    #[test]
+    fn only_followups_inherit_whisper() {
+        use PipelineStart::*;
+        for start in [WakeWord(true), Arbitrated("alice".into(), true)] {
+            let gain = start.dialog_gain(-18, 0);
+            assert_eq!(gain, -18);
+            assert_eq!(Followup.dialog_gain(-10, gain), gain);
+        }
+        for start in [
+            Button,
+            Announcement {
+                route: AnnounceRoute::default(),
+                question: None,
+            },
+            WakeWord(false),
+            Arbitrated("alice".into(), false),
+        ] {
+            assert_eq!(start.dialog_gain(-20, -18), 0);
         }
     }
 }

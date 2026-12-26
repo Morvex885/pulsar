@@ -101,6 +101,7 @@ pub struct Settings {
     /// есть.
     pub mic_gain_db: u32,
     pub assist_gain_db: i32,
+    pub whisper_gain_db: i32,
     /// Stem of `pulsar_hw::case_colors()`, "" = none.
     pub led_case_color: String,
     /// Release being installed. Still set after a restart into another version: that release
@@ -151,6 +152,7 @@ impl Default for Settings {
             // см. docs/voice.md, «Голосовой ассистент HA (ESPHome)»
             mic_gain_db: 0,
             assist_gain_db: 0,
+            whisper_gain_db: 0,
             led_case_color: String::new(),
             update_attempt: String::new(),
             zigbee_role: Mode::Off,
@@ -283,6 +285,11 @@ impl Settings {
                         self.assist_gain_db = db;
                     }
                 }
+                b"whisper_gain_db" => {
+                    if let Some(db) = pulsar_esphome::whisper_gain_db(fv) {
+                        self.whisper_gain_db = db;
+                    }
+                }
                 b"mic_gain_db" => {
                     if let Some(db) = pulsar_esphome::mic_gain_db(fv) {
                         self.mic_gain_db = db;
@@ -323,7 +330,7 @@ impl Settings {
              clock_auto_brightness={}\nfollowup_duration_s={}\nclock_format={}\n\
              command_start_offset_ms={}\nclock_spoken_numbers={}\nmic_gain_db={}\n\
              wake_sound={}\nclock_colon_blink={}\nbluetooth_enabled={}\nlanguage={}\n\
-             assist_gain_db={}\n",
+             assist_gain_db={}\nwhisper_gain_db={}\n",
             f(self.volume),
             f(self.volume_legacy),
             b(self.muted),
@@ -360,6 +367,7 @@ impl Settings {
             b(self.bluetooth_enabled),
             self.language.code(),
             self.assist_gain_db,
+            self.whisper_gain_db,
         )
     }
 
