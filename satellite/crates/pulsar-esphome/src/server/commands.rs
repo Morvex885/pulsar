@@ -319,6 +319,12 @@ impl Server {
                 };
                 (NumberId::AssistGain, db as f32)
             }
+            key::NUMBER_WHISPER_GAIN => {
+                let Some(db) = crate::whisper_gain_db(v) else {
+                    return;
+                };
+                (NumberId::WhisperGain, db as f32)
+            }
             _ => return,
         };
         self.emit(ApiEvent::Number(id, v));

@@ -127,6 +127,7 @@ impl Controller {
         );
         api.publish_number(NumberId::MicGain, self.st.mic_gain_db as f32);
         api.publish_number(NumberId::AssistGain, self.st.assist_gain_db as f32);
+        api.publish_number(NumberId::WhisperGain, self.st.whisper_gain_db as f32);
         api.publish_select(SelectId::MusicViz, &self.st.music_viz);
         api.publish_select(SelectId::ThinkingSound, self.st.thinking_sound_label());
         api.publish_select(SelectId::ClockMusic, &self.st.clock_music);
@@ -302,7 +303,15 @@ impl Controller {
                     return;
                 };
                 self.st.assist_gain_db = db;
-                self.player.set_assist_gain_db(db);
+                self.player.set_assist_gain_db(db, self.dialog_gain_db);
+                self.api.publish_number(id, db as f32);
+            }
+            NumberId::WhisperGain => {
+                let Some(db) = pulsar_esphome::whisper_gain_db(value) else {
+                    return;
+                };
+                self.st.whisper_gain_db = db;
+                self.mic.set_whisper_detection(db != 0);
                 self.api.publish_number(id, db as f32);
             }
         }
