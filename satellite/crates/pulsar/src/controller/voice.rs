@@ -456,7 +456,7 @@ impl Controller {
             return self.stop_timer_ring();
         }
         if self.enroll_active {
-            return self.enroll_wake(level_db);
+            return self.enroll_wake(model, level_db);
         }
         self.cancel_verification();
         if self.playing_question() || self.listening_question() {
