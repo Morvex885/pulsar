@@ -496,6 +496,11 @@ impl Controller {
                 .set_active_wake_words(Some(request), Vec::new(), None);
             return;
         }
+        // HA меняет селектор до подтверждения загрузки моделей.
+        self.followup.on_wake_config(
+            (&self.active_wake_word, &self.active_second_wake_word),
+            (&id, second.as_deref().unwrap_or("")),
+        );
         info!("{}", messages::wake_requested(language(), &id));
         let req = self
             .mic
@@ -515,6 +520,11 @@ impl Controller {
             warn!("{}", messages::wake_model_failed(language(), &id));
         }
         let (request, changed) = self.wake_switch.report(&mut self.st, req, &id, ok);
+        // Модели могли смениться уже после начала новой реплики во время загрузки.
+        self.followup.on_wake_config(
+            (&self.active_wake_word, &self.active_second_wake_word),
+            (&id, &second),
+        );
         self.active_wake_word.clone_from(&id);
         self.active_second_wake_word.clone_from(&second);
         let second_changed = req.is_some() && ok && self.st.second_wake_word != second;

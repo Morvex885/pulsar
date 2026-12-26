@@ -174,7 +174,7 @@ On memory-constrained speakers, check the operation of two wake models under loa
 | Binary sensor “Hardware mic mute” | Hardware microphone lockout (absent on Mini and Lite). While the switch position is unknown, the microphones are blocked and the sensor is on; the saved HA mute setting is unchanged |
 | Switch “Nearest station answers” | Let the nearest speaker answer (on by default); see [Multiple speakers](#multiple-speakers) |
 
-“Follow-up duration” persists across restarts. Timing starts when HA begins listening for a follow-up. Once you start speaking, the wait ends and your utterance is not cut off. If no one speaks, the conversation ends without an error on the ring. The time limit applies when HA detects the start of speech; with a recognizer that detects the end itself (such as HA Cloud STT v2 from Labs), the setting only enables or disables follow-up. Setting it to 0 also closes an active follow-up window.
+“Follow-up duration” persists across restarts. Timing starts when HA begins listening for a follow-up. Once you start speaking, the wait ends and your utterance is not cut off. If no one speaks, the conversation ends without an error on the ring. The time limit applies when HA detects the start of speech; with a recognizer that detects the end itself (such as HA Cloud STT v2 from Labs), the setting only enables or disables follow-up. Setting it to 0 also closes an active follow-up window. When wake words change, the current reply plays to the end, but the next utterance needs a new activation.
 
 </details>
 
@@ -634,7 +634,7 @@ If startup is not yet confirmed after `enable`, check `ctl.sh status` and `ctl.s
 
 The log is in `/tmp` (cleared at reboot) and rotates at 1 MB. Changing “Language” affects new messages; old logs are not rewritten, and `ctl.sh log` shows the original log. In automations, match the `error:` prefix for Bluetooth and Zigbee errors rather than the translated explanation after it.
 
-Settings (volume, light, clock, wake word, time zone, automatic updates, and language) live in `/data/pulsar/state.conf`. Rolling back to `.prev` preserves the speaker volume. Versions without “Assist response gain” play replies without the offset and may discard it when saving settings.
+Settings (volume, light, clock, wake word, time zone, automatic updates, and language) live in `/data/pulsar/state.conf`. Rolling back to `.prev` preserves the speaker volume. Versions without “Assist response gain” play replies without the offset and may discard it when saving settings. Versions without dual wake word support may discard the second wake word and second Assist gain. Back up `state.conf` before rolling back and check these settings after returning to the newer version.
 
 </details>
 

@@ -73,10 +73,10 @@ impl ApiHandle {
         self.shared.mdns_txt.borrow().clone()
     }
 
-    /// Starts a pipeline run (VoiceAssistantRequest start=true) on the voice owner; an empty
-    /// phrase means started without a wake word. Follow-ups keep the initiating phrase. Returns the run id
-    /// (1, 2, …) that `VoiceStartFailed` and `VoiceAudioOverflow` carry when they happen
-    /// during this run.
+    /// Запускает pipeline (VoiceAssistantRequest start=true) у владельца голосовой сессии.
+    /// Пустая фраза означает запрос без wake word; фразу для продолжения выбирает контроллер.
+    /// Возвращает id run (1, 2, …), который передают `VoiceStartFailed` и `VoiceAudioOverflow`
+    /// при ошибке этого run.
     pub fn voice_request_start(&self, wake_word_phrase: impl Into<String>) -> u64 {
         self.request_start(wake_word_phrase.into(), None)
     }

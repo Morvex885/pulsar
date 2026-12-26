@@ -39,7 +39,7 @@ enum PipelineStart {
 }
 
 impl PipelineStart {
-    /// Продолжение наследует выбор, даже если пользователь поменял фразы в HA между репликами.
+    /// Продолжение наследует выбор ассистента в пределах неизменной конфигурации.
     fn second_assistant(&self, current: bool) -> bool {
         match self {
             Self::Followup => current,
@@ -615,7 +615,12 @@ impl Controller {
             PipelineStart::WakeWord(phrase, _) | PipelineStart::Arbitrated(phrase, _) => {
                 (None, None, true, phrase)
             }
-            PipelineStart::Followup => (None, None, false, self.dialog_wake_phrase.clone()),
+            PipelineStart::Followup => (
+                None,
+                None,
+                false,
+                logic::followup_wake_phrase(&self.dialog_wake_phrase, second_assistant).to_owned(),
+            ),
             PipelineStart::Button => (None, None, true, String::new()),
         };
         let kind = question.as_ref().map_or(QuestionKind::Plain, |q| q.kind);
