@@ -1240,6 +1240,7 @@ mod tests {
         shared.wake_pending.fetch_add(1, Relaxed);
         let wake = FrontendEvent::Wake {
             epoch: sample,
+            whispered: false,
             phrase: "Алиса".to_owned(),
             level_db: -20.0,
             preroll: ring.tail(2),
