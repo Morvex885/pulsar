@@ -131,6 +131,7 @@ impl Controller {
         );
         api.publish_number(NumberId::MicGain, self.st.mic_gain_db as f32);
         api.publish_number(NumberId::AssistGain, self.st.assist_gain_db as f32);
+        api.publish_number(NumberId::AssistGain2, self.st.assist_gain_2_db as f32);
         api.publish_select(SelectId::MusicViz, &self.st.music_viz);
         api.publish_select(SelectId::ThinkingSound, self.st.thinking_sound_label());
         api.publish_select(SelectId::ClockMusic, &self.st.clock_music);
@@ -301,12 +302,19 @@ impl Controller {
                 self.mic.set_mic_gain(db);
                 self.api.publish_number(id, db as f32);
             }
-            NumberId::AssistGain => {
+            NumberId::AssistGain | NumberId::AssistGain2 => {
                 let Some(db) = pulsar_esphome::assist_gain_db(value) else {
                     return;
                 };
-                self.st.assist_gain_db = db;
-                self.player.set_assist_gain_db(db);
+                let second = id == NumberId::AssistGain2;
+                if second {
+                    self.st.assist_gain_2_db = db;
+                } else {
+                    self.st.assist_gain_db = db;
+                }
+                if second == self.dialog_second_assistant {
+                    self.player.set_assist_gain_db(db);
+                }
                 self.api.publish_number(id, db as f32);
             }
         }
@@ -508,6 +516,7 @@ impl Controller {
         }
         let (request, changed) = self.wake_switch.report(&mut self.st, req, &id, ok);
         self.active_wake_word.clone_from(&id);
+        self.active_second_wake_word.clone_from(&second);
         let second_changed = req.is_some() && ok && self.st.second_wake_word != second;
         if second_changed {
             self.st.second_wake_word.clone_from(&second);

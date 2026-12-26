@@ -217,6 +217,8 @@ pub struct Controller {
     wake_switch: logic::WakeSwitch,
     active_wake_word: String,
     dialog_wake_phrase: String,
+    active_second_wake_word: String,
+    dialog_second_assistant: bool,
     unlisted_wake_word: Option<WakeWordInfo>,
     // Wake arbitration: the window between our claim and the decision. Microphone audio and a
     // command word heard in it are held until the decision.
@@ -226,6 +228,7 @@ pub struct Controller {
     /// arrives and is ignored).
     arb_claim: Option<u64>,
     arb_phrase: String,
+    arb_second_assistant: bool,
     arb_level: f32,
     arb_audio: Vec<i16>,
     arb_command: String,
@@ -706,11 +709,14 @@ impl Controller {
             wake_switch: logic::WakeSwitch::default(),
             active_wake_word: String::new(),
             dialog_wake_phrase: String::new(),
+            active_second_wake_word: String::new(),
+            dialog_second_assistant: false,
             unlisted_wake_word,
             arbitrating: false,
             arb_captures_voice: false,
             arb_claim: None,
             arb_phrase: String::new(),
+            arb_second_assistant: false,
             arb_level: -100.0,
             arb_audio: Vec::new(),
             arb_command: String::new(),

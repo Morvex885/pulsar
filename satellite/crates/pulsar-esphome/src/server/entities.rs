@@ -66,6 +66,7 @@ pub(super) mod key {
     pub const NUMBER_ASSIST_GAIN: u32 = 47;
     // 48..=53 и 55..=57 — бывшие сущности управления голосовыми профилями.
     pub const TEXT_SPEAKER: u32 = 54;
+    pub const NUMBER_ASSIST_GAIN_2: u32 = 59;
 }
 
 /// aioesphomeapi VoiceAssistantFeature: voice assistant, API audio, timers, announce, start
@@ -157,6 +158,7 @@ pub(super) struct Cache {
     command_offset: FloatState,
     mic_gain: FloatState,
     assist_gain: FloatState,
+    assist_gain_2: FloatState,
     clock_text: StrState,
     clock_face: StrState,
     zigbee_mode: StrState,
@@ -202,6 +204,7 @@ impl Cache {
             command_offset: FloatState::default(),
             mic_gain: FloatState::default(),
             assist_gain: FloatState::default(),
+            assist_gain_2: FloatState::default(),
             clock_text: StrState::default(),
             clock_face: StrState::default(),
             zigbee_mode: StrState::default(),
@@ -471,7 +474,19 @@ impl Server {
         out.push(number(
             "assist_response_gain",
             key::NUMBER_ASSIST_GAIN,
-            "Assist response gain",
+            "Assist 1 response gain",
+            "mdi:account-voice",
+            (
+                crate::ASSIST_GAIN_MIN_DB as f32,
+                crate::ASSIST_GAIN_MAX_DB as f32,
+                1.0,
+            ),
+            "dB",
+        ));
+        out.push(number(
+            "assist_response_gain_2",
+            key::NUMBER_ASSIST_GAIN_2,
+            "Assist 2 response gain",
             "mdi:account-voice",
             (
                 crate::ASSIST_GAIN_MIN_DB as f32,
@@ -1009,6 +1024,12 @@ impl Server {
             self.cache.assist_gain,
             to,
         );
+        self.send_float(
+            msg::NUMBER_STATE,
+            key::NUMBER_ASSIST_GAIN_2,
+            self.cache.assist_gain_2,
+            to,
+        );
         self.send_cached_str(
             msg::SELECT_STATE,
             key::SELECT_MUSIC_VIZ,
@@ -1198,6 +1219,7 @@ impl Server {
                     NumberId::CommandOffset => (&mut c.command_offset, key::NUMBER_COMMAND_OFFSET),
                     NumberId::MicGain => (&mut c.mic_gain, key::NUMBER_MIC_GAIN),
                     NumberId::AssistGain => (&mut c.assist_gain, key::NUMBER_ASSIST_GAIN),
+                    NumberId::AssistGain2 => (&mut c.assist_gain_2, key::NUMBER_ASSIST_GAIN_2),
                 };
                 *s = FloatState { has: true, v };
                 let s = *s;
@@ -1210,6 +1232,7 @@ impl Server {
                                 | NumberId::CommandOffset
                                 | NumberId::MicGain
                                 | NumberId::AssistGain
+                                | NumberId::AssistGain2
                         ))
                 {
                     self.send_float(msg::NUMBER_STATE, key, s, None);

@@ -5,7 +5,7 @@
 // `followup_duration_s` (10); `clock_format` (12h в load_odd.in, bogus → 24h в load_edge.in);
 // `command_start_offset_ms` (0); `clock_spoken_numbers` (0); `mic_gain_db` (0);
 // `wake_sound` (1); `clock_colon_blink` (1); `bluetooth_enabled` (0); `language` (ru);
-// `assist_gain_db` (0). `wake_preroll` (бывший
+// `assist_gain_db`, `assist_gain_2_db` (0). `wake_preroll` (бывший
 // переключатель) больше не пишется и не читается; в load_odd.in остался как неизвестный ключ.
 // `thinking_sound` хранится как метка звука (по умолчанию `Off`).
 // В load_edge.in нет выбранной фразы: в load_edge.out больше нет строки `wake_word=alisa`.
@@ -525,11 +525,14 @@ fn assist_gain_roundtrips_independently_of_volume() {
     let mut st = Settings::default();
     st.parse(b"volume2=0.5\n");
     assert_eq!(st.assist_gain_db, 0);
+    assert_eq!(st.assist_gain_2_db, 0);
     for db in [-12, -6, 0, 6, 12] {
         st.assist_gain_db = db;
+        st.assist_gain_2_db = -db;
         let mut loaded = Settings::default();
         loaded.parse(st.serialize().as_bytes());
         assert_eq!(loaded.assist_gain_db, db);
+        assert_eq!(loaded.assist_gain_2_db, -db);
         assert_eq!(loaded.volume, 0.5);
     }
     for (value, expected) in [
@@ -543,6 +546,8 @@ fn assist_gain_roundtrips_independently_of_volume() {
     ] {
         st.parse(format!("assist_gain_db={value}\n").as_bytes());
         assert_eq!(st.assist_gain_db, expected, "{value}");
+        st.parse(format!("assist_gain_2_db={value}\n").as_bytes());
+        assert_eq!(st.assist_gain_2_db, expected, "{value}");
     }
 }
 

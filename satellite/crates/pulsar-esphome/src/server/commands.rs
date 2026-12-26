@@ -313,11 +313,18 @@ impl Server {
                 };
                 (NumberId::MicGain, db as f32)
             }
-            key::NUMBER_ASSIST_GAIN => {
+            key::NUMBER_ASSIST_GAIN | key::NUMBER_ASSIST_GAIN_2 => {
                 let Some(db) = crate::assist_gain_db(v) else {
                     return;
                 };
-                (NumberId::AssistGain, db as f32)
+                (
+                    if k == key::NUMBER_ASSIST_GAIN_2 {
+                        NumberId::AssistGain2
+                    } else {
+                        NumberId::AssistGain
+                    },
+                    db as f32,
+                )
             }
             _ => return,
         };
