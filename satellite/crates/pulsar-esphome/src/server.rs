@@ -1644,7 +1644,7 @@ impl Server {
         }
     }
 
-    /// `phrase` empty: started by the button or to continue a conversation.
+    /// `phrase` empty: started without a wake word. Follow-ups keep the initiating phrase.
     fn voice_request_start(&mut self, run: u64, phrase: &str) {
         self.run = run;
         self.voice_stale = false;

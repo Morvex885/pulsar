@@ -487,6 +487,7 @@ pub enum ApiEvent {
     ActiveWakeWords {
         request: u64,
         id: String,
+        second: Option<String>,
     },
     MediaCommand(MediaCommandRequest),
     Switch(SwitchId, bool),

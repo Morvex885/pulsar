@@ -19,6 +19,18 @@ fn golden(name: &str) -> Vec<u8> {
 }
 
 #[test]
+fn second_wake_word_roundtrip() {
+    let mut settings = Settings::default();
+    settings.parse(b"wake_word=alisa\nwake_word_2=yandex\n");
+    let mut restored = Settings::default();
+    restored.parse(settings.serialize().as_bytes());
+    assert_eq!(restored.wake_word, "alisa");
+    assert_eq!(restored.second_wake_word, "yandex");
+    restored.parse(b"wake_word=alisa\n");
+    assert!(restored.second_wake_word.is_empty());
+}
+
+#[test]
 fn bluetooth_persists_permission_and_rejects_invalid_values() {
     let mut settings = Settings::default();
     settings.parse(b"bluetooth_enabled=1\n");

@@ -74,7 +74,7 @@ impl ApiHandle {
     }
 
     /// Starts a pipeline run (VoiceAssistantRequest start=true) on the voice owner; an empty
-    /// phrase means started by the button or to continue a conversation. Returns the run id
+    /// phrase means started without a wake word. Follow-ups keep the initiating phrase. Returns the run id
     /// (1, 2, …) that `VoiceStartFailed` and `VoiceAudioOverflow` carry when they happen
     /// during this run.
     pub fn voice_request_start(&self, wake_word_phrase: impl Into<String>) -> u64 {

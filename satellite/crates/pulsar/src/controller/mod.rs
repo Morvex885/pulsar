@@ -215,7 +215,7 @@ pub struct Controller {
     hw_mic_muted: bool,
     error_shown: bool,
     wake_switch: logic::WakeSwitch,
-    active_wake_word: String,
+    dialog_wake_phrase: String,
     unlisted_wake_word: Option<WakeWordInfo>,
     // Wake arbitration: the window between our claim and the decision. Microphone audio and a
     // command word heard in it are held until the decision.
@@ -367,7 +367,15 @@ impl Controller {
             VERSION,
             BUILD_TIME,
         );
-        let wake_names = logic::wake_word_names(Path::new(MODELS), &st.wake_word);
+        let mut wake_names = logic::wake_word_names(Path::new(MODELS), &st.wake_word);
+        if logic::wake_word_id_ok(&st.second_wake_word)
+            && !wake_names.contains(&st.second_wake_word)
+            && pulsar_audio::engine::MODEL_FILES
+                .iter()
+                .all(|f| model_dir(&st.second_wake_word).join(f).is_file())
+        {
+            wake_names.push(st.second_wake_word.clone());
+        }
         let saved = st.has_wake_word.then_some(st.wake_word.as_str());
         let initial = logic::initial_wake_words(saved, &wake_names);
         let unlisted_wake_word = initial
@@ -537,13 +545,21 @@ impl Controller {
 
         let (input, input_rx) = pulsar_hw::spawn_input(model);
         let hw_mic_muted = input.hw_muted();
-        let (mic, mic_rx) = pulsar_audio::spawn(
+        let second = (logic::wake_word_id_ok(&st.second_wake_word)
+            && st.second_wake_word != st.wake_word
+            && pulsar_audio::engine::MODEL_FILES
+                .iter()
+                .all(|f| model_dir(&st.second_wake_word).join(f).is_file()))
+            .then(|| model_dir(&st.second_wake_word));
+        let (mic, mic_rx) = pulsar_audio::spawn_with_models(
             model,
             wake_dirs,
+            second,
             Some(PathBuf::from(COMMAND_MODEL)),
             !st.mic_muted && !hw_mic_muted,
         );
         let initial_wake_word = wake_model_id(mic.initial_wake_model());
+        let initial_second_word = wake_model_id(mic.initial_second_model());
         mic.set_command_offset(st.command_start_offset_ms);
         mic.set_mic_gain(st.mic_gain_db);
 
@@ -687,7 +703,7 @@ impl Controller {
             hw_mic_muted,
             error_shown: false,
             wake_switch: logic::WakeSwitch::default(),
-            active_wake_word: String::new(),
+            dialog_wake_phrase: String::new(),
             unlisted_wake_word,
             arbitrating: false,
             arb_captures_voice: false,
@@ -748,7 +764,7 @@ impl Controller {
         // the services, which run once `run` is awaited.
         // Команды API идут до accept: первый GET должен видеть фактически загруженный спотер.
         let wake_loaded = !initial_wake_word.is_empty();
-        c.on_wake_model(None, initial_wake_word, wake_loaded);
+        c.on_wake_model(None, initial_wake_word, initial_second_word, wake_loaded);
         c.publish_update();
         c.timers.set_repeating(
             Tk::UpdateCheck,
@@ -946,12 +962,14 @@ impl Controller {
         }
         match ev {
             FrontendEvent::Wake {
+                model,
                 phrase,
                 level_db,
                 preroll,
                 ..
             } => {
-                self.on_wake(&phrase, level_db, preroll);
+                // Для арбитража и выбора Assist нужен id сработавшей модели.
+                self.on_wake(&wake_model_id(&model), &phrase, level_db, preroll);
                 // After on_wake has switched streaming on where the wake word starts a request.
                 self.mic.wake_handled();
             }
@@ -976,8 +994,13 @@ impl Controller {
                 self.leds.music_frame(f, false);
                 self.clock.music_frame(f, false);
             }
-            FrontendEvent::WakeModel { id, dir, ok } => {
-                self.on_wake_model(id, wake_model_id(&dir), ok);
+            FrontendEvent::WakeModel {
+                id,
+                dir,
+                second,
+                ok,
+            } => {
+                self.on_wake_model(id, wake_model_id(&dir), wake_model_id(&second), ok);
             }
         }
     }

@@ -64,7 +64,11 @@ impl Controller {
             ApiEvent::VoiceEvent { event, data } => self.on_voice_event(event, &data),
             ApiEvent::Announce(req) => self.on_announce(req),
             ApiEvent::Timer(t) => self.on_timer_event(t),
-            ApiEvent::ActiveWakeWords { request, id } => self.on_active_wake_words(request, id),
+            ApiEvent::ActiveWakeWords {
+                request,
+                id,
+                second,
+            } => self.on_active_wake_words(request, id, second),
             ApiEvent::MediaCommand(cmd) => self.on_media_command(cmd),
             ApiEvent::Switch(id, on) => self.on_switch(id, on),
             ApiEvent::Button(id) => self.on_button(id),
@@ -472,10 +476,12 @@ impl Controller {
         self.update_music();
     }
 
-    fn on_active_wake_words(&mut self, request: u64, id: String) {
+    fn on_active_wake_words(&mut self, request: u64, id: String, second: Option<String>) {
         if self.mic.frame() == 0 {
             // Запоминаем явный выбор для следующего запуска, но активного спотера нет.
-            if self.st.remember_wake_word(&id) {
+            let second = second.unwrap_or_default();
+            if self.st.remember_wake_word(&id) || self.st.second_wake_word != second {
+                self.st.second_wake_word = second;
                 self.wake_word_changed(&id);
             }
             self.api
@@ -483,20 +489,29 @@ impl Controller {
             return;
         }
         info!("{}", messages::wake_requested(language(), &id));
-        let req = self.mic.set_model(model_dir(&id));
+        let req = self
+            .mic
+            .set_models(model_dir(&id), second.as_deref().map(model_dir));
         self.wake_switch.requested(req, request);
     }
 
     /// Запоминаем первую загруженную модель или применённый выбор HA, независимо от ACK.
-    pub(super) fn on_wake_model(&mut self, req: Option<ModelId>, id: String, ok: bool) {
+    pub(super) fn on_wake_model(
+        &mut self,
+        req: Option<ModelId>,
+        id: String,
+        second: String,
+        ok: bool,
+    ) {
         if !ok && (req.is_some() || id.is_empty()) {
             warn!("{}", messages::wake_model_failed(language(), &id));
         }
         let (request, changed) = self.wake_switch.report(&mut self.st, req, &id, ok);
-        if self.active_wake_word != id {
-            self.active_wake_word.clone_from(&id);
+        let second_changed = req.is_some() && ok && self.st.second_wake_word != second;
+        if second_changed {
+            self.st.second_wake_word.clone_from(&second);
         }
-        if changed {
+        if changed || second_changed {
             self.wake_word_changed(&id);
         }
         let recovered = if self
@@ -508,11 +523,8 @@ impl Controller {
         } else {
             None
         };
-        self.api.set_active_wake_words(
-            request,
-            if id.is_empty() { Vec::new() } else { vec![id] },
-            recovered,
-        );
+        let ids = [id, second].into_iter().filter(|s| !s.is_empty()).collect();
+        self.api.set_active_wake_words(request, ids, recovered);
     }
 
     fn wake_word_changed(&mut self, id: &str) {

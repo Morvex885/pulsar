@@ -12,5 +12,7 @@ mod messages;
 pub mod speaker;
 mod spectrum;
 
-pub use frontend::{FrontendEvent, FrontendHandle, FrontendStats, ModelId, VoiceEpoch, spawn};
+pub use frontend::{
+    FrontendEvent, FrontendHandle, FrontendStats, ModelId, VoiceEpoch, spawn, spawn_with_models,
+};
 pub use spectrum::SpectrumAnalyzer;

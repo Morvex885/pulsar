@@ -566,9 +566,9 @@ async fn commands_are_validated_like_cxx() {
                 [ApiEvent::Button(ButtonId::ZigbeeLeave), ApiEvent::Restart]
             );
 
-            // Voice assistant configuration: one known wake word.
+            // Сохраняем порядок двух разных известных моделей.
             let mut w = Writer::new();
-            for ww in ["nope", "yandex", "alisa"] {
+            for ww in ["nope", "yandex", "yandex", "alisa"] {
                 w.str(1, ww, true);
             }
             c.send(msg::VA_SET_CONFIG, w).await;
@@ -599,6 +599,7 @@ async fn commands_are_validated_like_cxx() {
                     ApiEvent::ActiveWakeWords {
                         request: 1,
                         id: "yandex".into(),
+                        second: Some("alisa".into()),
                     },
                     ApiEvent::Timer(TimerInfo {
                         event: TimerEvent::Finished,
@@ -633,7 +634,12 @@ fn wake_selection(id: &str) -> Writer {
 }
 
 async fn wake_request(rx: &mut UnboundedReceiver<ApiEvent>, expected: &str) -> u64 {
-    let ApiEvent::ActiveWakeWords { request, id } = event(rx).await else {
+    let ApiEvent::ActiveWakeWords {
+        request,
+        id,
+        second: None,
+    } = event(rx).await
+    else {
         panic!("expected wake word selection");
     };
     assert_eq!(id, expected);
@@ -683,6 +689,43 @@ async fn recovered_wake_word_is_advertised_and_selectable() {
             }));
             p.send(msg::VA_SET_CONFIG, &wake_selection("yandex")).await;
             wake_request(&mut rx, "yandex").await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn two_active_words_keep_selection_order() {
+    local()
+        .run_until(async {
+            let (id, cfg) = selftest("now");
+            let (h, mut rx, port) = start_with(id, cfg);
+            let mut p = Peer::connect(port).await;
+            p.hello("HA").await;
+            event(&mut rx).await;
+            let mut words = wake_selection("yandex");
+            words.str(1, "alisa", false);
+            p.send(msg::VA_SET_CONFIG, &words).await;
+            let ApiEvent::ActiveWakeWords {
+                request,
+                id,
+                second: Some(other),
+            } = event(&mut rx).await
+            else {
+                panic!("expected two active models");
+            };
+            assert_eq!(id, "yandex");
+            assert_eq!(other, "alisa");
+            h.set_active_wake_words(Some(request), vec![id, other], None);
+            p.send(msg::VA_CONFIG_REQ, &Writer::new()).await;
+            let config = p.expect(msg::VA_CONFIG_RESP).await;
+            assert_eq!(field(&config, 3).unwrap().u32(), 2);
+            assert_active_wake_words(&config, &["yandex", "alisa"]);
+
+            p.send(msg::VA_SET_CONFIG, &wake_selection("yandex")).await;
+            let request = wake_request(&mut rx, "yandex").await;
+            h.set_active_wake_words(Some(request), vec!["yandex".into()], None);
+            p.send(msg::VA_CONFIG_REQ, &Writer::new()).await;
+            expect_wake_config(&mut p, &["yandex"]).await;
         })
         .await;
 }

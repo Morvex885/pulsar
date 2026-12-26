@@ -154,12 +154,14 @@ The speaker appears in HA as a regular ESPHome device. **Assist satellite** hand
 timers and announcements. **Media player** controls playback and volume. Other controls depend on
 the [model](#model-specific-notes).
 
+On memory-constrained speakers, check the operation of two wake models under load. Keep only one active wake word if a second is unnecessary.
+
 <details>
 <summary>Assist, microphones and conversation follow-up</summary>
 
 | Entity | What it does |
 |---|---|
-| Assist satellite | Voice assistant: wake word selection, timers, announcements (`assist_satellite.announce`), and conversation follow-up |
+| Assist satellite | Voice assistant: up to two active wake words with their respective Assist pipelines, timers, announcements (`assist_satellite.announce`), and conversation follow-up |
 | Sensor “Speaker” | The name from the last utterance or `unknown`. Use the integration, not a stored sensor value, for the current command |
 | Switch “Microphones” | On means the speaker listens; off means it does not (muted in HA or with the button). Previously named “Mute microphones” with the opposite polarity. Turning it off sets the HA mute; turning it on clears it if the button mute is not active. If muted only in HA, press the mute button twice: the first press sets the button mute; the second clears both mutes. See [Mini](#mini) and [Lite](#lite) for those models |
 | Number “Follow-up duration” | How long to wait for the next utterance when HA continues the conversation after a reply: 0–10 s, default 10; 0 disables follow-up listening |

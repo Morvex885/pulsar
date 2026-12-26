@@ -34,7 +34,8 @@ enum PipelineStart {
         route: AnnounceRoute,
         question: Option<Question>,
     },
-    WakeWord,
+    WakeWord(String),
+    Followup,
     Arbitrated(String),
 }
 
@@ -429,8 +430,14 @@ impl Controller {
 
     // ---------------- wake word ----------------
 
-    pub(super) fn on_wake(&mut self, phrase: &str, level_db: f32, preroll: Vec<i16>) {
-        if self.mic_muted() || self.active_wake_word.is_empty() {
+    pub(super) fn on_wake(
+        &mut self,
+        model: &str,
+        phrase: &str,
+        level_db: f32,
+        preroll: Vec<i16>,
+    ) {
+        if self.mic_muted() || model.is_empty() {
             return;
         }
         info!("{}", messages::wake_detected(language(), phrase, level_db));
@@ -440,8 +447,7 @@ impl Controller {
             // turn so that its neighbours do not start a dialog.
             self.cancel_arbitration();
             if self.arbitration_on() {
-                self.arbiter
-                    .claim(&self.active_wake_word, level_db, true, false);
+                self.arbiter.claim(model, level_db, true, false);
             }
             return self.stop_timer_ring();
         }
@@ -461,12 +467,15 @@ impl Controller {
         // Станция, проигравшая прошлый арбитраж, может ответить на новый wake.
         self.commands_blocked_until_ms = 0;
         if !self.arbitration_on() || (!voice && self.bt.is_none()) {
-            return self.answer_wake(PipelineStart::WakeWord, preroll, voice);
+            return self.answer_wake(
+                PipelineStart::WakeWord(logic::wake_word_phrase(model).to_owned()),
+                preroll,
+                voice,
+            );
         }
         self.arbitrating = true;
         self.arb_phrase.clear();
-        self.arb_phrase
-            .push_str(logic::wake_word_phrase(&self.active_wake_word));
+        self.arb_phrase.push_str(logic::wake_word_phrase(model));
         self.arb_captures_voice = voice;
         self.arb_audio = if voice { preroll } else { Vec::new() };
         self.arb_command.clear();
@@ -477,11 +486,9 @@ impl Controller {
         self.arb_level = level_db;
         self.arb_claim = Some(if voice {
             let busy = self.phase == Phase::Speaking || self.announcing;
-            self.arbiter
-                .claim(&self.active_wake_word, level_db, busy, true)
+            self.arbiter.claim(model, level_db, busy, true)
         } else {
-            self.arbiter
-                .claim_bluetooth(&self.active_wake_word, level_db)
+            self.arbiter.claim_bluetooth(model, level_db)
         });
     }
 
@@ -593,13 +600,8 @@ impl Controller {
             PipelineStart::Announcement { route, question } => {
                 (Some(route), question, false, String::new())
             }
-            PipelineStart::WakeWord => (
-                None,
-                None,
-                true,
-                logic::wake_word_phrase(&self.active_wake_word).to_owned(),
-            ),
-            PipelineStart::Arbitrated(phrase) => (None, None, true, phrase),
+            PipelineStart::WakeWord(phrase) | PipelineStart::Arbitrated(phrase) => (None, None, true, phrase),
+            PipelineStart::Followup => (None, None, false, self.dialog_wake_phrase.clone()),
             PipelineStart::Button => (None, None, true, String::new()),
             PipelineStart::Automatic => (None, None, false, String::new()),
         };
@@ -662,7 +664,8 @@ impl Controller {
         self.run.start();
         self.stop_sent = false;
         self.listen_started_ms = now_ms();
-        self.wake_dialog = !phrase.is_empty();
+        self.wake_dialog = explicit && !phrase.is_empty();
+        self.dialog_wake_phrase.clone_from(&phrase);
         self.tts_url.clear();
         self.tts_played = false;
         self.clear_speech_display();
@@ -990,7 +993,7 @@ impl Controller {
         ) {
             // Продолжение слушает, пока часы дочитывают предыдущий ответ.
             let display = std::mem::take(&mut self.speech_display);
-            self.start_pipeline(PipelineStart::Automatic, Vec::new());
+            self.start_pipeline(PipelineStart::Followup, Vec::new());
             self.speech_display = display;
             self.speech_display.followup();
             self.update_speech_number();

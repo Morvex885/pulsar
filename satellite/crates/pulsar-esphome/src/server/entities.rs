@@ -792,7 +792,7 @@ impl Server {
         for a in &self.cfg.active_wake_words {
             w.str(2, a, true);
         }
-        w.u32(3, 1, false); // max_active_wake_words
+        w.u32(3, 2, false); // max_active_wake_words
         self.send_msg(id, msg::VA_CONFIG_RESP, &w);
     }
 
