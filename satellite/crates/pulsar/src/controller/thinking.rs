@@ -17,7 +17,7 @@ const PERIOD_MS: u64 = 3_000;
 pub(super) struct ThinkingSound {
     waves: [Option<File>; THINKING_SOUNDS.len()],
     playback: Option<(PlayId, usize)>,
-    awaiting_intent: bool,
+    awaiting_processing: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -70,17 +70,17 @@ impl ThinkingSound {
 
     pub(super) fn begin_request(&mut self, selected: Option<usize>) {
         // Включение во время распознавания относится уже к следующему запросу.
-        self.awaiting_intent = selected.is_some();
+        self.awaiting_processing = selected.is_some();
     }
 
     fn arm(&mut self, timers: &mut Timers<Tk>, phase: Phase) {
-        if phase == Phase::Processing && std::mem::take(&mut self.awaiting_intent) {
+        if phase == Phase::Processing && std::mem::take(&mut self.awaiting_processing) {
             timers.set_repeating(Tk::ThinkingCue, PERIOD_MS, PERIOD_MS);
         }
     }
 
     pub(super) fn disarm(&mut self, timers: &mut Timers<Tk>) -> Option<PlayId> {
-        self.awaiting_intent = false;
+        self.awaiting_processing = false;
         timers.cancel(Tk::ThinkingCue);
         self.take_playback()
     }
@@ -234,7 +234,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn ticks_follow_intent_not_playback_or_selection() {
+    async fn ticks_follow_processing_not_playback_or_selection() {
         let mut timers = Timers::new();
         let mut cue = ThinkingSound::default();
         for initial in [None, Some(0)] {
@@ -260,7 +260,10 @@ mod tests {
         let start = Instant::now();
         cue.begin_request(Some(0));
         cue.arm(&mut timers, Phase::Processing);
-        advance(Duration::from_millis(2999)).await;
+        // Поздние SttEnd и IntentStart не должны сдвигать первый сигнал.
+        advance(Duration::from_secs(2)).await;
+        cue.arm(&mut timers, Phase::Processing);
+        advance(Duration::from_millis(999)).await;
         tokio::select! {
             biased;
             key = timers.next() => panic!("early {key:?}"),

@@ -710,6 +710,8 @@ impl Controller {
         self.mic.set_streaming(self.arbitrating);
         if self.phase == Phase::Listening {
             self.phase = Phase::Processing;
+            // Индикатор ожидания уже включается, а до IntentStart распознавание может занять секунды.
+            self.start_thinking_sound();
         }
     }
 
@@ -790,7 +792,6 @@ impl Controller {
                 if self.phase == Phase::Listening {
                     self.stop_streaming();
                 }
-                self.start_thinking_sound();
                 self.update_ui();
             }
             VaEvent::IntentProgress => {
