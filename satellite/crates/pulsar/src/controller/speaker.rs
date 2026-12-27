@@ -1,5 +1,5 @@
 //! Только контроллер знает границы принятого run, владельца Assist и завершение звуков.
-use super::{Controller, Phase, SOUNDS, SPEAKER_UNKNOWN, Tk, logic};
+use super::{Controller, Phase, SPEAKER_UNKNOWN, Sounds, Tk, logic};
 use pulsar_audio::speaker::{
     self, ENROLL_EXPIRE_MS, EnrollNote as Note, EnrollSound, EnrollView, Match, Operation,
     SpeakerEvent, Ticket,
@@ -801,13 +801,13 @@ impl Controller {
                 } else if view.note != Note::TooShort {
                     self.timers.set(Tk::EnrollExpire, ENROLL_EXPIRE_MS);
                 }
-                let one = |name: &str| format!("{SOUNDS}{name}");
+                let Sounds { volume, cancel, .. } = &self.sounds;
                 let paths = match view.sound {
-                    Some(EnrollSound::Accepted) => vec![one(self.model.volume_sound)],
+                    Some(EnrollSound::Accepted) => vec![volume.clone()],
                     Some(EnrollSound::Saved) => {
-                        vec![one(self.model.volume_sound), one(self.model.volume_sound)]
+                        vec![volume.clone(), volume.clone()]
                     }
-                    _ => vec![one(self.model.cancel_sound)],
+                    _ => vec![cancel.clone()],
                 };
                 let id = self.player.play(Channel::Announce, paths);
                 self.recording.feedback = Some((id, view));

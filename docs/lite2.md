@@ -31,6 +31,10 @@
   остаются и при отдельном потоке чтения, это ожидаемо.
 - Воспроизведение: `speakers`; громкость — softvol «Master Playback Volume» на `speakers`.
   `speakers` создаёт `/etc/init.d/S45amplifier-settings` (`/tmp/asound-vol.conf`).
+- Формат сигналов зависит от версии прошивки. `prune` на `0.369.1.50.4794654278.20261021.133`:
+  `common/{spotter_start,spotter_cancel,volume_sound}.mp3`, `common/timer.wav`,
+  `ru-RU/playback_error.mp3` (#57). `prune` на `0.380.1.18.4961626368.20261217.144`: те же пять
+  сигналов только в `.opus`. `plum` на 0.380 не проверялась.
 - VQE: пресет `plum`: 2 микрофона, 1 референс, 48 кГц, чанк 1536 → 512 @ 16 кГц; выходы 1, 2, 4,
   6, 8, 9.
 - Уровни выходов VQE на речи (`plum`, сырой захват `frontend_probe --record` 60 с → `ww_offline`,

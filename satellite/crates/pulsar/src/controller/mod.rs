@@ -6,6 +6,7 @@
 mod entities;
 mod logic;
 mod media;
+mod sounds;
 mod speaker;
 mod speaker_start;
 mod speech_numbers;
@@ -38,6 +39,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::settings::{Settings, StateFile};
 use crate::version::{BUILD_TIME, VERSION};
 use logic::{HaTimer, Phase, RunBinding};
+use sounds::Sounds;
 
 const MODELS: &str = "/system/vendor/quasar/spotter_models/activation/";
 const COMMAND_MODEL: &str = "/system/vendor/quasar/spotter_models/command";
@@ -198,6 +200,7 @@ pub struct Controller {
     int: Signal,
 
     model: &'static Model,
+    sounds: Sounds,
     state: StateFile,
     st: Settings,
     timers: Timers<Tk>,
@@ -675,6 +678,7 @@ impl Controller {
             term,
             int,
             model,
+            sounds: Sounds::find(model),
             state: StateFile::new(state_path),
             st,
             timers: Timers::new(),
