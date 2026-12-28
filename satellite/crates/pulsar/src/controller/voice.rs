@@ -15,9 +15,7 @@ use pulsar_sendspin::Transport;
 
 use super::logic::{self, COMMAND_AFTER_WAKE_MS, HaTimer, Phase, VoiceCommand};
 use super::speech_numbers;
-use super::{
-    Controller, LISTEN_TIMEOUT_MS, PROCESS_TIMEOUT_MS, Pending, SOUNDS, TIMER_RING_MAX_MS, Tk,
-};
+use super::{Controller, LISTEN_TIMEOUT_MS, PROCESS_TIMEOUT_MS, Pending, TIMER_RING_MAX_MS, Tk};
 
 use crate::messages;
 
@@ -679,7 +677,7 @@ impl Controller {
         match logic::wake_cue(explicit, wake_sound) {
             logic::WakeCue::Keep => {}
             logic::WakeCue::Sound => {
-                let sound = format!("{SOUNDS}{}", self.model.wake_sound);
+                let sound = self.sounds.wake.clone();
                 self.speaker_hold = Some(self.player.play(Channel::Announce, vec![sound]));
             }
             logic::WakeCue::Cut => self.player.stop(Channel::Announce),
@@ -837,7 +835,7 @@ impl Controller {
                     self.error_shown = true;
                     self.show_ui(UiState::Error);
                     if !self.followup.ended_without_text() {
-                        let sound = format!("{SOUNDS}{}", self.model.error_sound);
+                        let sound = self.sounds.error.clone();
                         self.play_closing_earcon(sound);
                     }
                 }
@@ -1148,7 +1146,7 @@ impl Controller {
             self.timer_ringing,
             self.closing_earcon || self.enroll_active,
         ) {
-            self.play_closing_earcon(format!("{SOUNDS}{}", self.model.cancel_sound));
+            self.play_closing_earcon(self.sounds.cancel.clone());
         }
     }
 
@@ -1157,7 +1155,7 @@ impl Controller {
     /// обрывается вместе с ним.
     fn cancel_dialog(&mut self) {
         self.interrupt_speech();
-        self.play_closing_earcon(format!("{SOUNDS}{}", self.model.cancel_sound));
+        self.play_closing_earcon(self.sounds.cancel.clone());
         self.finish_interaction();
     }
 
@@ -1219,7 +1217,7 @@ impl Controller {
         }
         urls.push(req.media_id);
         if question {
-            urls.push(format!("{SOUNDS}{}", self.model.wake_sound));
+            urls.push(self.sounds.wake.clone());
         }
         self.announcing = true;
         self.announce_seq += 1;
@@ -1336,7 +1334,7 @@ impl Controller {
             self.ring_yielded = true;
             return;
         }
-        let sound = format!("{SOUNDS}{}", self.model.timer_sound);
+        let sound = self.sounds.timer.clone();
         self.play_announce(vec![sound], Pending::Ring);
     }
 

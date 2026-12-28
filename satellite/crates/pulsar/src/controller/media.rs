@@ -142,7 +142,7 @@ impl Controller {
             return;
         }
         // Music is not ducked under it; its Done has no Pending entry and is ignored.
-        let sound = format!("{SOUNDS}{}", self.model.volume_sound);
+        let sound = self.sounds.volume.clone();
         self.player.play(Channel::Announce, vec![sound]);
     }
 
