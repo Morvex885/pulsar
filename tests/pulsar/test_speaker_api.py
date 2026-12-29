@@ -747,6 +747,73 @@ class _EnrollmentAgent(conversation.ConversationEntity):
         return conversation.ConversationResult(response, user_input.conversation_id)
 
 
+async def test_two_wake_words_follow_slot_order_after_reselect(hass, socket_enabled):
+    from homeassistant.components.esphome.const import NO_WAKE_WORD
+
+    active = ["alisa"]
+    sent = []
+
+    class Peer(_EnrollmentPeer):
+        def reply(self, kind, packet):
+            if kind == 121:
+                return 122, {
+                    "available_wake_words": [
+                        {"id": "alisa", "wake_word": "Алиса"},
+                        {"id": "yandex", "wake_word": "Яндекс"},
+                    ],
+                    "active_wake_words": active, "max_active_wake_words": 2,
+                }
+            if kind == 123:
+                active[:] = dict.fromkeys(packet.active_wake_words)
+                sent.append(active.copy())
+            return super().reply(kind, packet)
+
+    assert await async_setup_component(hass, "assist_pipeline", {})
+    assert await async_setup_component(hass, "esphome", {})
+    peer = Peer("speaker-words", "02:00:00:00:00:55")
+    entry = MockConfigEntry(domain=DOMAIN)
+    entry.add_to_hass(hass)
+    async with asyncio.timeout(10), _esphome(hass, peer) as satellite:
+        first, second = [satellite.get_wake_word_entity(i) for i in (0, 1)]
+        updates = asyncio.Queue()
+        runtime = next(iter(speaker_api.stations(hass).values()))["runtime"]
+        remove = runtime.async_register_assist_satellite_config_updated_callback(
+            lambda config: updates.put_nowait(config.active_wake_words.copy())
+        )
+
+        async def choose(entity_id, option):
+            await hass.services.async_call(
+                "select", "select_option", {"entity_id": entity_id, "option": option}, blocking=True,
+            )
+            return await updates.get()
+
+        try:
+            assert await hass.config_entries.async_setup(entry.entry_id)
+            assert await choose(second, "Яндекс") == ["alisa", "yandex"]
+            assert await choose(first, NO_WAKE_WORD) == ["yandex"]
+            assert await choose(first, "Алиса") == ["yandex", "alisa"]
+            assert await updates.get() == ["alisa", "yandex"]
+            assert [hass.states.get(key).state for key in (first, second)] == ["Алиса", "Яндекс"]
+            assert sent == [["alisa", "yandex"], ["yandex"], ["yandex", "alisa"], ["alisa", "yandex"]]
+            # Без интеграции ручная переустановка второй фразы восстанавливает порядок.
+            assert await hass.config_entries.async_unload(entry.entry_id)
+            assert await choose(second, NO_WAKE_WORD) == ["alisa"]
+            assert await choose(second, "Яндекс") == ["alisa", "yandex"]
+            # Уже перепутанные слоты исправляются при подключении интеграции.
+            assert await choose(first, NO_WAKE_WORD) == ["yandex"]
+            assert await choose(first, "Алиса") == ["yandex", "alisa"]
+            assert await hass.config_entries.async_setup(entry.entry_id)
+            assert await updates.get() == ["alisa", "yandex"]
+            assert await choose(second, NO_WAKE_WORD) == ["alisa"]
+            assert await choose(first, "Яндекс") == ["yandex"]
+            assert await choose(second, "Алиса") == ["yandex", "alisa"]
+            assert [hass.states.get(key).state for key in (first, second)] == ["Яндекс", "Алиса"]
+        finally:
+            remove()
+            if entry.state is ConfigEntryState.LOADED:
+                assert await hass.config_entries.async_unload(entry.entry_id)
+
+
 @pytest.fixture
 async def enrollment_assist(hass, socket_enabled):
     hass.config.language = "ru"
