@@ -64,7 +64,11 @@ impl Controller {
             ApiEvent::VoiceEvent { event, data } => self.on_voice_event(event, &data),
             ApiEvent::Announce(req) => self.on_announce(req),
             ApiEvent::Timer(t) => self.on_timer_event(t),
-            ApiEvent::ActiveWakeWords { request, id } => self.on_active_wake_words(request, id),
+            ApiEvent::ActiveWakeWords {
+                request,
+                id,
+                second,
+            } => self.on_active_wake_words(request, id, second),
             ApiEvent::MediaCommand(cmd) => self.on_media_command(cmd),
             ApiEvent::Switch(id, on) => self.on_switch(id, on),
             ApiEvent::Button(id) => self.on_button(id),
@@ -127,6 +131,7 @@ impl Controller {
         );
         api.publish_number(NumberId::MicGain, self.st.mic_gain_db as f32);
         api.publish_number(NumberId::AssistGain, self.st.assist_gain_db as f32);
+        api.publish_number(NumberId::AssistGain2, self.st.assist_gain_2_db as f32);
         api.publish_select(SelectId::MusicViz, &self.st.music_viz);
         api.publish_select(SelectId::ThinkingSound, self.st.thinking_sound_label());
         api.publish_select(SelectId::ClockMusic, &self.st.clock_music);
@@ -297,12 +302,19 @@ impl Controller {
                 self.mic.set_mic_gain(db);
                 self.api.publish_number(id, db as f32);
             }
-            NumberId::AssistGain => {
+            NumberId::AssistGain | NumberId::AssistGain2 => {
                 let Some(db) = pulsar_esphome::assist_gain_db(value) else {
                     return;
                 };
-                self.st.assist_gain_db = db;
-                self.player.set_assist_gain_db(db);
+                let second = id == NumberId::AssistGain2;
+                if second {
+                    self.st.assist_gain_2_db = db;
+                } else {
+                    self.st.assist_gain_db = db;
+                }
+                if second == self.dialog_second_assistant {
+                    self.player.set_assist_gain_db(db);
+                }
                 self.api.publish_number(id, db as f32);
             }
         }
@@ -472,31 +484,54 @@ impl Controller {
         self.update_music();
     }
 
-    fn on_active_wake_words(&mut self, request: u64, id: String) {
+    fn on_active_wake_words(&mut self, request: u64, id: String, second: Option<String>) {
         if self.mic.frame() == 0 {
             // Запоминаем явный выбор для следующего запуска, но активного спотера нет.
-            if self.st.remember_wake_word(&id) {
+            let second = second.unwrap_or_default();
+            if self.st.remember_wake_word(&id) || self.st.second_wake_word != second {
+                self.st.second_wake_word = second;
                 self.wake_word_changed(&id);
             }
             self.api
                 .set_active_wake_words(Some(request), Vec::new(), None);
             return;
         }
+        // HA меняет селектор до подтверждения загрузки моделей.
+        self.followup.on_wake_config(
+            (&self.active_wake_word, &self.active_second_wake_word),
+            (&id, second.as_deref().unwrap_or("")),
+        );
         info!("{}", messages::wake_requested(language(), &id));
-        let req = self.mic.set_model(model_dir(&id));
+        let req = self
+            .mic
+            .set_models(model_dir(&id), second.as_deref().map(model_dir));
         self.wake_switch.requested(req, request);
     }
 
     /// Запоминаем первую загруженную модель или применённый выбор HA, независимо от ACK.
-    pub(super) fn on_wake_model(&mut self, req: Option<ModelId>, id: String, ok: bool) {
+    pub(super) fn on_wake_model(
+        &mut self,
+        req: Option<ModelId>,
+        id: String,
+        second: String,
+        ok: bool,
+    ) {
         if !ok && (req.is_some() || id.is_empty()) {
             warn!("{}", messages::wake_model_failed(language(), &id));
         }
         let (request, changed) = self.wake_switch.report(&mut self.st, req, &id, ok);
-        if self.active_wake_word != id {
-            self.active_wake_word.clone_from(&id);
+        // Модели могли смениться уже после начала новой реплики во время загрузки.
+        self.followup.on_wake_config(
+            (&self.active_wake_word, &self.active_second_wake_word),
+            (&id, &second),
+        );
+        self.active_wake_word.clone_from(&id);
+        self.active_second_wake_word.clone_from(&second);
+        let second_changed = req.is_some() && ok && self.st.second_wake_word != second;
+        if second_changed {
+            self.st.second_wake_word.clone_from(&second);
         }
-        if changed {
+        if changed || second_changed {
             self.wake_word_changed(&id);
         }
         let recovered = if self
@@ -508,11 +543,8 @@ impl Controller {
         } else {
             None
         };
-        self.api.set_active_wake_words(
-            request,
-            if id.is_empty() { Vec::new() } else { vec![id] },
-            recovered,
-        );
+        let ids = [id, second].into_iter().filter(|s| !s.is_empty()).collect();
+        self.api.set_active_wake_words(request, ids, recovered);
     }
 
     fn wake_word_changed(&mut self, id: &str) {

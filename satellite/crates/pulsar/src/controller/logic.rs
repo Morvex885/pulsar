@@ -560,6 +560,8 @@ pub const FOLLOWUP_VAD_GRACE_MS: u64 = 1000;
 pub struct Followup {
     /// INTENT_END этого run попросил ещё реплику, ошибок в run не было.
     requested: bool,
+    /// Смена конфигурации может изменить маршрут следующей реплики в HA.
+    wake_config_changed: bool,
     /// В run была ошибка.
     failed: bool,
     /// Последняя ошибка run — STT не вернул текст, даже если VAD обнаружил речь.
@@ -598,9 +600,14 @@ impl Followup {
         }
     }
 
+    /// Текущий ответ сохраняет свой маршрут и усиление, но новую реплику после смены фраз не открываем.
+    pub fn on_wake_config(&mut self, current: (&str, &str), new: (&str, &str)) {
+        self.wake_config_changed |= current != new;
+    }
+
     /// Слушать ли следующую реплику после ответа.
     pub fn should_continue(&self, ok: bool, seconds: u32, blocked: bool) -> bool {
-        ok && self.requested && !blocked && seconds > 0
+        ok && self.requested && !self.wake_config_changed && !blocked && seconds > 0
     }
 
     /// Состояние для follow-up-реплики, начатой после этого run.
@@ -813,6 +820,12 @@ pub fn initial_wake_words<'a>(
         None => (None, available),
     };
     only.into_iter().chain(rest.iter().map(String::as_str))
+}
+
+/// Без фразы HA выбирает первый Assist. Для второго она нужна даже при follow-up, хотя HA
+/// применяет к ней дедупликацию; см. docs/voice.md, «Голосовой ассистент HA (ESPHome)».
+pub fn followup_wake_phrase(phrase: &str, second: bool) -> &str {
+    if second { phrase } else { "" }
 }
 
 /// См. docs/voice.md, «Голосовой ассистент HA (ESPHome)».

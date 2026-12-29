@@ -443,9 +443,8 @@ impl Slot {
         ok
     }
 
-    /// Смена модели; если новая не создалась, заново создаётся прежняя. Второй спотер в RAM на
-    /// время смены не держим: на станциях с ~238 МиБ это не замерено, поэтому прежняя модель
-    /// пересоздаётся только на пути ошибки.
+    /// Смена модели; если новая не создалась, заново создаётся прежняя. Лишнюю копию
+    /// спотера в RAM на время смены не держим: прежняя модель пересоздаётся только на пути ошибки.
     fn switch(&mut self, dir: &Path, mut load: impl FnMut(&mut Self, &Path) -> bool) -> bool {
         // При известном отказе не уничтожаем рабочий спотер ради заведомо неудачной смены.
         if self.sp.is_some()
@@ -532,6 +531,7 @@ pub(crate) struct Engine {
     // Fields drop in declaration order: the spotters first, then the VQE (instance, then its
     // config), as the C++ engine's destructor freed them.
     wake: Slot,
+    second: Slot,
     cmd: Slot,
     vqe: Vqe,
     lib: Lib,
@@ -614,6 +614,7 @@ impl Engine {
         }
         let mut eng = Engine {
             wake: Slot::new(SpotterKind::Wake, anchor),
+            second: Slot::new(SpotterKind::Wake, anchor),
             cmd: Slot::new(SpotterKind::Command, false),
             vqe,
             lib,
@@ -656,8 +657,69 @@ impl Engine {
         })
     }
 
+    /// Вторая сохранённая модель загружается до первого ответа конфигурации HA.
+    pub(crate) fn load_second(&mut self, dir: PathBuf) {
+        if self.wake_dir() != dir.as_path() {
+            self.second.restore(dir, |s, dir| {
+                s.init(&self.lib, dir, VQE_OMNI_WITH_GAIN, self.outputs)
+            });
+        }
+    }
+
+    pub(crate) fn second_dir(&self) -> &Path {
+        if self.second.sp.is_some() {
+            &self.second.dir
+        } else {
+            Path::new("")
+        }
+    }
+
+    pub(crate) fn select_models(&mut self, first: &Path, second: Option<&Path>) -> bool {
+        // При перестановке уже загруженных моделей не создаём лишнюю копию.
+        let swapped = !first.as_os_str().is_empty() && self.second_dir() == first;
+        let previous = self.wake.dir.clone();
+        if swapped {
+            std::mem::swap(&mut self.wake, &mut self.second);
+        }
+        if !self.set_wake_model(first) {
+            if swapped {
+                std::mem::swap(&mut self.wake, &mut self.second);
+            }
+            return false;
+        }
+        if let Some(dir) = second.filter(|d| *d != first) {
+            if self.second_dir() == dir {
+                return true;
+            }
+            if self.second.switch(dir, |s, dir| {
+                s.init(&self.lib, dir, VQE_OMNI_WITH_GAIN, self.outputs)
+            }) {
+                return true;
+            }
+            if swapped {
+                std::mem::swap(&mut self.wake, &mut self.second);
+            } else if previous.as_os_str().is_empty() {
+                self.wake = Slot::new(SpotterKind::Wake, self.wake.anchor);
+            } else {
+                self.wake.restore(previous, |s, dir| {
+                    s.init(&self.lib, dir, VQE_OMNI_WITH_GAIN, self.outputs)
+                });
+            }
+            return false;
+        }
+        self.second = Slot::new(SpotterKind::Wake, self.wake.anchor);
+        true
+    }
+
+    pub(crate) fn feed_second(&mut self) -> Vec<Hit> {
+        feed(&self.vqe, self.frame, &mut self.second)
+    }
+
     /// Каталог модели при смене её доступности; пустой каталог означает потерю спотера.
-    pub(crate) fn restart_spotters(&mut self) -> Option<PathBuf> {
+    pub(crate) fn restart_spotters(&mut self) -> Option<(PathBuf, PathBuf)> {
+        let had_second = self.second.sp.is_some();
+        self.second
+            .restart(|s, dir| s.init(&self.lib, dir, VQE_OMNI_WITH_GAIN, self.outputs));
         let had_wake = !self.wake_dir().as_os_str().is_empty();
         self.wake
             .restart(|s, dir| s.init(&self.lib, dir, VQE_OMNI_WITH_GAIN, self.outputs));
@@ -665,7 +727,8 @@ impl Engine {
             .restart(|s, dir| s.init(&self.lib, dir, VQE_OMNI, self.outputs));
         let dir = self.wake_dir();
         let has_wake = !dir.as_os_str().is_empty();
-        (had_wake != has_wake).then(|| dir.to_path_buf())
+        (had_wake != has_wake || had_second != self.second.sp.is_some())
+            .then(|| (dir.to_path_buf(), self.second_dir().to_path_buf()))
     }
 
     /// Каталог активной модели wake word.

@@ -25,7 +25,8 @@ NumberInfo device_class='' device_id=0 disabled_by_default=False entity_category
 NumberInfo device_class='' device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:microphone-message' key=34 max_value=10 min_value=0 mode=NumberMode.SLIDER name='Follow-up duration' object_id='followup_duration' step=1 unit_of_measurement='s'
 NumberInfo device_class='' device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:arrow-expand-horizontal' key=36 max_value=200 min_value=-100 mode=NumberMode.SLIDER name='Command start offset' object_id='command_start_offset' step=10 unit_of_measurement='ms'
 NumberInfo device_class='' device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:microphone-plus' key=38 max_value=40 min_value=0 mode=NumberMode.SLIDER name='Microphone gain' object_id='microphone_gain' step=1 unit_of_measurement='dB'
-NumberInfo device_class='' device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:account-voice' key=47 max_value=12 min_value=-12 mode=NumberMode.SLIDER name='Assist response gain' object_id='assist_response_gain' step=1 unit_of_measurement='dB'
+NumberInfo device_class='' device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:account-voice' key=47 max_value=12 min_value=-12 mode=NumberMode.SLIDER name='Assist 1 response gain' object_id='assist_response_gain' step=1 unit_of_measurement='dB'
+NumberInfo device_class='' device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:account-voice' key=59 max_value=12 min_value=-12 mode=NumberMode.SLIDER name='Assist 2 response gain' object_id='assist_response_gain_2' step=1 unit_of_measurement='dB'
 SelectInfo device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:equalizer' key=26 name='Music visualization' object_id='music_visualization' options=['Off', 'All styles', 'Spectrum']
 SelectInfo device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:timer-sand' key=46 name='Thinking sound' object_id='thinking_sound' options=['Off', 'Wood', 'Drop']
 SelectInfo device_id=0 disabled_by_default=False entity_category=EntityCategory.CONFIG icon='mdi:palette' key=29 name='Case color' object_id='case_color' options=['None', 'blue']
@@ -81,6 +82,7 @@ followup_duration: NumberState device_id=0 key=34 missing_state=True state=0
 command_start_offset: NumberState device_id=0 key=36 missing_state=True state=0
 microphone_gain: NumberState device_id=0 key=38 missing_state=True state=0
 assist_response_gain: NumberState device_id=0 key=47 missing_state=True state=0
+assist_response_gain_2: NumberState device_id=0 key=59 missing_state=True state=0
 music_visualization: SelectState device_id=0 key=26 missing_state=False state='All styles'
 thinking_sound: SelectState device_id=0 key=46 missing_state=False state='Off'
 case_color: SelectState device_id=0 key=29 missing_state=False state='None'

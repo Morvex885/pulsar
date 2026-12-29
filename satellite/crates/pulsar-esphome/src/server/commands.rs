@@ -313,11 +313,18 @@ impl Server {
                 };
                 (NumberId::MicGain, db as f32)
             }
-            key::NUMBER_ASSIST_GAIN => {
+            key::NUMBER_ASSIST_GAIN | key::NUMBER_ASSIST_GAIN_2 => {
                 let Some(db) = crate::assist_gain_db(v) else {
                     return;
                 };
-                (NumberId::AssistGain, db as f32)
+                (
+                    if k == key::NUMBER_ASSIST_GAIN_2 {
+                        NumberId::AssistGain2
+                    } else {
+                        NumberId::AssistGain
+                    },
+                    db as f32,
+                )
             }
             _ => return,
         };
@@ -681,6 +688,7 @@ impl Server {
 
     fn on_va_set_config(&mut self, r: &mut Reader<'_>) {
         let mut id = None;
+        let mut second = None;
         let (mut ignored, mut first_ignored) = (0usize, String::new());
         while let Some(f) = r.next() {
             if f.num != 1 || f.wt != WireType::Len {
@@ -688,9 +696,10 @@ impl Server {
             }
             let ww = f.str();
             let known = self.cfg.wake_words.iter().any(|w| w.id == ww);
-            // max_active_wake_words = 1
             if known && id.is_none() {
                 id = Some(ww);
+            } else if known && second.is_none() && id.as_ref() != Some(&ww) {
+                second = Some(ww);
             } else {
                 if ignored == 0 {
                     first_ignored = ww;
@@ -716,7 +725,11 @@ impl Server {
         if self.pending_wake_request.replace(request).is_none() {
             self.timers.set(Timer::WakeConfig, WAKE_CONFIG_TIMEOUT_MS);
         }
-        self.emit(ApiEvent::ActiveWakeWords { request, id });
+        self.emit(ApiEvent::ActiveWakeWords {
+            request,
+            id,
+            second,
+        });
     }
 }
 

@@ -14,6 +14,9 @@ pulsar, и протокол арбитража wake word между станци
 - При выборе слота Assist HA сравнивает `wake_word_phrase` из `VoiceAssistantRequest` с подписью
   в селекторе: регистр и написание должны совпадать
   ([HA 2026.11.1](https://github.com/home-assistant/core/blob/2026.11.1/homeassistant/components/esphome/assist_satellite.py#L573-L590)).
+- В HA 2026.12.4 [список активных фраз](https://github.com/home-assistant/core/blob/2026.12.4/homeassistant/components/esphome/entry_data.py#L769-L781)
+  идёт в порядке добавления, без номеров слотов. После очистки первого слота и повторного
+  выбора этот порядок может расходиться с [порядком выбора Assist](https://github.com/home-assistant/core/blob/2026.12.4/homeassistant/components/esphome/assist_satellite.py#L640-L653).
 - В событиях pipeline нет id run. Если наш новый `voice_request_start` заменяет идущий run
   (barge-in), HA сначала шлёт оставшиеся события заменённого run, включая его RUN_END, и только
   потом RUN_START нового. RUN_END до RUN_START, когда никакой run не заменялся, значит, что HA
@@ -34,7 +37,10 @@ pulsar, и протокол арбитража wake word между станци
   AnnounceFinished принудительным переходом в idle, поэтому отчёт, пришедший уже после следующего
   `voice_request_start`, сбросит новый диалог.
 - HA принимает одну фразу wake word за 2 с от всех сателлитов: первая побеждает, остальные получают
-  ошибку pipeline `duplicate_wake_up_detected`.
+  ошибку pipeline `duplicate_wake_up_detected`. Это относится и к запуску со стадии STT,
+  если передана `wake_word_phrase`
+  ([HA 2026.11.1](https://github.com/home-assistant/core/blob/2026.11.1/homeassistant/components/assist_pipeline/default_pipeline.py#L1106-L1111)).
+  Без `wake_word_phrase` выбирается первый слот Assist; отдельного номера слота в запросе нет.
 - HA не вырезает wake word из текста STT: если слово попало в аудио, агенты получают
   «Алиса, включи свет».
 - Текст ответа приходит в `INTENT_END.speech` и в `TTS_START.text`; выравнивания слов со звуком

@@ -380,6 +380,7 @@ pub enum NumberId {
     CommandOffset = 5,
     MicGain = 6,
     AssistGain = 7,
+    AssistGain2 = 9,
 }
 
 #[repr(u32)]
@@ -487,6 +488,7 @@ pub enum ApiEvent {
     ActiveWakeWords {
         request: u64,
         id: String,
+        second: Option<String>,
     },
     MediaCommand(MediaCommandRequest),
     Switch(SwitchId, bool),
