@@ -271,6 +271,8 @@ impl Server {
             key::SW_WAKE_SOUND => SwitchId::WakeSound,
             key::SW_CLOCK_COLON_BLINK => SwitchId::ClockColonBlink,
             key::SW_BLUETOOTH => SwitchId::Bluetooth,
+            key::SW_VOLUME_KEYS_HOUSE => SwitchId::VolumeKeysHouse,
+            key::SW_VOLUME_WORDS_HOUSE => SwitchId::VolumeWordsHouse,
             _ => return,
         };
         if id == SwitchId::Bluetooth && (!self.cfg.bluetooth || !bt_valid || r.error()) {

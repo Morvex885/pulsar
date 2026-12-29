@@ -20,8 +20,8 @@ use pulsar_media::PlayState;
 use crate::messages;
 use crate::settings::Settings;
 
-/// After the wake word a stock command ("Алиса, громче") is handled locally if it is heard
-/// within this window; the HA pipeline is then cancelled.
+/// Штатную команду, услышанную в этом окне после wake word («Алиса, громче»), станция выполняет
+/// сама и отменяет запрос в HA. Исключение — слова громкости дома ([`HouseWord::LeaveToHa`]).
 pub const COMMAND_AFTER_WAKE_MS: i64 = 2500;
 
 /// Music paused on this station, or whose Sendspin stream ended (pause or stop in Music
@@ -331,6 +331,38 @@ pub fn owns_music(
         || (music == PlayState::Paused && recent(music_paused_since))
         || sendspin_streaming
         || (sendspin_connected && recent(sendspin_ended_since))
+}
+
+/// Что делать со словом «громче» / «тише», когда оно меняет громкость дома
+/// («Volume words control house»).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HouseWord {
+    /// Сразу после wake word (арбитраж или окно после него): станция слово не трогает, запрос
+    /// уходит в HA целиком — в нём может быть и величина («Алиса, громче на два»).
+    LeaveToHa,
+    /// Без wake word, когда слово для этой станции (как в [`command_allowed`]): событие в HA.
+    Event,
+    /// Часть запроса в диалоге.
+    InRequest,
+    /// Слово не для этой станции.
+    WrongStation,
+}
+
+pub fn house_word(
+    wake_context: bool,
+    in_dialog: bool,
+    sounding: bool,
+    music_source_matches: bool,
+) -> HouseWord {
+    if wake_context {
+        HouseWord::LeaveToHa
+    } else if in_dialog {
+        HouseWord::InRequest
+    } else if sounding || music_source_matches {
+        HouseWord::Event
+    } else {
+        HouseWord::WrongStation
+    }
 }
 
 /// У командных слов нет арбитража между станциями: каждая станция, что их слышит, действует.

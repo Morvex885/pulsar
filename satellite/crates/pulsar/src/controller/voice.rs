@@ -1467,6 +1467,12 @@ impl Controller {
             info!("{}", messages::command_other_station(language(), word));
             return;
         }
+        if let Some(c @ (VoiceCommand::Louder | VoiceCommand::Quieter)) = command
+            && self.house_volume(self.st.volume_words_house)
+        {
+            // До удержания через арбитраж: удержанное слово отменило бы запрос в HA.
+            return self.house_volume_word(word, c == VoiceCommand::Louder, now);
+        }
         if self.arbitrating {
             // Первое слово расходует одноразовое окно Bluetooth, даже если это другая команда.
             if logic::hold_command(self.bt.is_some(), &self.arb_command, command) {
@@ -1565,6 +1571,33 @@ impl Controller {
                 } else {
                     info!("{}", messages::command_no_queue(language(), word));
                 }
+            }
+        }
+    }
+
+    /// «громче» / «тише» при включённом «Volume words control house».
+    fn house_volume_word(&mut self, word: &str, up: bool, now: i64) {
+        // Вне арбитража слово, как и любое первое, расходует одноразовое окно Bluetooth.
+        self.bt_voice_until_ms = 0;
+        // Диалог мог закончиться раньше, чем спотер подтвердил слово (HA уже ответил или отклонил
+        // повтор другой станции): фраза ушла в HA, событие изменило бы громкость второй раз.
+        let after_wake = now < self.assist_words_until_ms
+            || logic::after_wake(self.phase, self.wake_dialog, now, self.listen_started_ms);
+        match logic::house_word(
+            self.arbitrating || after_wake,
+            matches!(self.phase, Phase::Listening | Phase::Processing),
+            self.phase == Phase::Speaking || self.announcing || self.timer_ringing,
+            self.owns_music() || self.bluetooth_playback().is_some(),
+        ) {
+            logic::HouseWord::LeaveToHa => {
+                info!("{}", messages::command_left_to_ha(language(), word));
+            }
+            logic::HouseWord::Event => self.fire_house_volume(up),
+            logic::HouseWord::InRequest => {
+                info!("{}", messages::command_in_request(language(), word));
+            }
+            logic::HouseWord::WrongStation => {
+                info!("{}", messages::command_wrong_station(language(), word));
             }
         }
     }

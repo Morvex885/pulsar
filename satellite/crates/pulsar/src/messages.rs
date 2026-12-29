@@ -322,6 +322,18 @@ pulsar_core::messages! {
         Ru => "голосовая команда «{word}» (во время разговора)",
         En => "voice command '{word}' (in a dialog)"
     }
+    command_left_to_ha(word: &str) {
+        Ru => "голосовая команда «{word}» оставлена Home Assistant: слова меняют громкость дома",
+        En => "voice command '{word}' left to Home Assistant: volume words control the house"
+    }
+    house_volume_up {
+        Ru => "громкость дома: громче",
+        En => "house volume up"
+    }
+    house_volume_down {
+        Ru => "громкость дома: тише",
+        En => "house volume down"
+    }
     command_no_queue(word: &str) {
         Ru => "команда «{word}» пропущена: нет очереди Sendspin для переключения трека",
         En => "'{word}' ignored: no Sendspin queue to skip in"

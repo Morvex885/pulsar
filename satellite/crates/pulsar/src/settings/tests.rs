@@ -9,6 +9,7 @@
 // переключатель) больше не пишется и не читается; в load_odd.in остался как неизвестный ключ.
 // `thinking_sound` хранится как метка звука (по умолчанию `Off`).
 // В load_edge.in нет выбранной фразы: в load_edge.out больше нет строки `wake_word=alisa`.
+// `volume_keys_house` (0), `volume_words_house` (0, последними).
 
 use super::*;
 
@@ -460,6 +461,18 @@ fn clock_spoken_numbers_defaults_off() {
     );
     s.parse(b"clock_spoken_numbers=0\n");
     assert!(!s.clock_spoken_numbers);
+}
+
+#[test]
+fn house_volume_switches_default_off_and_roundtrip() {
+    // По умолчанию кнопки и слова громкости, как и раньше, меняют громкость станции.
+    let mut s = Settings::default();
+    assert!(!s.volume_keys_house && !s.volume_words_house);
+    s.parse(b"volume_keys_house=1\nvolume_words_house=1\n");
+    assert!(s.volume_keys_house && s.volume_words_house);
+    let text = s.serialize();
+    assert!(text.lines().any(|line| line == "volume_keys_house=1"));
+    assert!(text.lines().any(|line| line == "volume_words_house=1"));
 }
 
 #[test]

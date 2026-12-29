@@ -66,6 +66,9 @@ pub(super) mod key {
     pub const NUMBER_ASSIST_GAIN: u32 = 47;
     // 48..=53 и 55..=57 — бывшие сущности управления голосовыми профилями.
     pub const TEXT_SPEAKER: u32 = 54;
+    pub const SW_VOLUME_KEYS_HOUSE: u32 = 60;
+    pub const SW_VOLUME_WORDS_HOUSE: u32 = 61;
+    pub const EVENT_HOUSE_VOLUME: u32 = 62;
 }
 
 /// aioesphomeapi VoiceAssistantFeature: voice assistant, API audio, timers, announce, start
@@ -146,6 +149,8 @@ pub(super) struct Cache {
     sw_voice_indication: BoolState,
     sw_wake_sound: BoolState,
     sw_bluetooth: BoolState,
+    sw_volume_keys_house: BoolState,
+    sw_volume_words_house: BoolState,
     bs_hw_mute: BoolState,
     update: UpdateState,
     update_has: bool,
@@ -191,6 +196,8 @@ impl Cache {
             sw_voice_indication: BoolState::default(),
             sw_wake_sound: BoolState::default(),
             sw_bluetooth: BoolState::default(),
+            sw_volume_keys_house: BoolState::default(),
+            sw_volume_words_house: BoolState::default(),
             bs_hw_mute: BoolState::default(),
             update: UpdateState::default(),
             update_has: false,
@@ -304,8 +311,11 @@ impl Server {
             | SwitchId::AutoUpdate
             | SwitchId::NearestAnswers
             | SwitchId::VoiceIndication
-            | SwitchId::WakeSound => true,
+            | SwitchId::WakeSound
+            | SwitchId::VolumeWordsHouse => true,
             SwitchId::Bluetooth => self.cfg.bluetooth,
+            // У Мини нет кнопок громкости, но слова «громче» / «тише» есть у всех моделей.
+            SwitchId::VolumeKeysHouse => self.cfg.has_buttons,
         }
     }
 
@@ -418,6 +428,24 @@ impl Server {
                 "Bluetooth speaker",
                 "mdi:bluetooth",
                 None,
+            ));
+        }
+        if self.switch_listed(SwitchId::VolumeKeysHouse) {
+            out.push(switch(
+                "volume_keys_house",
+                key::SW_VOLUME_KEYS_HOUSE,
+                "Volume keys control house",
+                "mdi:home-sound-out",
+                cfg,
+            ));
+        }
+        if self.switch_listed(SwitchId::VolumeWordsHouse) {
+            out.push(switch(
+                "volume_words_house",
+                key::SW_VOLUME_WORDS_HOUSE,
+                "Volume words control house",
+                "mdi:account-voice",
+                cfg,
             ));
         }
         let number = |oid, key, name, icon, (min, max, step): (f32, f32, f32), unit| {
@@ -614,6 +642,20 @@ impl Server {
         );
         w.str(5, "mdi:account-voice", false);
         for t in ["like", "dislike"] {
+            w.str(9, t, true);
+        }
+        out.push((msg::LIST_EVENT, w));
+        // Отдельная сущность, а не типы «Button»: «Button» нет у Мини, а автоматизации нужен один
+        // триггер для кнопок и слов на любой модели.
+        let mut w = Writer::new();
+        entity_head(
+            &mut w,
+            "house_volume",
+            key::EVENT_HOUSE_VOLUME,
+            "House volume",
+        );
+        w.str(5, "mdi:home-sound-out", false);
+        for t in ["up", "down"] {
             w.str(9, t, true);
         }
         out.push((msg::LIST_EVENT, w));
@@ -924,6 +966,7 @@ impl Server {
             c.bs_hw_mute,
         );
         let colon_blink = c.sw_clock_colon_blink;
+        let (keys_house, words_house) = (c.sw_volume_keys_house, c.sw_volume_words_house);
         let (lux, bri, scroll, speed) = (c.lux, c.clock_bri, c.clock_scroll, c.led_speed);
         self.send_media(to);
         self.send_bool(msg::SWITCH_STATE, key::SW_MICROPHONES, mic, to);
@@ -950,6 +993,17 @@ impl Server {
         self.send_bool(msg::SWITCH_STATE, key::SW_WAKE_SOUND, wake_sound, to);
         if self.cfg.bluetooth {
             self.send_bool(msg::SWITCH_STATE, key::SW_BLUETOOTH, bt, to);
+        }
+        if self.switch_listed(SwitchId::VolumeKeysHouse) {
+            self.send_bool(msg::SWITCH_STATE, key::SW_VOLUME_KEYS_HOUSE, keys_house, to);
+        }
+        if self.switch_listed(SwitchId::VolumeWordsHouse) {
+            self.send_bool(
+                msg::SWITCH_STATE,
+                key::SW_VOLUME_WORDS_HOUSE,
+                words_house,
+                to,
+            );
         }
         self.send_update(to);
         if self.cfg.has_hw_mic_mute {
@@ -1155,6 +1209,12 @@ impl Server {
                     }
                     SwitchId::WakeSound => (&mut c.sw_wake_sound, key::SW_WAKE_SOUND),
                     SwitchId::Bluetooth => (&mut c.sw_bluetooth, key::SW_BLUETOOTH),
+                    SwitchId::VolumeKeysHouse => {
+                        (&mut c.sw_volume_keys_house, key::SW_VOLUME_KEYS_HOUSE)
+                    }
+                    SwitchId::VolumeWordsHouse => {
+                        (&mut c.sw_volume_words_house, key::SW_VOLUME_WORDS_HOUSE)
+                    }
                 };
                 *s = BoolState { has: true, v };
                 let s = *s;
@@ -1308,6 +1368,7 @@ impl Server {
                     EventId::Button if self.cfg.has_buttons => key::EVENT_BUTTON,
                     EventId::Button => return,
                     EventId::VoiceCommand => key::EVENT_VOICE_COMMAND,
+                    EventId::HouseVolume => key::EVENT_HOUSE_VOLUME,
                 };
                 let mut w = Writer::new();
                 w.fixed32(1, key, true);

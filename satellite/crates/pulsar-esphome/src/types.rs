@@ -305,6 +305,10 @@ pub enum SwitchId {
     ClockColonBlink = 10,
     /// Разрешает входящий A2DP; не отражает видимость окна сопряжения (`ApiConfig::bluetooth`).
     Bluetooth = 11,
+    /// Кнопки громкости меняют громкость дома (через HA), а не станции.
+    VolumeKeysHouse = 12,
+    /// Слова «громче» / «тише» меняют громкость дома (через HA), а не станции.
+    VolumeWordsHouse = 13,
 }
 
 #[repr(u32)]
@@ -429,6 +433,8 @@ pub enum ActionId {
 pub enum EventId {
     Button = 1,
     VoiceCommand = 2,
+    /// Шаг громкости дома: "up" / "down", с кнопки или слова.
+    HouseVolume = 3,
 }
 
 /// Команда сущности «Прошивка» (api.proto UpdateCommand).
