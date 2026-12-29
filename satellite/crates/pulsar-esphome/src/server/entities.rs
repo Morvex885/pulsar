@@ -316,13 +316,16 @@ impl Server {
         let mut w = Writer::new();
         entity_head(&mut w, "media_player", key::MEDIA, "Media Player");
         w.boolean(8, true, false); // supports_pause (deprecated, for older clients)
-        for (channels, purpose) in [
-            (2, FORMAT_PURPOSE_DEFAULT),
-            (1, FORMAT_PURPOSE_ANNOUNCEMENT),
+        // Объявления и ответы TTS — 24 кГц моно: речи этого хватает, а FLAC 48 кГц шёл примерно
+        // со скоростью речи и на слабом Wi-Fi (Лайт: ~1 Мбит/с) не успевал — длинный ответ
+        // заикался и обрывался. ANNOUNCE-вывод сам пересэмплирует в 48 кГц (pcm_out::CAPS).
+        for (rate, channels, purpose) in [
+            (48000, 2, FORMAT_PURPOSE_DEFAULT),
+            (24000, 1, FORMAT_PURPOSE_ANNOUNCEMENT),
         ] {
             let mut s = Writer::new();
             s.str(1, "flac", false);
-            s.u32(2, 48000, false);
+            s.u32(2, rate, false);
             s.u32(3, channels, false);
             s.u32(4, purpose, false);
             s.u32(5, 2, false); // 16-bit
