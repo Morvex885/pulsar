@@ -251,6 +251,38 @@ fn bluetooth_voice_window_is_single_use_and_separate_from_ha_dialog() {
 }
 
 #[test]
+fn house_volume_words() {
+    // Сразу после wake word — в HA целиком, в любом состоянии.
+    for (d, s, m) in [
+        (false, false, false),
+        (false, true, true),
+        (true, true, true),
+    ] {
+        assert_eq!(house_word(true, d, s, m), HouseWord::LeaveToHa);
+    }
+    // Без wake word: событие, только если слово для станции.
+    assert_eq!(house_word(false, false, true, false), HouseWord::Event);
+    assert_eq!(house_word(false, false, false, true), HouseWord::Event);
+    assert_eq!(
+        house_word(false, false, false, false),
+        HouseWord::WrongStation
+    );
+    // В диалоге за окном wake word — часть запроса.
+    assert_eq!(house_word(false, true, true, true), HouseWord::InRequest);
+}
+
+#[test]
+fn house_claim_words_fit_the_arbiter_field_and_never_meet_a_wake_word() {
+    let words = [house_claim_word(true), house_claim_word(false)];
+    assert_ne!(words[0], words[1]);
+    for word in words {
+        // Поле wake в заявке (pulsar-lan, arbiter/wire.rs) — не больше 15 байт без пробелов.
+        assert!(word.len() <= 15 && !word.contains(char::is_whitespace));
+        assert!(!["alisa", "yandex"].contains(&word));
+    }
+}
+
+#[test]
 fn stt_stop_words() {
     for text in [
         "стоп",

@@ -70,13 +70,12 @@ pub enum FrontendEvent {
     Command {
         epoch: VoiceEpoch,
         word: String,
+        /// Как `level_db` у `Wake`: по нему станции выбирают, кто ближе.
+        level_db: f32,
     },
     /// 16 kHz mono, one VQE chunk (512 samples, 256 on the Mini 3 and Mini), while streaming is on
     /// or a `Wake` is not yet handled.
-    Audio {
-        epoch: VoiceEpoch,
-        pcm: Vec<i16>,
-    },
+    Audio { epoch: VoiceEpoch, pcm: Vec<i16> },
     /// One per 32 ms FFT window while music analysis is on.
     Music(MusicFrame),
     /// Фактически активная модель wake word. `id` указан только в ответ на `set_model`;
@@ -1094,7 +1093,11 @@ fn processing(
         }
         if shared.commands.load(Relaxed) {
             for word in eng.feed_command() {
-                let _ = tx.send(FrontendEvent::Command { epoch, word });
+                let _ = tx.send(FrontendEvent::Command {
+                    epoch,
+                    word,
+                    level_db: wake_level_db(&level_hist.values),
+                });
             }
         }
     }
@@ -1180,6 +1183,7 @@ mod tests {
             FrontendEvent::Command {
                 epoch: before_mute,
                 word: "стоп".to_owned(),
+                level_db: -20.0,
             },
             FrontendEvent::Audio {
                 epoch: before_mute,

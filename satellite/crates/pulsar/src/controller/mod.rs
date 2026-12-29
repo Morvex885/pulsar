@@ -224,6 +224,8 @@ pub struct Controller {
     /// Our claim being decided; forgotten on cancel (a `Decided` already queued then still
     /// arrives and is ignored).
     arb_claim: Option<u64>,
+    /// Шаг громкости дома, ждущий выбора станции: номер заявки и направление.
+    house_claim: Option<(u64, bool)>,
     arb_phrase: String,
     arb_level: f32,
     arb_audio: Vec<i16>,
@@ -692,6 +694,7 @@ impl Controller {
             arbitrating: false,
             arb_captures_voice: false,
             arb_claim: None,
+            house_claim: None,
             arb_phrase: String::new(),
             arb_level: -100.0,
             arb_audio: Vec::new(),
@@ -815,6 +818,8 @@ impl Controller {
                     Some(ArbiterEvent::Decided { claim_id, won, best, peers }) => {
                         if self.arbitrating && self.arb_claim == Some(claim_id) {
                             self.arbitration_done(won, &best, peers);
+                        } else {
+                            self.house_claim_done(claim_id, won, &best);
                         }
                     }
                     None => self.rx.arbiter = None,
@@ -955,7 +960,9 @@ impl Controller {
                 // After on_wake has switched streaming on where the wake word starts a request.
                 self.mic.wake_handled();
             }
-            FrontendEvent::Command { word, .. } => self.on_command(&word, false),
+            FrontendEvent::Command { word, level_db, .. } => {
+                self.on_command(&word, level_db, false);
+            }
             FrontendEvent::Audio { pcm, .. } => {
                 if self.mic_muted() {
                     return;

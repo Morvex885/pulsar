@@ -101,6 +101,12 @@ pub struct Settings {
     /// есть.
     pub mic_gain_db: u32,
     pub assist_gain_db: i32,
+    /// Кнопки громкости шлют в HA событие «House volume» вместо смены громкости станции («Volume
+    /// keys control house»): громкостью дома управляет автоматизация HA.
+    pub volume_keys_house: bool,
+    /// Слова «громче» / «тише» — громкость дома («Volume words control house»): после wake word
+    /// слово уходит в HA обычной фразой, без wake word — событием «House volume».
+    pub volume_words_house: bool,
     /// Stem of `pulsar_hw::case_colors()`, "" = none.
     pub led_case_color: String,
     /// Release being installed. Still set after a restart into another version: that release
@@ -151,6 +157,8 @@ impl Default for Settings {
             // см. docs/voice.md, «Голосовой ассистент HA (ESPHome)»
             mic_gain_db: 0,
             assist_gain_db: 0,
+            volume_keys_house: false,
+            volume_words_house: false,
             led_case_color: String::new(),
             update_attempt: String::new(),
             zigbee_role: Mode::Off,
@@ -289,6 +297,8 @@ impl Settings {
                     }
                 }
                 b"led_case_color" => self.led_case_color = v,
+                b"volume_keys_house" => self.volume_keys_house = on,
+                b"volume_words_house" => self.volume_words_house = on,
                 _ => {}
             }
         }
@@ -323,7 +333,7 @@ impl Settings {
              clock_auto_brightness={}\nfollowup_duration_s={}\nclock_format={}\n\
              command_start_offset_ms={}\nclock_spoken_numbers={}\nmic_gain_db={}\n\
              wake_sound={}\nclock_colon_blink={}\nbluetooth_enabled={}\nlanguage={}\n\
-             assist_gain_db={}\n",
+             assist_gain_db={}\nvolume_keys_house={}\nvolume_words_house={}\n",
             f(self.volume),
             f(self.volume_legacy),
             b(self.muted),
@@ -360,6 +370,8 @@ impl Settings {
             b(self.bluetooth_enabled),
             self.language.code(),
             self.assist_gain_db,
+            b(self.volume_keys_house),
+            b(self.volume_words_house),
         )
     }
 

@@ -109,6 +109,8 @@ impl Controller {
         api.publish_switch(SwitchId::NearestAnswers, self.st.nearest_answers);
         api.publish_switch(SwitchId::VoiceIndication, self.st.voice_indication);
         api.publish_switch(SwitchId::WakeSound, self.st.wake_sound);
+        api.publish_switch(SwitchId::VolumeKeysHouse, self.st.volume_keys_house);
+        api.publish_switch(SwitchId::VolumeWordsHouse, self.st.volume_words_house);
         self.publish_update();
         let api = &self.api;
         api.publish_binary_sensor(BinarySensorId::HwMicMute, self.hw_mic_muted);
@@ -231,6 +233,8 @@ impl Controller {
                 self.clock.set_voice_indication(state);
             }
             SwitchId::Bluetooth => return self.set_bluetooth(state),
+            SwitchId::VolumeKeysHouse => self.st.volume_keys_house = state,
+            SwitchId::VolumeWordsHouse => self.st.volume_words_house = state,
         }
         self.api.publish_switch(id, state);
         self.persist();
@@ -595,12 +599,35 @@ impl Controller {
                     EventId::Button,
                     if up { "volume_up" } else { "volume_down" },
                 );
+                if self.house_volume(self.st.volume_keys_house) {
+                    // Громкость станции (ответы, объявления) не трогаем: дом меняет HA.
+                    return self.fire_house_volume(up);
+                }
                 self.set_volume(
                     pulsar_core::volume::step_level(self.model, self.st.volume, up),
                     true,
                 );
             }
         }
+    }
+
+    /// Без HA шаг громкости дома пропал бы, поэтому тогда кнопки и слова меняют громкость станции.
+    pub(super) fn house_volume(&self, enabled: bool) -> bool {
+        enabled && self.api.voice_subscribed()
+    }
+
+    /// Громкость дома на шаг: её меняет автоматизация HA.
+    pub(super) fn fire_house_volume(&self, up: bool) {
+        info!(
+            "{}",
+            if up {
+                messages::house_volume_up(language())
+            } else {
+                messages::house_volume_down(language())
+            }
+        );
+        self.api
+            .fire_event(EventId::HouseVolume, if up { "up" } else { "down" });
     }
 
     pub(super) fn on_lux(&mut self, lux: f32) {

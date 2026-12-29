@@ -1439,7 +1439,7 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
             }
             // Включая сервис led_show; нет часов, Lux, аппаратного MUTE, цвета корпуса и
             // Button. Язык станции и звук ожидания доступны и без часов.
-            assert_eq!(keys.len(), 23, "keys: {keys:?}");
+            assert_eq!(keys.len(), 25, "keys: {keys:?}");
             assert!(keys.contains(&45));
             assert!(keys.contains(&44));
             assert!(keys.contains(&key::SELECT_THINKING_SOUND));
@@ -1449,6 +1449,9 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
             assert!(keys.contains(&key::NUMBER_ASSIST_GAIN));
             assert!(keys.contains(&key::ACTION_LED_SHOW));
             assert!(keys.contains(&key::SW_WAKE_SOUND));
+            // Громкость дома словами работает и без кнопок громкости.
+            assert!(keys.contains(&key::SW_VOLUME_WORDS_HOUSE));
+            assert!(keys.contains(&key::EVENT_HOUSE_VOLUME));
             let absent = [
                 key::SW_CLOCK,
                 key::SW_CLOCK_COLON_BLINK,
@@ -1466,6 +1469,7 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
                 key::SENSOR_LUX,
                 key::SELECT_CASE_COLOR,
                 key::EVENT_BUTTON,
+                key::SW_VOLUME_KEYS_HOUSE,
             ];
             for k in absent {
                 assert!(!keys.contains(&k), "unexpected entity key {k}");
@@ -1534,7 +1538,16 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
             h.publish_binary_sensor(BinarySensorId::HwMicMute, false);
             h.publish_sensor(SensorId::Illuminance, 12.5);
             h.fire_event(EventId::Button, "action");
+            h.publish_switch(SwitchId::VolumeKeysHouse, true);
             assert!(p.sync().await.is_empty());
+            for ty in ["up", "down"] {
+                h.fire_event(EventId::HouseVolume, ty);
+                let got = p.sync().await;
+                assert_eq!(got.len(), 1, "{got:?}");
+                assert_eq!(got[0].0, msg::EVENT_RESP);
+                assert_eq!(state_key(&got[0].1), Some(key::EVENT_HOUSE_VOLUME));
+                assert_eq!(field(&got[0].1, 2).unwrap().str(), ty);
+            }
             for ty in ["like", "dislike", "dislike"] {
                 h.fire_event(EventId::VoiceCommand, ty);
                 let got = p.sync().await;
