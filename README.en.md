@@ -156,11 +156,10 @@ the [model](#model-specific-notes).
 
 On memory-constrained speakers, check the operation of two wake models under load. Keep only one active wake word if a second is unnecessary.
 
-If you clear the first wake word and select it again, Home Assistant may send the words in
-reverse order. The volume controls then switch places, and a follow-up may go to the other
-assistant. The Pulsar integration automatically matches the order of two distinct wake words
-to your Assist settings. Without it, clear the second wake word, wait for the list to update,
-and select that word again in the second slot.
+If you clear the first wake word and select it again, Home Assistant may send the wake
+words to the speaker in reverse order. The volume controls then switch places, and a
+follow-up may go to the other assistant. To restore the order, clear the **second** wake
+word, wait for the list to update, then select that word again in the second slot.
 
 <details>
 <summary>Assist, microphones and conversation follow-up</summary>

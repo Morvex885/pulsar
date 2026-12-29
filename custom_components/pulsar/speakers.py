@@ -19,7 +19,6 @@ from homeassistant.helpers.storage import Store
 from .speaker_api import SpeakerError, _enrollment, _integer, request, stations
 from .speaker_dialog import Dialog, _optional_name, _valid_name
 from .speaker_tokens import SpeakerTokens
-from .wake_words import WakeWords
 
 _ID = re.compile(r"[0-9a-f]{32}")
 _SPACE = re.compile(r"[0-9a-f]{64}")
@@ -255,7 +254,6 @@ class Speakers:
         self._listeners = []
         self._state_unsubscribe = None
         self._watched: set[str] = set()
-        self._wake_words = WakeWords(hass, entry)
         self._job = None
         self._cancel_retry: Callable[[], None] | None = None
         self._dirty = False
@@ -310,7 +308,6 @@ class Speakers:
         if self._closed:
             return
         self._closed = True
-        self._wake_words.watch({})
         self.tokens.close()
         if self._job is not None:
             self._job.cancel()
@@ -355,7 +352,6 @@ class Speakers:
 
     @callback
     def _watch(self, devices: dict[str, dict]) -> None:
-        self._wake_words.watch(devices)
         watched = {station["satellite_id"] for station in devices.values()}
         if watched != self._watched:
             if self._state_unsubscribe is not None:
