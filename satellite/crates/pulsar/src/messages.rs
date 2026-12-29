@@ -334,6 +334,10 @@ pulsar_core::messages! {
         Ru => "громкость дома: тише",
         En => "house volume down"
     }
+    house_volume_peer(station: &str, level_db: f32) {
+        Ru => "громкость дома меняет станция {station} ({level_db:.1} дБ)",
+        En => "house volume is changed by {station} ({level_db:.1} dB)"
+    }
     command_no_queue(word: &str) {
         Ru => "команда «{word}» пропущена: нет очереди Sendspin для переключения трека",
         En => "'{word}' ignored: no Sendspin queue to skip in"

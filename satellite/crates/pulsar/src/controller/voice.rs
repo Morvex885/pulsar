@@ -551,7 +551,7 @@ impl Controller {
             self.open_bluetooth_voice_window();
             self.mic.set_streaming(false);
             self.update_ui();
-            return self.on_command(&command, voice);
+            return self.on_command(&command, self.arb_level, voice);
         }
         // Capture keeps streaming into the new dialog: switching it off here could drop the
         // chunk between the preroll and live audio.
@@ -1440,7 +1440,7 @@ impl Controller {
 
     /// `held`: the word came during a wake arbitration this station won, right after its wake
     /// word.
-    pub(super) fn on_command(&mut self, word: &str, held: bool) {
+    pub(super) fn on_command(&mut self, word: &str, level_db: f32, held: bool) {
         if self.mic_muted() || word.is_empty() {
             return;
         }
@@ -1471,7 +1471,7 @@ impl Controller {
             && self.house_volume(self.st.volume_words_house)
         {
             // До удержания через арбитраж: удержанное слово отменило бы запрос в HA.
-            return self.house_volume_word(word, c == VoiceCommand::Louder, now);
+            return self.house_volume_word(word, c == VoiceCommand::Louder, level_db, now);
         }
         if self.arbitrating {
             // Первое слово расходует одноразовое окно Bluetooth, даже если это другая команда.
@@ -1576,7 +1576,7 @@ impl Controller {
     }
 
     /// «громче» / «тише» при включённом «Volume words control house».
-    fn house_volume_word(&mut self, word: &str, up: bool, now: i64) {
+    fn house_volume_word(&mut self, word: &str, up: bool, level_db: f32, now: i64) {
         // Вне арбитража слово, как и любое первое, расходует одноразовое окно Bluetooth.
         self.bt_voice_until_ms = 0;
         // Диалог мог закончиться раньше, чем спотер подтвердил слово (HA уже ответил или отклонил
@@ -1592,6 +1592,13 @@ impl Controller {
             logic::HouseWord::LeaveToHa => {
                 info!("{}", messages::command_left_to_ha(language(), word));
             }
+            // Громкость дома общая: из станций, услышавших слово, шаг отправляет одна, ближайшая.
+            logic::HouseWord::Event if self.arbitration_on() => {
+                let id = self
+                    .arbiter
+                    .claim(logic::house_claim_word(up), level_db, false, true);
+                self.house_claim = Some((id, up));
+            }
             logic::HouseWord::Event => self.fire_house_volume(up),
             logic::HouseWord::InRequest => {
                 info!("{}", messages::command_in_request(language(), word));
@@ -1599,6 +1606,21 @@ impl Controller {
             logic::HouseWord::WrongStation => {
                 info!("{}", messages::command_wrong_station(language(), word));
             }
+        }
+    }
+
+    /// Решение по заявке слова громкости; чужие и отменённые номера не подходят.
+    pub(super) fn house_claim_done(&mut self, claim_id: u64, won: bool, best: &Claim) {
+        let Some((_, up)) = self.house_claim.take_if(|(id, _)| *id == claim_id) else {
+            return;
+        };
+        if won {
+            self.fire_house_volume(up);
+        } else {
+            info!(
+                "{}",
+                messages::house_volume_peer(language(), &best.station, best.level_db)
+            );
         }
     }
 

@@ -272,6 +272,17 @@ fn house_volume_words() {
 }
 
 #[test]
+fn house_claim_words_fit_the_arbiter_field_and_never_meet_a_wake_word() {
+    let words = [house_claim_word(true), house_claim_word(false)];
+    assert_ne!(words[0], words[1]);
+    for word in words {
+        // Поле wake в заявке (pulsar-lan, arbiter/wire.rs) — не больше 15 байт без пробелов.
+        assert!(word.len() <= 15 && !word.contains(char::is_whitespace));
+        assert!(!["alisa", "yandex"].contains(&word));
+    }
+}
+
+#[test]
 fn stt_stop_words() {
     for text in [
         "стоп",

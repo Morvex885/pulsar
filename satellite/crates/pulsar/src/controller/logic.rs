@@ -348,6 +348,11 @@ pub enum HouseWord {
     WrongStation,
 }
 
+/// Метка заявки в арбитраже вместо wake word: заявки с разными метками не соперничают.
+pub fn house_claim_word(up: bool) -> &'static str {
+    if up { "volume_up" } else { "volume_down" }
+}
+
 pub fn house_word(
     wake_context: bool,
     in_dialog: bool,
