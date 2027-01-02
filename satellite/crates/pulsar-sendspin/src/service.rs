@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use log::{debug, error, info, warn};
 use pulsar_core::i18n::language;
+use pulsar_core::model::Model;
 use pulsar_core::{MusicFrame, Timers, actors};
 
 use crate::messages;
@@ -63,6 +64,13 @@ const FORMATS: [Format; 5] = [
         bits: 16,
     },
 ];
+
+fn player_formats(model: &Model) -> Vec<Format> {
+    FORMATS
+        .into_iter()
+        .filter(|f| !model.playback_48k_only || f.rate == 48000)
+        .collect()
+}
 
 const VIS_TYPES: [VisType; 3] = [VisType::Spectrum, VisType::Loudness, VisType::Beat];
 
@@ -309,7 +317,7 @@ pub fn spawn(
         software_version: &cfg.software_version,
         mac: &cfg.mac,
         port: cfg.port,
-        formats: &FORMATS,
+        formats: &player_formats(cfg.model),
         // 8 log-spaced bands over the range the speaker-reference analyzer covers; ~30 frames/s
         // matches the LED frame period (33 ms). Only ~1/7 of buffer_capacity holds wire data and
         // the server sends frames as far ahead as audio (seconds): 64 KB keeps its flow control
@@ -696,6 +704,30 @@ mod tests {
             vis_beat: AtomicBool::new(false),
         };
         (ctx, rx)
+    }
+
+    #[test]
+    fn player_formats_follow_the_48_khz_limit_of_the_model() {
+        let offered = |model| {
+            player_formats(model)
+                .iter()
+                .map(|f| (f.codec as u8, f.rate))
+                .collect::<Vec<_>>()
+        };
+        let (flac, opus, pcm) = (Codec::Flac as u8, Codec::Opus as u8, Codec::Pcm as u8);
+        let mini = pulsar_core::model::model_from_dt_id(b"axg_s420_v03").unwrap();
+        assert_eq!(offered(mini), [(flac, 48000), (opus, 48000), (pcm, 48000)]);
+        let midi = pulsar_core::model::model_from_compatible(b"yandex,cucumber\0").unwrap();
+        assert_eq!(
+            offered(midi),
+            [
+                (flac, 48000),
+                (flac, 44100),
+                (opus, 48000),
+                (pcm, 48000),
+                (pcm, 44100)
+            ]
+        );
     }
 
     // The library's sync task writes its priming silence right after on_stream_start returns,

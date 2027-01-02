@@ -101,6 +101,9 @@ pub struct Model {
     /// Absolute libasound path for `pulsar-alsa` (the Mini keeps it outside the loader path);
     /// empty: the usual "libasound.so.2" lookup.
     pub alsa_lib: &'static str,
+    /// true: `playback_pcm` не годится для потоков с другой частотой, поэтому Sendspin предлагает
+    /// серверу только 48 кГц.
+    pub playback_48k_only: bool,
     pub software_volume: bool,
     /// Sysfs-затворы усилителя: в каждый пишется "1" до и после открытия PCM воспроизведения
     /// (`pulsar_alsa::enable_output`). Пусто: затвора нет.
@@ -259,6 +262,7 @@ static MIDI: Model = Model {
     master_pcm: "speakers",
     alsa_config: "",
     alsa_lib: "",
+    playback_48k_only: false,
     software_volume: false,
     amp_enable_paths: &[],
     volume_map: STOCK_VOLUME,
@@ -322,6 +326,7 @@ static LITE2: Model = Model {
     master_pcm: "speakers",
     alsa_config: "",
     alsa_lib: "",
+    playback_48k_only: false,
     software_volume: false,
     amp_enable_paths: &[],
     volume_map: STOCK_VOLUME,
@@ -404,6 +409,7 @@ static LITE: Model = Model {
     master_pcm: "default",
     alsa_config: "",
     alsa_lib: "",
+    playback_48k_only: false,
     software_volume: false,
     amp_enable_paths: &[],
     volume_map: PERCENT_VOLUME,
@@ -465,6 +471,7 @@ static MINI2: Model = Model {
     master_pcm: "default",
     alsa_config: "",
     alsa_lib: "",
+    playback_48k_only: false,
     software_volume: false,
     amp_enable_paths: &[],
     volume_map: PERCENT_VOLUME,
@@ -528,6 +535,8 @@ static MINI: Model = Model {
     master_pcm: "",
     alsa_config: "/data/pulsar/asound.conf",
     alsa_lib: "/system/vendor/quasar/libs/libasound.so.2",
+    // см. docs/mini.md, «Звук»
+    playback_48k_only: true,
     // No softvol "speakers" PCM and the hardware "Master" control does not attenuate the output;
     // Controller applies the volume to the GStreamer player channels instead.
     software_volume: true,
@@ -602,6 +611,7 @@ static MINI3: Model = Model {
     master_pcm: "speakers",
     alsa_config: "",
     alsa_lib: "",
+    playback_48k_only: false,
     software_volume: false,
     amp_enable_paths: &[],
     volume_map: MINI3_VOLUME,
@@ -672,6 +682,7 @@ static MINI3PRO: Model = Model {
     master_pcm: "speakers",
     alsa_config: "",
     alsa_lib: "",
+    playback_48k_only: false,
     software_volume: false,
     amp_enable_paths: &[],
     volume_map: PERCENT_VOLUME,
@@ -736,6 +747,7 @@ static STATION2: Model = Model {
     master_pcm: "soft_volume",
     alsa_config: "",
     alsa_lib: "",
+    playback_48k_only: false,
     software_volume: false,
     amp_enable_paths: &[],
     // Линейная кривая, как у Мини 2: см. docs/station2.md, «Звук».
@@ -1002,6 +1014,20 @@ mod tests {
             &MIDI, &LITE2, &PRUNE, &LITE, &MINI2, &MINI, &MINI3, &MINI3PRO, &STATION2,
         ] {
             assert_eq!(m.master_pcm.is_empty(), m.software_volume, "{}", m.codename);
+        }
+    }
+
+    #[test]
+    fn only_the_mini_plays_48_khz_only() {
+        for m in [
+            &MIDI, &LITE2, &PRUNE, &LITE, &MINI2, &MINI, &MINI3, &MINI3PRO, &STATION2,
+        ] {
+            assert_eq!(
+                m.playback_48k_only,
+                m.codename == "yandexmini",
+                "{}",
+                m.codename
+            );
         }
     }
 
